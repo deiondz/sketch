@@ -163,7 +163,6 @@ export function buildSystemContext(params: {
   botName?: string | null;
   indexedSources?: Array<{ source: string; fileCount: number }>;
   agentInstructions?: string | null;
-  transcriptionEnabled?: boolean;
 }): string {
   const sections: string[] = [];
 

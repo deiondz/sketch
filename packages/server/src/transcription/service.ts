@@ -4,10 +4,10 @@ import type { SettingsTable } from "../db/schema";
 import type { Attachment } from "../files";
 import { isAudioAttachment } from "../files";
 import type { Logger } from "../logger";
+import { hasTranscribableAudioExtension } from "./audio-types";
 import { OPENROUTER_TRANSCRIPTION_MODEL, transcribeWithOpenRouter } from "./openrouter";
 
 const INLINE_TRANSCRIPT_LIMIT = 8_000;
-const KNOWN_AUDIO_EXTENSIONS = new Set(["aac", "bin", "flac", "m4a", "mp3", "mp4", "oga", "ogg", "wav", "webm"]);
 
 export type TranscriptionSettings = Pick<SettingsTable, "llm_provider" | "anthropic_api_key">;
 
@@ -24,11 +24,15 @@ export interface TranscriptionServiceDeps {
   env?: NodeJS.ProcessEnv;
 }
 
-export interface TranscribeAudioFileResult {
-  kind: "inline" | "file";
-  text?: string;
-  transcriptPath?: string;
-}
+export type TranscribeAudioFileResult =
+  | {
+      kind: "inline";
+      text: string;
+    }
+  | {
+      kind: "file";
+      transcriptPath: string;
+    };
 
 export function resolveTranscriptionConfig(
   settings: TranscriptionSettings | null | undefined,
@@ -66,8 +70,7 @@ export async function resolveTranscriptionConfigFromDeps(
 }
 
 export function isTranscribableAudioPath(filePath: string): boolean {
-  const ext = filePath.split(".").pop()?.toLowerCase();
-  return ext ? KNOWN_AUDIO_EXTENSIONS.has(ext) : false;
+  return hasTranscribableAudioExtension(filePath);
 }
 
 function transcriptPathFor(audioPath: string): string {

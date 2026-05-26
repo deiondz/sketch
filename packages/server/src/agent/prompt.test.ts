@@ -161,9 +161,6 @@ describe("buildSystemContext", () => {
       expect(buildSystemContext({ platform: "slack" })).toContain(
         "If no transcript is provided and a TranscribeAudio tool is available",
       );
-      expect(buildSystemContext({ platform: "slack", transcriptionEnabled: true })).toContain(
-        "If no transcript is provided and a TranscribeAudio tool is available",
-      );
     });
   });
 

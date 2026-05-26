@@ -14,6 +14,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { type WASocket, downloadMediaMessage, getContentType, type proto } from "@whiskeysockets/baileys";
 import type { Logger } from "./logger";
+import { shouldTreatAsAudioAttachment } from "./transcription/audio-types";
 
 export interface Attachment {
   originalName: string;
@@ -168,15 +169,8 @@ export function isImageAttachment(attachment: Attachment): boolean {
   return IMAGE_MIME_TYPES.has(attachment.mimeType);
 }
 
-const AUDIO_EXTENSIONS = new Set(["aac", "flac", "m4a", "mp3", "mp4", "oga", "ogg", "wav", "webm"]);
-const GENERIC_MIME_TYPES = new Set(["application/octet-stream", "binary/octet-stream"]);
-
 export function isAudioAttachment(attachment: Attachment): boolean {
-  const mimeType = attachment.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (mimeType.startsWith("audio/")) return true;
-  if (mimeType && !GENERIC_MIME_TYPES.has(mimeType)) return false;
-  const ext = attachment.localPath.split(".").pop()?.toLowerCase();
-  return ext ? AUDIO_EXTENSIONS.has(ext) : false;
+  return shouldTreatAsAudioAttachment(attachment);
 }
 
 export function splitAttachments(attachments: Attachment[]): { images: Attachment[]; nonImages: Attachment[] } {

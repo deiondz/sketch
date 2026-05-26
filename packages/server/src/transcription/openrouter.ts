@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { extensionFromPath, normalizeMimeType } from "./audio-types";
 
 export const OPENROUTER_TRANSCRIPTION_MODEL = "openai/whisper-large-v3-turbo";
 const OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions";
@@ -51,18 +51,14 @@ interface OpenRouterTranscriptionResponse {
   };
 }
 
-function normalizeMimeType(mimeType: string | null | undefined): string | null {
-  const normalized = mimeType?.split(";")[0]?.trim().toLowerCase();
-  return normalized || null;
-}
-
 function audioFormatFromMimeType(mimeType: string | null | undefined): string | null {
   const normalized = normalizeMimeType(mimeType);
   return normalized ? (MIME_AUDIO_FORMATS[normalized] ?? null) : null;
 }
 
 function audioFormatFromExtension(path: string): string | null {
-  const ext = extname(path).replace(".", "").toLowerCase();
+  const ext = extensionFromPath(path);
+  if (!ext) return null;
   if (ext === "oga") return "ogg";
   return SUPPORTED_AUDIO_FORMATS.has(ext) ? ext : null;
 }

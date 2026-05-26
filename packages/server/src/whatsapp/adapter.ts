@@ -376,7 +376,6 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
             sendDm,
             agentInstructions,
             agentAllowedTools,
-            loadTranscriptionSettings: () => repos.settings.get(),
           });
 
           await flushWhatsAppProgressTransport(progressTransport, logger, { userId: user.id, jid: deliveryJid });
@@ -660,7 +659,6 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
           sendDm,
           agentInstructions,
           agentAllowedTools,
-          loadTranscriptionSettings: () => repos.settings.get(),
         });
 
         await flushWhatsAppProgressTransport(progressTransport, logger, { userId: user?.id, groupJid });

@@ -469,7 +469,6 @@ export function createConfiguredSlackBot(tokens: { botToken: string; appToken?: 
           userRepo: repos.users,
           currentUserId: user.id,
           sendDm,
-          loadTranscriptionSettings: () => repos.settings.get(),
         });
 
         if (result.trace.finalText) {
@@ -749,7 +748,6 @@ export function createConfiguredSlackBot(tokens: { botToken: string; appToken?: 
           sendDm,
           agentInstructions,
           agentAllowedTools,
-          loadTranscriptionSettings: () => repos.settings.get(),
         });
 
         if (result.trace.finalText) {

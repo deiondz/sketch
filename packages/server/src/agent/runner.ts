@@ -236,7 +236,6 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     botName: params.botName,
     indexedSources,
     agentInstructions: params.agentInstructions,
-    transcriptionEnabled: Boolean(transcriptionConfig),
   });
 
   const sdkBuiltInTools = params.agentAllowedTools
