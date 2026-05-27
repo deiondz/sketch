@@ -4,8 +4,10 @@ import { extensionFromPath, normalizeMimeType } from "./audio-types";
 export const OPENROUTER_TRANSCRIPTION_MODEL = "openai/whisper-large-v3-turbo";
 const OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions";
 const DEFAULT_AUDIO_FORMAT = "mp3";
-const SUPPORTED_AUDIO_FORMATS = new Set(["flac", "m4a", "mp3", "mp4", "mpeg", "mpga", "ogg", "wav", "webm"]);
+const SUPPORTED_AUDIO_FORMATS = new Set(["aac", "flac", "m4a", "mp3", "mp4", "mpeg", "mpga", "ogg", "wav", "webm"]);
 const MIME_AUDIO_FORMATS: Record<string, string> = {
+  "audio/aac": "aac",
+  "audio/x-aac": "aac",
   "audio/flac": "flac",
   "audio/x-flac": "flac",
   "audio/m4a": "m4a",

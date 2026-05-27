@@ -3,11 +3,14 @@ import { audioFormatFromPath } from "./openrouter";
 
 describe("audioFormatFromPath", () => {
   it("uses whitelisted extensions", () => {
+    expect(audioFormatFromPath("/tmp/VOICE.AAC")).toBe("aac");
     expect(audioFormatFromPath("/tmp/VOICE.OGG")).toBe("ogg");
     expect(audioFormatFromPath("/tmp/voice.oga")).toBe("ogg");
   });
 
   it("uses MIME type for generic file names", () => {
+    expect(audioFormatFromPath("/tmp/voice.bin", { mimeType: "audio/aac" })).toBe("aac");
+    expect(audioFormatFromPath("/tmp/voice.bin", { mimeType: "audio/x-aac" })).toBe("aac");
     expect(audioFormatFromPath("/tmp/voice.bin", { mimeType: "audio/ogg; codecs=opus" })).toBe("ogg");
     expect(audioFormatFromPath("/tmp/voice.bin", { mimeType: "audio/mp4" })).toBe("m4a");
   });
