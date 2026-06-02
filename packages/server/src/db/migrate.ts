@@ -74,6 +74,7 @@ import * as m071 from "./migrations/071-entity-shares";
 import * as m072 from "./migrations/072-api-tokens";
 import * as m073 from "./migrations/073-external-mcp-tool-calls";
 import * as m074 from "./migrations/074-enrichment-retry-backoff";
+import * as m075 from "./migrations/075-message-id-idempotency";
 import type { DB } from "./schema";
 
 export async function runMigrations(db: Kysely<DB>): Promise<void> {
@@ -152,6 +153,7 @@ export async function runMigrations(db: Kysely<DB>): Promise<void> {
           "072-api-tokens": m072,
           "073-external-mcp-tool-calls": m073,
           "074-enrichment-retry-backoff": m074,
+          "075-message-id-idempotency": m075,
         };
       },
     },

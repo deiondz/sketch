@@ -110,6 +110,8 @@ export interface IndexedFilesTable {
   id: string;
   connector_config_id: string;
   provider_file_id: string;
+  provider_message_id: string | null;
+  thread_id: string | null;
   provider_url: string | null;
   file_name: string;
   file_type: string | null;

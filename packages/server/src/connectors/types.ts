@@ -49,6 +49,8 @@ export type ConnectorCredentials = OAuthCredentials | ApiKeyCredentials | Servic
  */
 export interface SyncedItem {
   providerFileId: string;
+  providerMessageId?: string;
+  threadId?: string;
   providerUrl: string | null;
   fileName: string;
   fileType: string | null;

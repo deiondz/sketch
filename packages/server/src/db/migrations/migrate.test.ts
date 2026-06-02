@@ -40,7 +40,7 @@ describe("runMigrations — full sequence", () => {
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
 
-    expect(rows.rows).toHaveLength(70);
+    expect(rows.rows).toHaveLength(71);
   });
 
   it("records migrations with the correct names in order", async () => {
@@ -107,6 +107,7 @@ describe("runMigrations — full sequence", () => {
     expect(names[67]).toBe("072-api-tokens");
     expect(names[68]).toBe("073-external-mcp-tool-calls");
     expect(names[69]).toBe("074-enrichment-retry-backoff");
+    expect(names[70]).toBe("075-message-id-idempotency");
   });
 
   it("creates the users table", async () => {
@@ -228,7 +229,7 @@ describe("runMigrations — full sequence", () => {
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
 
-    expect(rows.rows).toHaveLength(70);
+    expect(rows.rows).toHaveLength(71);
   });
 });
 
@@ -260,6 +261,6 @@ describe("runMigrations — incremental upgrade", () => {
     const rows = await sql<{ name: string }>`
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
-    expect(rows.rows).toHaveLength(70);
+    expect(rows.rows).toHaveLength(71);
   });
 });

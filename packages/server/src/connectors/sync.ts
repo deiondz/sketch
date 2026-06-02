@@ -24,6 +24,7 @@ import { runEnrichment } from "./enrichment";
 import { runPostSyncGraphPipeline } from "./post-sync";
 import { getConnector } from "./registry";
 import { emitFactsForSyncedItem } from "./sync-facts";
+import { getSyncIdentityForItem, syncIdentityKey } from "./sync-identity";
 import { loadExistingContentHashes, processSyncedItem } from "./sync-item";
 import { buildSyncNameResolver } from "./sync-name-resolution";
 import { reconcileConnectorSync } from "./sync-reconcile";
@@ -177,11 +178,11 @@ export async function runConnectorSync(
       errors: [],
     };
 
-    const seenProviderFileIds = new Set<string>();
+    const seenSyncIdentityKeys = new Set<string>();
     const affectedIndexedFileIds = new Set<string>();
 
     const connectorType = config.connector_type as ConnectorType;
-    const existingHashes = await loadExistingContentHashes(db, connectorType);
+    const existingHashes = await loadExistingContentHashes(db, connectorType, config.id);
     const resolveNameToEmail = await buildSyncNameResolver(db);
     const syncRunId = randomUUID();
     const factContext = {
@@ -224,7 +225,7 @@ export async function runConnectorSync(
       },
     })) {
       try {
-        seenProviderFileIds.add(item.providerFileId);
+        seenSyncIdentityKeys.add(syncIdentityKey(getSyncIdentityForItem(item, config.id, connectorType)));
 
         const itemResult = await processSyncedItem({
           db,
@@ -282,14 +283,14 @@ export async function runConnectorSync(
       }
     }
 
-    if (!config.sync_cursor && seenProviderFileIds.size > 0) {
+    if (!config.sync_cursor && seenSyncIdentityKeys.size > 0) {
       const reconcileResult = await reconcileConnectorSync({
         db,
         factRepo,
         connectorConfigId: config.id,
         connectorType,
         syncRunId,
-        seenProviderFileIds,
+        seenSyncIdentityKeys,
         allowLargeReconcile: appConfig?.SYNC_ALLOW_LARGE_RECONCILE,
         maxReconcileRatio: appConfig?.SYNC_MAX_RECONCILE_RATIO,
         encryptionKey: appConfig?.ENCRYPTION_KEY,
