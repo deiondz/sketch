@@ -460,6 +460,7 @@ describe("workflow invoke API", () => {
       mode: "target",
       platform: "slack",
       target: "C999",
+      threadTs: null,
       messageRef: "1712345678.000000",
     });
   });
@@ -495,6 +496,7 @@ describe("workflow invoke API", () => {
       mode: "target",
       platform: "slack",
       target: "C_OUTPUT",
+      threadTs: null,
       messageRef: "1712345678.000000",
     });
   });

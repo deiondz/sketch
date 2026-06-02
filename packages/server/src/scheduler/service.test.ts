@@ -627,7 +627,7 @@ describe("executeTask() delivery routing", () => {
     expect((deps._slack as ReturnType<typeof buildMockSlack>)?.postThreadReply).not.toHaveBeenCalled();
   });
 
-  it("Slack channel + fresh + threadTs: sendMessage calls postThreadReply", async () => {
+  it("Slack channel + fresh + source threadTs: sendMessage posts top-level by default", async () => {
     const deps = buildDeps(db);
     const scheduler = new TaskScheduler(deps as never);
 
@@ -638,6 +638,32 @@ describe("executeTask() delivery routing", () => {
       delivery_target: "C_CHANNEL1",
       session_mode: "fresh",
       thread_ts: "1234567890.000100",
+    });
+
+    await scheduler.executeTask(row as ScheduledTaskRow);
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    await lastExecuteAutomationParams?.sendMessage?.("Thread reply");
+
+    expect((deps._slack as ReturnType<typeof buildMockSlack>)?.postThreadReply).not.toHaveBeenCalled();
+    expect((deps._slack as ReturnType<typeof buildMockSlack>)?.postMessage).toHaveBeenCalledWith(
+      "C_CHANNEL1",
+      "Thread reply",
+    );
+  });
+
+  it("Slack channel + outputThreadTs: sendMessage calls postThreadReply", async () => {
+    const deps = buildDeps(db);
+    const scheduler = new TaskScheduler(deps as never);
+
+    const row = await repo.add({
+      ...baseTaskFields,
+      platform: "slack",
+      context_type: "channel",
+      delivery_target: "C_CHANNEL1",
+      session_mode: "fresh",
+      thread_ts: "source-thread",
+      output_thread_ts: "1234567890.000100",
     });
 
     await scheduler.executeTask(row as ScheduledTaskRow);
