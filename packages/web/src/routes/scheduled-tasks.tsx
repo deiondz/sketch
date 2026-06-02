@@ -5,11 +5,13 @@ import {
   CheckCircleIcon,
   CheckIcon,
   ClockIcon,
+  CodeIcon,
   CopySimpleIcon,
   DotsThreeIcon,
   LightningIcon,
   PauseIcon,
   PlayIcon,
+  RobotIcon,
   SlackLogoIcon,
   SpinnerGapIcon,
   TrashIcon,
@@ -486,10 +488,10 @@ function StepsList({ task }: { task: ScheduledTaskListItem }) {
     contentByStepId.set(row.step_id, row);
   }
 
-  const stepTypeIcon = (type: string) => {
-    if (type === "trigger") return "\u26a1";
-    if (type === "agent") return "\ud83e\udd16";
-    return "\u25fb";
+  const StepTypeIcon = ({ type }: { type: string }) => {
+    if (type === "trigger") return <LightningIcon size={14} weight="bold" />;
+    if (type === "agent") return <RobotIcon size={14} weight="bold" />;
+    return <CodeIcon size={14} weight="bold" />;
   };
 
   const stepTypeLabel = (type: string) => {
@@ -532,7 +534,9 @@ function StepsList({ task }: { task: ScheduledTaskListItem }) {
                 aria-expanded={hasContent ? isExpanded : undefined}
               >
                 <span className="w-5 text-right text-xs text-muted-foreground">{i + 1}.</span>
-                <span>{stepTypeIcon(step.type)}</span>
+                <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+                  <StepTypeIcon type={step.type} />
+                </span>
                 <span className="text-xs text-muted-foreground">{stepTypeLabel(step.type)}:</span>
                 <span className="flex-1 text-foreground">{step.label}</span>
                 {hasContent ? (
