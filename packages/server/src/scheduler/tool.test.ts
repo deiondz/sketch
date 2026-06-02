@@ -688,6 +688,47 @@ describe("handleManageScheduledTasks — update", () => {
     );
   });
 
+  it("clears Slack thread delivery when retargeting to a channel", async () => {
+    const scheduler = makeMockScheduler();
+    await handleManageScheduledTasks(
+      {
+        action: "update",
+        task_id: "task-1",
+        delivery: { platform: "slack", targetType: "channel", targetId: "COPS" },
+      },
+      { scheduler, stepContentRepo, taskContext: channelThreadContext },
+    );
+
+    expect(scheduler.updateTask).toHaveBeenCalledWith(
+      "task-1",
+      expect.objectContaining({
+        outputPlatform: "slack",
+        outputTarget: "COPS",
+        outputThreadTs: null,
+      }),
+    );
+  });
+
+  it("does not clear Slack thread delivery for mode-only delivery updates", async () => {
+    const scheduler = makeMockScheduler();
+    await handleManageScheduledTasks(
+      {
+        action: "update",
+        task_id: "task-1",
+        delivery: { mode: "silent" },
+      },
+      { scheduler, stepContentRepo, taskContext: channelThreadContext },
+    );
+
+    expect(scheduler.updateTask).toHaveBeenCalledWith(
+      "task-1",
+      expect.objectContaining({
+        outputMode: "silent",
+      }),
+    );
+    expect((scheduler.updateTask as ReturnType<typeof vi.fn>).mock.calls[0][1]).not.toHaveProperty("outputThreadTs");
+  });
+
   it("normalizes schedule fields when updating steps to a Canvas-managed trigger", async () => {
     const scheduler = makeMockScheduler();
     await handleManageScheduledTasks(

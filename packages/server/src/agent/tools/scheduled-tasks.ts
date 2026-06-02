@@ -207,11 +207,14 @@ function buildDeliveryFields(params: ManageScheduledTasksParams, ctx: TaskContex
   const outputTarget = delivery?.targetId ?? params.output_target;
   const outputMode = delivery?.mode ?? params.output_mode;
   let outputThreadTs = params.output_thread_ts;
+  const hasDeliveryTarget = delivery && (delivery.targetId !== undefined || delivery.targetType !== undefined);
 
   if (delivery && hasOwn(delivery, "threadTs")) {
     outputThreadTs = delivery.threadTs ?? null;
   } else if (delivery?.targetType === "thread") {
     outputThreadTs = ctx.threadTs ?? null;
+  } else if (hasDeliveryTarget) {
+    outputThreadTs = null;
   }
 
   return {
