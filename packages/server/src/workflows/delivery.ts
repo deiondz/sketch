@@ -43,8 +43,8 @@ function inferTargetType(
 }
 
 export function resolveWorkflowDelivery(task: ScheduledTaskRow): WorkflowDelivery {
-  const platform = normalizePlatform(task.output_platform ?? task.platform);
   const targetId = task.output_target ?? task.delivery_target;
+  const platform = normalizePlatform(task.output_target ? (task.output_platform ?? task.platform) : task.platform);
   const threadTs = platform === "slack" ? (task.output_thread_ts ?? null) : null;
   return {
     platform,
