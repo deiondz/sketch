@@ -32,7 +32,7 @@ import type { Logger } from "../logger";
 import type { QueueManager } from "../queue";
 import type { SlackBot } from "../slack/bot";
 import type { WhatsAppBot } from "../whatsapp/bot";
-import { resolveWorkflowDelivery } from "../workflows/delivery";
+import { isSlackDmChannelId, isSlackUserId, resolveWorkflowDelivery } from "../workflows/delivery";
 import { type AutomationExecutionResult, executeAutomation } from "../workflows/runtime";
 import { parseOnceSchedule } from "./parse-once";
 import { getScheduledTaskRowQueueKey } from "./queue-key";
@@ -256,7 +256,17 @@ export class TaskScheduler {
       }
 
       return async (text) => {
-        await slack.postMessage(delivery.targetId, text);
+        let targetId = delivery.targetId;
+        if (delivery.targetType === "dm" && isSlackUserId(targetId) && !isSlackDmChannelId(targetId)) {
+          const settings = await this.deps.settingsRepo.get();
+          const dmChannelId = await slack.openDmChannel(targetId, settings?.slack_bot_token ?? undefined);
+          if (!dmChannelId) {
+            logger.warn({ taskId: task.id, slackUserId: targetId }, "TaskScheduler: failed to open Slack DM channel");
+            return;
+          }
+          targetId = dmChannelId;
+        }
+        await slack.postMessage(targetId, text);
       };
     }
 

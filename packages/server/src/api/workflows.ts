@@ -15,7 +15,7 @@ import type { IntegrationProvider } from "../integrations/types";
 import type { Logger } from "../logger";
 import type { SlackBot } from "../slack/bot";
 import type { WhatsAppBot } from "../whatsapp/bot";
-import { resolveWorkflowDelivery } from "../workflows/delivery";
+import { isSlackDmChannelId, isSlackUserId, resolveWorkflowDelivery } from "../workflows/delivery";
 import { executeAutomation } from "../workflows/runtime";
 
 const deliveryModeSchema = z.enum(["silent", "target"]).default("silent");
@@ -183,7 +183,15 @@ function createDelivery(task: ScheduledTaskRow, deps: WorkflowRouteDeps) {
           delivery.messageRef = messageRef;
           return;
         }
-        const messageRef = await slack.postMessage(resolved.targetId, text);
+        let targetId = resolved.targetId;
+        if (resolved.targetType === "dm" && isSlackUserId(targetId) && !isSlackDmChannelId(targetId)) {
+          const dmChannelId = await slack.openDmChannel(targetId);
+          if (!dmChannelId) {
+            throw new WorkflowApiError("NOT_CONNECTED", "Could not open Slack DM channel");
+          }
+          targetId = dmChannelId;
+        }
+        const messageRef = await slack.postMessage(targetId, text);
         delivery.messageRef = messageRef;
       },
     };

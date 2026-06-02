@@ -12,6 +12,14 @@ export interface WorkflowDelivery {
   mode: DeliveryMode;
 }
 
+export function isSlackUserId(value: string): boolean {
+  return value.startsWith("U") || value.startsWith("W");
+}
+
+export function isSlackDmChannelId(value: string): boolean {
+  return value.startsWith("D");
+}
+
 function normalizePlatform(value: string | null): DeliveryPlatform {
   return value === "whatsapp" ? "whatsapp" : "slack";
 }
@@ -30,7 +38,7 @@ function inferTargetType(
     return targetId.endsWith("@g.us") ? "group" : "dm";
   }
   if (threadTs) return "thread";
-  if (fallbackContextType === "dm" || targetId.startsWith("D") || targetId.startsWith("U")) return "dm";
+  if (fallbackContextType === "dm" || isSlackDmChannelId(targetId) || isSlackUserId(targetId)) return "dm";
   return "channel";
 }
 

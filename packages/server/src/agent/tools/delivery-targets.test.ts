@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createChannelRepository } from "../../db/repositories/channels";
+import { createUserRepository } from "../../db/repositories/users";
 import { createWhatsAppGroupRepository } from "../../db/repositories/whatsapp-groups";
 import type { DB } from "../../db/schema";
 import type { SlackBot } from "../../slack/bot";
@@ -80,6 +81,49 @@ describe("handleSearchDeliveryTargets", () => {
         targetType: "channel",
         targetId: "CENG",
         label: "#engineering",
+        canDeliver: true,
+      },
+    ]);
+  });
+
+  it("finds Slack DM targets by name, email, or Slack user id", async () => {
+    const users = createUserRepository(db);
+    await users.create({ name: "Roopak Nijhara", email: "roopak@canvasx.ai", slackUserId: "UROOPAK" });
+    await users.create({ name: "Sketch Agent", type: "agent", slackUserId: "UAGENT" });
+
+    const matches = parseMatches(await handleSearchDeliveryTargets({ query: "roopak", platform: "slack" }, { db }));
+
+    expect(matches).toEqual([
+      {
+        platform: "slack",
+        targetType: "dm",
+        targetId: "UROOPAK",
+        label: "Roopak Nijhara <roopak@canvasx.ai>",
+        canDeliver: true,
+      },
+    ]);
+  });
+
+  it("lists Slack DM targets when targetType is dm", async () => {
+    const users = createUserRepository(db);
+    await users.create({ name: "Alice", email: "alice@test.com", slackUserId: "UALICE" });
+    await users.create({ name: "Bob", slackUserId: "UBOB" });
+
+    const matches = parseMatches(await handleSearchDeliveryTargets({ platform: "slack", targetType: "dm" }, { db }));
+
+    expect(matches).toEqual([
+      {
+        platform: "slack",
+        targetType: "dm",
+        targetId: "UALICE",
+        label: "Alice <alice@test.com>",
+        canDeliver: true,
+      },
+      {
+        platform: "slack",
+        targetType: "dm",
+        targetId: "UBOB",
+        label: "Bob",
         canDeliver: true,
       },
     ]);

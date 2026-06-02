@@ -7,14 +7,14 @@ const searchDeliveryTargetsSchema = {
   query: z
     .string()
     .optional()
-    .describe("Optional target name to search, such as 'engineering' or 'ops'. Omit to list deliverable targets."),
+    .describe("Optional target name to search, such as 'engineering', 'ops', or a person name/email."),
   platform: z.enum(["slack", "whatsapp"]).optional(),
-  targetType: z.enum(["channel", "group"]).optional(),
+  targetType: z.enum(["channel", "dm", "group"]).optional(),
 };
 
 interface DeliveryTargetMatch {
   platform: "slack" | "whatsapp";
-  targetType: "channel" | "group";
+  targetType: "channel" | "dm" | "group";
   targetId: string;
   label: string;
   canDeliver: boolean;
@@ -29,7 +29,7 @@ function matchesQuery(value: string, query: string): boolean {
 }
 
 export async function handleSearchDeliveryTargets(
-  params: { query?: string; platform?: "slack" | "whatsapp"; targetType?: "channel" | "group" },
+  params: { query?: string; platform?: "slack" | "whatsapp"; targetType?: "channel" | "dm" | "group" },
   deps: Pick<SketchMcpDeps, "db" | "getSlack">,
 ): Promise<ToolResult> {
   if (!deps.db) {
@@ -75,6 +75,38 @@ export async function handleSearchDeliveryTargets(
     }
   }
 
+  if (
+    (!params.platform || params.platform === "slack") &&
+    (!params.targetType || params.targetType === "dm") &&
+    (query || params.targetType === "dm")
+  ) {
+    const rows = await deps.db
+      .selectFrom("users")
+      .select(["name", "email", "slack_user_id"])
+      .where("type", "!=", "agent")
+      .where("slack_user_id", "is not", null)
+      .where((eb) =>
+        eb.or([
+          eb(sql`lower(name)`, "like", `%${query}%`),
+          eb(sql`lower(coalesce(email, ''))`, "like", `%${query}%`),
+          eb(sql`lower(coalesce(slack_user_id, ''))`, "like", `%${query}%`),
+        ]),
+      )
+      .orderBy("name", "asc")
+      .limit(25)
+      .execute();
+
+    for (const row of rows) {
+      matches.push({
+        platform: "slack",
+        targetType: "dm",
+        targetId: row.slack_user_id as string,
+        label: row.email ? `${row.name} <${row.email}>` : row.name,
+        canDeliver: true,
+      });
+    }
+  }
+
   if ((!params.platform || params.platform === "whatsapp") && (!params.targetType || params.targetType === "group")) {
     const rows = await deps.db
       .selectFrom("whatsapp_groups")
@@ -107,7 +139,7 @@ export async function handleSearchDeliveryTargets(
 export function createSearchDeliveryTargetsTool(deps: SketchMcpDeps) {
   return tool(
     "SearchDeliveryTargets",
-    "Search/list deliverable Slack channels and WhatsApp groups. Omit query to list targets.",
+    "Search/list deliverable Slack channels, Slack DMs, and WhatsApp groups. Use targetType='dm' to list Slack people.",
     searchDeliveryTargetsSchema,
     async (params) => handleSearchDeliveryTargets(params, deps),
   );

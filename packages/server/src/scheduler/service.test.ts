@@ -74,6 +74,7 @@ function buildMockSlack() {
   return {
     postMessage: vi.fn().mockResolvedValue("ts-123"),
     postThreadReply: vi.fn().mockResolvedValue("ts-reply"),
+    openDmChannel: vi.fn().mockResolvedValue("D_OPENED"),
     isConnected: true,
   };
 }
@@ -599,6 +600,33 @@ describe("executeTask() delivery routing", () => {
 
     expect((deps._slack as ReturnType<typeof buildMockSlack>)?.postMessage).toHaveBeenCalledWith(
       "D_DM_CHANNEL",
+      "Hello from task",
+    );
+    expect((deps._slack as ReturnType<typeof buildMockSlack>)?.openDmChannel).not.toHaveBeenCalled();
+  });
+
+  it("Slack DM user id: sendMessage opens the DM channel before posting", async () => {
+    const deps = buildDeps(db);
+    const scheduler = new TaskScheduler(deps as never);
+
+    const row = await repo.add({
+      ...baseTaskFields,
+      platform: "slack",
+      context_type: "dm",
+      delivery_target: "URECIPIENT",
+    });
+
+    await scheduler.executeTask(row as ScheduledTaskRow);
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    await lastExecuteAutomationParams?.sendMessage?.("Hello from task");
+
+    expect((deps._slack as ReturnType<typeof buildMockSlack>)?.openDmChannel).toHaveBeenCalledWith(
+      "URECIPIENT",
+      undefined,
+    );
+    expect((deps._slack as ReturnType<typeof buildMockSlack>)?.postMessage).toHaveBeenCalledWith(
+      "D_OPENED",
       "Hello from task",
     );
   });

@@ -9,7 +9,7 @@ import { createUserRepository } from "../db/repositories/users";
 import { createWhatsAppGroupRepository } from "../db/repositories/whatsapp-groups";
 import type { DB, ScheduledTasksTable } from "../db/schema";
 import { formatIntervalScheduleLabel, normalizeScheduleTriggerStepsJson } from "../scheduler/trigger-metadata";
-import { type WorkflowDelivery, resolveWorkflowDelivery } from "../workflows/delivery";
+import { type WorkflowDelivery, isSlackUserId, resolveWorkflowDelivery } from "../workflows/delivery";
 import type { WorkflowStep } from "../workflows/types";
 
 type ScheduledTaskRow = Selectable<ScheduledTasksTable>;
@@ -148,6 +148,18 @@ async function buildTaskListItems(db: Kysely<DB>, rows: ScheduledTaskRow[]): Pro
       }),
     ),
   ];
+  const slackUserIds = [
+    ...new Set(
+      rows.flatMap((row) => {
+        const ids: string[] = [];
+        const delivery = resolveWorkflowDelivery(row);
+        if (delivery.platform === "slack" && delivery.targetType === "dm" && isSlackUserId(delivery.targetId)) {
+          ids.push(delivery.targetId);
+        }
+        return ids;
+      }),
+    ),
+  ];
   const whatsappGroupJids = [
     ...new Set(
       rows.flatMap((row) => {
@@ -172,6 +184,12 @@ async function buildTaskListItems(db: Kysely<DB>, rows: ScheduledTaskRow[]): Pro
       return [id, channel?.name ?? null] as const;
     }),
   );
+  const slackUserEntries = await Promise.all(
+    slackUserIds.map(async (id) => {
+      const user = await users.findBySlackId(id);
+      return [id, user?.name ?? user?.email ?? null] as const;
+    }),
+  );
   const groupEntries = await Promise.all(
     whatsappGroupJids.map(async (jid) => {
       const group = await whatsappGroups.getByJid(jid);
@@ -181,6 +199,7 @@ async function buildTaskListItems(db: Kysely<DB>, rows: ScheduledTaskRow[]): Pro
 
   const creatorNames = new Map(userEntries);
   const channelNames = new Map(channelEntries);
+  const slackUserNames = new Map(slackUserEntries);
   const groupNames = new Map(groupEntries);
 
   // Single grouped query — avoids N+1 per task.
@@ -226,6 +245,8 @@ async function buildTaskListItems(db: Kysely<DB>, rows: ScheduledTaskRow[]): Pro
       if (delivery.threadTs) deliveryLabel = `${deliveryLabel} · thread`;
     } else if (delivery.platform === "whatsapp" && delivery.targetType === "group") {
       deliveryLabel = groupNames.get(delivery.targetId) ?? delivery.targetId;
+    } else if (delivery.platform === "slack" && delivery.targetType === "dm" && isSlackUserId(delivery.targetId)) {
+      deliveryLabel = slackUserNames.get(delivery.targetId) ?? delivery.targetId;
     } else if (delivery.targetType === "dm" && creatorName && delivery.targetId === row.delivery_target) {
       deliveryLabel = creatorName;
     }
