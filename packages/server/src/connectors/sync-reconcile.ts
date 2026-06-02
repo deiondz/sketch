@@ -90,6 +90,7 @@ async function deleteMaterializedFactMentions(
   if (indexedFileIds.length === 0) return;
   const sources = [
     `${connectorType}_attendee`,
+    `${connectorType}_correspondent`,
     `${connectorType}_assignee`,
     `${connectorType}_author`,
     `${connectorType}_parent_entity`,

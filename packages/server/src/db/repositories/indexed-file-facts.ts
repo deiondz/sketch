@@ -5,6 +5,7 @@ import type { DB } from "../schema";
 
 export type IndexedFileFactType =
   | "attendee"
+  | "correspondent"
   | "assignee"
   | "author"
   | "parent_entity"
@@ -15,6 +16,7 @@ export type IndexedFileFactType =
 
 export type IndexedFileFactRelation =
   | "attended"
+  | "corresponded"
   | "assigned"
   | "authored"
   | "mentioned"
@@ -137,9 +139,10 @@ function validateRaw(input: UpsertIndexedFileFactInput): string | null {
   }
   const raw = input.raw as Record<string, unknown>;
 
-  if (input.factType === "attendee") {
-    if (!hasString(raw, "providerFileId") || !isRecord(raw.attendee)) {
-      throw new Error("attendee facts require raw.providerFileId and raw.attendee");
+  if (input.factType === "attendee" || input.factType === "correspondent") {
+    const rawKey = input.factType === "attendee" ? "attendee" : "correspondent";
+    if (!hasString(raw, "providerFileId") || !isRecord(raw[rawKey])) {
+      throw new Error(`${input.factType} facts require raw.providerFileId and raw.${rawKey}`);
     }
   } else if (input.factType === "assignee") {
     if (!hasString(raw, "providerFileId") || !isRecord(raw.assignee) || !hasString(raw, "sourceRefKey")) {

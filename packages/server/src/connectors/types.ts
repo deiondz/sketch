@@ -142,6 +142,7 @@ export type PersonEntitySeedCallback = (seed: PersonEntitySeed) => Promise<void>
 
 export type IndexedFileFactRaw =
   | { providerFileId: string; attendee: { name?: string; email?: string } }
+  | { providerFileId: string; correspondent: { name?: string; email?: string; sourceId?: string } }
   | { providerFileId: string; assignee: { name: string; email?: string }; sourceRefKey: string }
   | { providerFileId: string; author: { name?: string; email?: string; sourceId?: string } }
   | { providerFileId: string; parent: { source: string; sourceId: string; contextSnippet?: string } }
