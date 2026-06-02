@@ -81,6 +81,10 @@ describe("Gmail connector", () => {
       const path = url.pathname;
       const q = url.searchParams.get("q");
 
+      if (path === "/gmail/v1/users/me/profile") {
+        return jsonResponse({ historyId: "history-start" });
+      }
+
       if (path === "/gmail/v1/users/me/messages" && q?.startsWith("newer_than")) {
         return jsonResponse({
           messages: [{ id: "retained" }, { id: "bulk" }],
@@ -119,14 +123,7 @@ describe("Gmail connector", () => {
     });
 
     const suppressed: Array<{ providerFileId: string; reason: string }> = [];
-    const credentials: OAuthCredentials = {
-      type: "oauth",
-      access_token: "token",
-      refresh_token: "refresh",
-      client_id: "client",
-      client_secret: "secret",
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
-    };
+    const credentials = validCredentials();
 
     const items: EmailSyncedItem[] = [];
     for await (const item of connector.sync({
@@ -155,8 +152,127 @@ describe("Gmail connector", () => {
     expect(items[0].emailEnvelope.connectorConfigId).toBe("connector-gmail");
     expect(suppressed).toEqual([{ providerFileId: "bulk", reason: "bulk" }]);
   });
+
+  it("returns the history id snapshotted before incremental message processing", async () => {
+    const connector = createGmailConnector();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      const path = url.pathname;
+
+      if (path === "/gmail/v1/users/me/profile") {
+        return jsonResponse({ historyId: "history-before-run" });
+      }
+
+      if (path === "/gmail/v1/users/me/history") {
+        expect(url.searchParams.get("startHistoryId")).toBe("history-old");
+        return jsonResponse({ history: [{ messagesAdded: [{ message: { id: "retained" } }] }] });
+      }
+
+      if (path.endsWith("/messages/retained")) {
+        return jsonResponse(gmailMessage("retained"));
+      }
+
+      throw new Error(`unexpected fetch ${url.toString()}`);
+    });
+
+    const credentials = validCredentials();
+    const items: EmailSyncedItem[] = [];
+    for await (const item of connector.sync({
+      connectorConfigId: "connector-gmail",
+      credentials,
+      scopeConfig: {},
+      cursor: JSON.stringify({
+        historyId: "history-old",
+        reciprocityEmails: ["jane@example.com"],
+      }),
+      logger,
+      ownerEmail: "owner@canvasx.ai",
+    })) {
+      items.push(item as EmailSyncedItem);
+    }
+
+    const nextCursor = JSON.parse(
+      (await connector.getCursor({ credentials, scopeConfig: {}, currentCursor: null, logger })) ?? "{}",
+    );
+
+    expect(fetchSpy).toHaveBeenCalled();
+    expect(items).toHaveLength(1);
+    expect(nextCursor).toMatchObject({ mode: "history", historyId: "history-before-run" });
+  });
+
+  it("stores a list continuation cursor when the initial window hits the per-run cap", async () => {
+    const connector = createGmailConnector();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      const path = url.pathname;
+      const q = url.searchParams.get("q");
+
+      if (path === "/gmail/v1/users/me/profile") {
+        return jsonResponse({ historyId: "history-start" });
+      }
+
+      if (path === "/gmail/v1/users/me/messages" && q?.startsWith("newer_than")) {
+        return jsonResponse({
+          messages: [{ id: "sent-page" }],
+          nextPageToken: "page-2",
+        });
+      }
+
+      if (path === "/gmail/v1/users/me/messages" && q?.startsWith("in:sent")) {
+        return jsonResponse({ messages: [] });
+      }
+
+      if (path.endsWith("/messages/sent-page")) {
+        return jsonResponse(
+          gmailMessage("sent-page", {
+            from: "Owner <owner@canvasx.ai>",
+            to: "Jane Doe <jane@example.com>",
+            labels: ["SENT"],
+          }),
+        );
+      }
+
+      throw new Error(`unexpected fetch ${url.toString()}`);
+    });
+
+    const credentials = validCredentials();
+    const items: EmailSyncedItem[] = [];
+    for await (const item of connector.sync({
+      connectorConfigId: "connector-gmail",
+      credentials,
+      scopeConfig: { maxMessages: 1, maxReciprocitySent: 1 },
+      cursor: null,
+      logger,
+      ownerEmail: "owner@canvasx.ai",
+    })) {
+      items.push(item as EmailSyncedItem);
+    }
+
+    const nextCursor = JSON.parse(
+      (await connector.getCursor({ credentials, scopeConfig: {}, currentCursor: null, logger })) ?? "{}",
+    );
+
+    expect(items).toHaveLength(1);
+    expect(nextCursor).toMatchObject({
+      mode: "list",
+      historyId: "history-start",
+      pageToken: "page-2",
+    });
+    expect(nextCursor.reciprocityEmails).toContain("jane@example.com");
+  });
 });
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+}
+
+function validCredentials(): OAuthCredentials {
+  return {
+    type: "oauth",
+    access_token: "token",
+    refresh_token: "refresh",
+    client_id: "client",
+    client_secret: "secret",
+    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+  };
 }

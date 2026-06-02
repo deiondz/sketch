@@ -52,9 +52,9 @@ interface GmailHistoryRecord {
   messagesDeleted?: Array<{ message?: GmailMessageRef }>;
 }
 
-interface GmailCursor {
-  historyId: string;
-}
+type GmailCursor =
+  | { mode?: "history"; historyId: string; reciprocityEmails?: string[] }
+  | { mode: "list"; historyId: string; query: string; pageToken: string; reciprocityEmails?: string[] };
 
 function assertOAuth(credentials: ConnectorCredentials): asserts credentials is OAuthCredentials {
   if (credentials.type !== "oauth") {
@@ -71,10 +71,36 @@ function parseCursor(cursor: string | null): GmailCursor | null {
   if (!cursor) return null;
   try {
     const parsed = JSON.parse(cursor) as Partial<GmailCursor>;
-    return parsed.historyId ? { historyId: parsed.historyId } : null;
+    if (!parsed.historyId) return null;
+    if (parsed.mode === "list" && parsed.query && parsed.pageToken) {
+      return {
+        mode: "list",
+        historyId: parsed.historyId,
+        query: parsed.query,
+        pageToken: parsed.pageToken,
+        reciprocityEmails: parsed.reciprocityEmails,
+      };
+    }
+    return {
+      mode: "history",
+      historyId: parsed.historyId,
+      reciprocityEmails: parsed.reciprocityEmails,
+    };
   } catch {
     return null;
   }
+}
+
+function serializeCursor(cursor: GmailCursor): string {
+  return JSON.stringify(cursor);
+}
+
+function cursorReciprocity(cursor: GmailCursor | null): Set<string> {
+  return new Set(cursor?.reciprocityEmails ?? []);
+}
+
+function withReciprocity<T extends GmailCursor>(cursor: T, reciprocity: ReadonlySet<string>): T {
+  return { ...cursor, reciprocityEmails: [...reciprocity].slice(0, 5000) };
 }
 
 async function gmailRequest(
@@ -209,17 +235,21 @@ async function listMessageRefs(
   accessToken: string,
   params: Record<string, string>,
   maxMessages: number,
-): Promise<GmailMessageRef[]> {
+): Promise<{ refs: GmailMessageRef[]; nextPageToken?: string }> {
   const refs: GmailMessageRef[] = [];
   let pageToken: string | undefined;
   do {
     const result = (await gmailRequest("/users/me/messages", accessToken, {
-      params: { ...params, pageToken: pageToken ?? "", maxResults: String(Math.min(100, maxMessages - refs.length)) },
+      params: {
+        ...params,
+        pageToken: pageToken ?? params.pageToken ?? "",
+        maxResults: String(Math.min(100, maxMessages - refs.length)),
+      },
     })) as { messages?: GmailMessageRef[]; nextPageToken?: string };
     refs.push(...(result.messages ?? []));
     pageToken = result.nextPageToken;
   } while (pageToken && refs.length < maxMessages);
-  return refs.slice(0, maxMessages);
+  return { refs: refs.slice(0, maxMessages), nextPageToken: pageToken };
 }
 
 async function getMessage(accessToken: string, id: string): Promise<GmailMessage> {
@@ -249,6 +279,11 @@ async function getNormalizedMessages(
   return messages;
 }
 
+async function getProfileHistoryId(accessToken: string): Promise<string | null> {
+  const profile = (await gmailRequest("/users/me/profile", accessToken)) as { historyId?: string };
+  return profile.historyId ?? null;
+}
+
 async function loadRecentSentMessages(
   accessToken: string,
   ownerEmail: string | null,
@@ -257,17 +292,34 @@ async function loadRecentSentMessages(
 ): Promise<NormalizedEmail[]> {
   const days = parsePositiveInt(scopeConfig.reciprocityDays, DEFAULT_RECIPROCITY_DAYS, 3650);
   const maxMessages = parsePositiveInt(scopeConfig.maxReciprocitySent, DEFAULT_MAX_RECIPROCITY_SENT, 2000);
-  const refs = await listMessageRefs(accessToken, { q: `in:sent newer_than:${days}d` }, maxMessages);
+  const { refs, nextPageToken } = await listMessageRefs(accessToken, { q: `in:sent newer_than:${days}d` }, maxMessages);
+  if (nextPageToken) {
+    logger.warn(
+      { maxMessages, days },
+      "Gmail sent reciprocity bootstrap hit its per-run cap; continuing with partial reciprocity seed",
+    );
+  }
   return getNormalizedMessages(accessToken, refs, ownerEmail, logger);
+}
+
+function mergeReciprocity(
+  base: ReadonlySet<string>,
+  emails: NormalizedEmail[],
+  recentSent: NormalizedEmail[] = [],
+): Set<string> {
+  const reciprocity = new Set(base);
+  for (const email of updateReciprocitySet([...recentSent, ...emails], emails[0]?.ownerEmail ?? null)) {
+    reciprocity.add(email);
+  }
+  return reciprocity;
 }
 
 async function* emitFilteredEmails(
   connectorConfigId: string,
   emails: NormalizedEmail[],
-  recentSent: NormalizedEmail[],
+  reciprocity: ReadonlySet<string>,
   onEmailSuppressed: ((record: SuppressedEmailRecord) => Promise<void>) | undefined,
 ): AsyncGenerator<ReturnType<typeof emailToSyncedItem>> {
-  const reciprocity = updateReciprocitySet([...recentSent, ...emails], emails[0]?.ownerEmail ?? null);
   for (const email of emails) {
     const decision = shouldSuppressEmail(email, reciprocity);
     if (decision.suppressed) {
@@ -290,17 +342,40 @@ async function* syncFullMailbox(
   ownerEmail: string | null,
   logger: Logger,
   onEmailSuppressed: ((record: SuppressedEmailRecord) => Promise<void>) | undefined,
+  historyId: string,
+  baseReciprocity: ReadonlySet<string>,
+  setNextCursor: (cursor: GmailCursor) => void,
+  opts?: { query?: string; pageToken?: string; bootstrapReciprocity?: boolean },
 ) {
   const initialDays = parsePositiveInt(scopeConfig.initialDays, DEFAULT_INITIAL_DAYS, 3650);
   const maxMessages = parsePositiveInt(scopeConfig.maxMessages, DEFAULT_MAX_MESSAGES, 5000);
   const query =
-    typeof scopeConfig.query === "string" && scopeConfig.query.trim()
+    opts?.query ??
+    (typeof scopeConfig.query === "string" && scopeConfig.query.trim()
       ? scopeConfig.query.trim()
-      : `newer_than:${initialDays}d (in:inbox OR in:sent)`;
-  const refs = await listMessageRefs(accessToken, { q: query }, maxMessages);
+      : `newer_than:${initialDays}d (in:inbox OR in:sent)`);
+  const { refs, nextPageToken } = await listMessageRefs(
+    accessToken,
+    { q: query, pageToken: opts?.pageToken ?? "" },
+    maxMessages,
+  );
   const emails = await getNormalizedMessages(accessToken, refs, ownerEmail, logger);
-  const recentSent = await loadRecentSentMessages(accessToken, ownerEmail, scopeConfig, logger);
-  yield* emitFilteredEmails(connectorConfigId, emails, recentSent, onEmailSuppressed);
+  const recentSent = opts?.bootstrapReciprocity
+    ? await loadRecentSentMessages(accessToken, ownerEmail, scopeConfig, logger)
+    : [];
+  const reciprocity = mergeReciprocity(baseReciprocity, emails, recentSent);
+
+  if (nextPageToken) {
+    logger.warn(
+      { maxMessages, query },
+      "Gmail initial sync hit its per-run cap; storing continuation cursor before advancing history",
+    );
+    setNextCursor(withReciprocity({ mode: "list", historyId, query, pageToken: nextPageToken }, reciprocity));
+  } else {
+    setNextCursor(withReciprocity({ mode: "history", historyId }, reciprocity));
+  }
+
+  yield* emitFilteredEmails(connectorConfigId, emails, reciprocity, onEmailSuppressed);
 }
 
 async function listHistoryMessageRefs(accessToken: string, historyId: string): Promise<GmailMessageRef[]> {
@@ -335,21 +410,36 @@ async function* syncIncrementalMailbox(
   ownerEmail: string | null,
   logger: Logger,
   onEmailSuppressed: ((record: SuppressedEmailRecord) => Promise<void>) | undefined,
+  fallbackHistoryId: string,
+  setNextCursor: (cursor: GmailCursor) => void,
 ) {
   let refs: GmailMessageRef[];
   try {
     refs = await listHistoryMessageRefs(accessToken, cursor.historyId);
   } catch (err) {
     logger.warn({ err }, "Gmail history cursor expired; falling back to bounded full sync");
-    yield* syncFullMailbox(connectorConfigId, accessToken, scopeConfig, ownerEmail, logger, onEmailSuppressed);
-    return;
+    yield* syncFullMailbox(
+      connectorConfigId,
+      accessToken,
+      scopeConfig,
+      ownerEmail,
+      logger,
+      onEmailSuppressed,
+      fallbackHistoryId,
+      cursorReciprocity(cursor),
+      setNextCursor,
+    );
+    return null;
   }
   const emails = await getNormalizedMessages(accessToken, refs, ownerEmail, logger);
-  const recentSent = await loadRecentSentMessages(accessToken, ownerEmail, scopeConfig, logger);
-  yield* emitFilteredEmails(connectorConfigId, emails, recentSent, onEmailSuppressed);
+  const reciprocity = mergeReciprocity(cursorReciprocity(cursor), emails);
+  yield* emitFilteredEmails(connectorConfigId, emails, reciprocity, onEmailSuppressed);
+  return reciprocity;
 }
 
 export function createGmailConnector(): Connector {
+  let nextCursor: GmailCursor | null = null;
+
   return {
     type: "gmail",
     perUserAuth: true,
@@ -374,8 +464,33 @@ export function createGmailConnector(): Connector {
       assertOAuth(credentials);
       const valid = await ensureValidToken(credentials);
       const parsedCursor = parseCursor(cursor);
+      nextCursor = null;
+
+      if (parsedCursor?.mode === "list") {
+        yield* syncFullMailbox(
+          connectorConfigId,
+          valid.access_token,
+          scopeConfig,
+          ownerEmail ?? null,
+          logger,
+          onEmailSuppressed,
+          parsedCursor.historyId,
+          cursorReciprocity(parsedCursor),
+          (cursor) => {
+            nextCursor = cursor;
+          },
+          { query: parsedCursor.query, pageToken: parsedCursor.pageToken },
+        );
+        return;
+      }
+
+      const startHistoryId = (await getProfileHistoryId(valid.access_token)) ?? parsedCursor?.historyId;
+      if (!startHistoryId) {
+        throw new Error("Gmail profile did not include historyId");
+      }
+
       if (parsedCursor) {
-        yield* syncIncrementalMailbox(
+        const reciprocity = yield* syncIncrementalMailbox(
           connectorConfigId,
           valid.access_token,
           parsedCursor,
@@ -383,7 +498,14 @@ export function createGmailConnector(): Connector {
           ownerEmail ?? null,
           logger,
           onEmailSuppressed,
+          startHistoryId,
+          (cursor) => {
+            nextCursor = cursor;
+          },
         );
+        if (reciprocity) {
+          nextCursor = withReciprocity({ mode: "history", historyId: startHistoryId }, reciprocity);
+        }
       } else {
         yield* syncFullMailbox(
           connectorConfigId,
@@ -392,15 +514,22 @@ export function createGmailConnector(): Connector {
           ownerEmail ?? null,
           logger,
           onEmailSuppressed,
+          startHistoryId,
+          new Set(),
+          (cursor) => {
+            nextCursor = cursor;
+          },
+          { bootstrapReciprocity: true },
         );
       }
     },
 
     async getCursor({ credentials }) {
       assertOAuth(credentials);
+      if (nextCursor) return serializeCursor(nextCursor);
       const valid = await ensureValidToken(credentials);
-      const profile = (await gmailRequest("/users/me/profile", valid.access_token)) as { historyId?: string };
-      return profile.historyId ? JSON.stringify({ historyId: profile.historyId } satisfies GmailCursor) : null;
+      const historyId = await getProfileHistoryId(valid.access_token);
+      return historyId ? serializeCursor({ mode: "history", historyId }) : null;
     },
 
     async refreshTokens(credentials) {
