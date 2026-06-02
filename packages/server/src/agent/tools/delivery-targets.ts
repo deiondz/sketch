@@ -8,17 +8,41 @@ const searchDeliveryTargetsSchema = {
     .string()
     .optional()
     .describe("Optional target name to search, such as 'engineering', 'ops', or a person name/email."),
-  platform: z.enum(["slack", "whatsapp"]).optional(),
-  targetType: z.enum(["channel", "dm", "group"]).optional(),
+  platform: z.enum(["slack", "whatsapp"]).optional().describe("Optional platform filter."),
+  targetType: z.enum(["channel", "dm", "group"]).optional().describe("Optional target type filter."),
+  limit: z.number().int().min(1).max(100).optional().describe("Maximum number of results to return. Defaults to 10."),
+  cursor: z.string().optional().describe("Cursor from a previous response to fetch the next page."),
 };
 
+type DeliveryPlatformFilter = "slack" | "whatsapp";
+type DeliveryTargetTypeFilter = "channel" | "dm" | "group";
+
 interface DeliveryTargetMatch {
-  platform: "slack" | "whatsapp";
-  targetType: "channel" | "dm" | "group";
+  platform: DeliveryPlatformFilter;
+  targetType: DeliveryTargetTypeFilter;
   targetId: string;
   label: string;
   canDeliver: boolean;
 }
+
+interface DeliveryTargetCursor {
+  offset: number;
+  query?: string;
+  platform?: DeliveryPlatformFilter;
+  targetType?: DeliveryTargetTypeFilter;
+  limit?: number;
+}
+
+interface SearchDeliveryTargetsParams {
+  query?: string;
+  platform?: DeliveryPlatformFilter;
+  targetType?: DeliveryTargetTypeFilter;
+  limit?: number;
+  cursor?: string;
+}
+
+const DEFAULT_LIMIT = 10;
+const MAX_LIMIT = 100;
 
 function normalizeQuery(query: string | undefined): string {
   return query?.trim().replace(/^#/, "").toLowerCase() ?? "";
@@ -28,18 +52,48 @@ function matchesQuery(value: string, query: string): boolean {
   return !query || value.toLowerCase().includes(query);
 }
 
+function normalizeLimit(limit: number | undefined): number {
+  if (limit == null || !Number.isFinite(limit)) return DEFAULT_LIMIT;
+  return Math.min(Math.max(Math.trunc(limit), 1), MAX_LIMIT);
+}
+
+function encodeCursor(cursor: DeliveryTargetCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+function decodeCursor(cursor: string | undefined): DeliveryTargetCursor | null {
+  if (!cursor) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as DeliveryTargetCursor;
+    if (!Number.isInteger(decoded.offset) || decoded.offset < 0) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
 export async function handleSearchDeliveryTargets(
-  params: { query?: string; platform?: "slack" | "whatsapp"; targetType?: "channel" | "dm" | "group" },
+  params: SearchDeliveryTargetsParams,
   deps: Pick<SketchMcpDeps, "db" | "getSlack">,
 ): Promise<ToolResult> {
   if (!deps.db) {
     return { content: [{ type: "text", text: "Delivery target search is not available in this context." }] };
   }
 
-  const query = normalizeQuery(params.query);
+  const cursor = decodeCursor(params.cursor);
+  if (params.cursor && !cursor) {
+    return { content: [{ type: "text", text: JSON.stringify({ matches: [], nextCursor: null }, null, 2) }] };
+  }
+
+  const query = normalizeQuery(cursor?.query ?? params.query);
+  const platform = cursor?.platform ?? params.platform;
+  const targetType = cursor?.targetType ?? params.targetType;
+  const limit = normalizeLimit(params.limit ?? cursor?.limit);
+  const offset = cursor?.offset ?? 0;
+  const pageEnd = offset + limit;
   const matches: DeliveryTargetMatch[] = [];
 
-  if ((!params.platform || params.platform === "slack") && (!params.targetType || params.targetType === "channel")) {
+  if ((!platform || platform === "slack") && (!targetType || targetType === "channel")) {
     const slack = deps.getSlack?.() ?? null;
     if (slack) {
       const channels = await slack.listChannels();
@@ -52,7 +106,6 @@ export async function handleSearchDeliveryTargets(
           label: `#${channel.name}`,
           canDeliver: true,
         });
-        if (matches.length >= 25) break;
       }
     } else {
       const rows = await deps.db
@@ -60,7 +113,7 @@ export async function handleSearchDeliveryTargets(
         .select(["slack_channel_id", "name", "type"])
         .where(sql`lower(name)`, "like", `%${query}%`)
         .orderBy("name", "asc")
-        .limit(25)
+        .limit(pageEnd + 1)
         .execute();
 
       for (const row of rows) {
@@ -75,11 +128,7 @@ export async function handleSearchDeliveryTargets(
     }
   }
 
-  if (
-    (!params.platform || params.platform === "slack") &&
-    (!params.targetType || params.targetType === "dm") &&
-    (query || params.targetType === "dm")
-  ) {
+  if ((!platform || platform === "slack") && (!targetType || targetType === "dm")) {
     const rows = await deps.db
       .selectFrom("users")
       .select(["name", "email", "slack_user_id"])
@@ -93,7 +142,7 @@ export async function handleSearchDeliveryTargets(
         ]),
       )
       .orderBy("name", "asc")
-      .limit(25)
+      .limit(pageEnd + 1)
       .execute();
 
     for (const row of rows) {
@@ -107,7 +156,7 @@ export async function handleSearchDeliveryTargets(
     }
   }
 
-  if ((!params.platform || params.platform === "whatsapp") && (!params.targetType || params.targetType === "group")) {
+  if ((!platform || platform === "whatsapp") && (!targetType || targetType === "group")) {
     const rows = await deps.db
       .selectFrom("whatsapp_groups")
       .select(["jid", "name", "description"])
@@ -119,7 +168,7 @@ export async function handleSearchDeliveryTargets(
         ]),
       )
       .orderBy("name", "asc")
-      .limit(25)
+      .limit(pageEnd + 1)
       .execute();
 
     for (const row of rows) {
@@ -133,7 +182,19 @@ export async function handleSearchDeliveryTargets(
     }
   }
 
-  return { content: [{ type: "text", text: JSON.stringify({ matches }, null, 2) }] };
+  const pageMatches = matches.slice(offset, pageEnd);
+  const nextCursor =
+    matches.length > pageEnd
+      ? encodeCursor({
+          offset: pageEnd,
+          query: query || undefined,
+          platform,
+          targetType,
+          limit,
+        })
+      : null;
+
+  return { content: [{ type: "text", text: JSON.stringify({ matches: pageMatches, nextCursor }, null, 2) }] };
 }
 
 export function createSearchDeliveryTargetsTool(deps: SketchMcpDeps) {
