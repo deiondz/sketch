@@ -107,24 +107,6 @@ export async function handleSearchDeliveryTargets(
           canDeliver: true,
         });
       }
-    } else {
-      const rows = await deps.db
-        .selectFrom("channels")
-        .select(["slack_channel_id", "name", "type"])
-        .where(sql`lower(name)`, "like", `%${query}%`)
-        .orderBy("name", "asc")
-        .limit(pageEnd + 1)
-        .execute();
-
-      for (const row of rows) {
-        matches.push({
-          platform: "slack",
-          targetType: "channel",
-          targetId: row.slack_channel_id,
-          label: `#${row.name}`,
-          canDeliver: true,
-        });
-      }
     }
   }
 

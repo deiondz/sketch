@@ -155,9 +155,6 @@ describe("handleSearchDeliveryTargets", () => {
   });
 
   it("finds only deliverable Slack channels by name when Slack is connected", async () => {
-    const channels = createChannelRepository(db);
-    await channels.create({ slackChannelId: "CENG", name: "engineering", type: "public_channel" });
-    await channels.create({ slackChannelId: "CENGPRIVATE", name: "engineering-private", type: "private_channel" });
     const slack = {
       listChannels: async () => [
         { id: "CENG", name: "engineering", type: "public_channel", isMember: true },
@@ -178,6 +175,17 @@ describe("handleSearchDeliveryTargets", () => {
         canDeliver: true,
       },
     ]);
+  });
+
+  it("does not return cached Slack channels when live Slack is unavailable", async () => {
+    const channels = createChannelRepository(db);
+    await channels.create({ slackChannelId: "CSTALE", name: "stale-private", type: "private_channel" });
+
+    const matches = parseMatches(
+      await handleSearchDeliveryTargets({ platform: "slack", targetType: "channel" }, { db }),
+    );
+
+    expect(matches).toEqual([]);
   });
 
   it("finds Slack DM targets by name, email, or Slack user id", async () => {
