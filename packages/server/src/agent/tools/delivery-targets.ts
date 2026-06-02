@@ -107,7 +107,7 @@ export async function handleSearchDeliveryTargets(
 export function createSearchDeliveryTargetsTool(deps: SketchMcpDeps) {
   return tool(
     "SearchDeliveryTargets",
-    "Search or list deliverable Slack channels and WhatsApp groups. Omit query to list targets. Use this for delivery-target selection and for questions about which Slack channels or WhatsApp groups the bot can deliver to.",
+    "Search/list deliverable Slack channels and WhatsApp groups. Omit query to list targets.",
     searchDeliveryTargetsSchema,
     async (params) => handleSearchDeliveryTargets(params, deps),
   );
