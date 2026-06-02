@@ -729,6 +729,27 @@ describe("handleManageScheduledTasks — update", () => {
     expect((scheduler.updateTask as ReturnType<typeof vi.fn>).mock.calls[0][1]).not.toHaveProperty("outputThreadTs");
   });
 
+  it("sets the current channel target when updating delivery to the current thread", async () => {
+    const scheduler = makeMockScheduler();
+    await handleManageScheduledTasks(
+      {
+        action: "update",
+        task_id: "task-1",
+        delivery: { targetType: "thread" },
+      },
+      { scheduler, stepContentRepo, taskContext: channelThreadContext },
+    );
+
+    expect(scheduler.updateTask).toHaveBeenCalledWith(
+      "task-1",
+      expect.objectContaining({
+        outputPlatform: "slack",
+        outputTarget: "C456",
+        outputThreadTs: "1234567890.123456",
+      }),
+    );
+  });
+
   it("normalizes schedule fields when updating steps to a Canvas-managed trigger", async () => {
     const scheduler = makeMockScheduler();
     await handleManageScheduledTasks(

@@ -203,8 +203,8 @@ function hasOwn<T extends object>(value: T, key: keyof T): boolean {
 
 function buildDeliveryFields(params: ManageScheduledTasksParams, ctx: TaskContext) {
   const delivery = params.delivery;
-  const outputPlatform = delivery?.platform ?? params.output_platform;
-  const outputTarget = delivery?.targetId ?? params.output_target;
+  let outputPlatform = delivery?.platform ?? params.output_platform;
+  let outputTarget = delivery?.targetId ?? params.output_target;
   const outputMode = delivery?.mode ?? params.output_mode;
   let outputThreadTs = params.output_thread_ts;
   const hasDeliveryTarget = delivery && (delivery.targetId !== undefined || delivery.targetType !== undefined);
@@ -212,6 +212,8 @@ function buildDeliveryFields(params: ManageScheduledTasksParams, ctx: TaskContex
   if (delivery && hasOwn(delivery, "threadTs")) {
     outputThreadTs = delivery.threadTs ?? null;
   } else if (delivery?.targetType === "thread") {
+    outputTarget ??= ctx.deliveryTarget;
+    outputPlatform ??= ctx.platform;
     outputThreadTs = ctx.threadTs ?? null;
   } else if (hasDeliveryTarget) {
     outputThreadTs = null;
