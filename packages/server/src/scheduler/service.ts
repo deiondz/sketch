@@ -262,7 +262,7 @@ export class TaskScheduler {
           const dmChannelId = await slack.openDmChannel(targetId, settings?.slack_bot_token ?? undefined);
           if (!dmChannelId) {
             logger.warn({ taskId: task.id, slackUserId: targetId }, "TaskScheduler: failed to open Slack DM channel");
-            return;
+            throw new Error(`Failed to open Slack DM channel for task ${task.id}`);
           }
           targetId = dmChannelId;
         }

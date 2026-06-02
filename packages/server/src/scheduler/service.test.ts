@@ -631,6 +631,27 @@ describe("executeTask() delivery routing", () => {
     );
   });
 
+  it("Slack DM user id: sendMessage fails when the DM channel cannot be opened", async () => {
+    const deps = buildDeps(db);
+    (deps._slack as ReturnType<typeof buildMockSlack>).openDmChannel.mockResolvedValue(null);
+    const scheduler = new TaskScheduler(deps as never);
+
+    const row = await repo.add({
+      ...baseTaskFields,
+      platform: "slack",
+      context_type: "dm",
+      delivery_target: "URECIPIENT",
+    });
+
+    await scheduler.executeTask(row as ScheduledTaskRow);
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    await expect(lastExecuteAutomationParams?.sendMessage?.("Hello from task")).rejects.toThrow(
+      "Failed to open Slack DM channel",
+    );
+    expect((deps._slack as ReturnType<typeof buildMockSlack>)?.postMessage).not.toHaveBeenCalled();
+  });
+
   it("Slack channel + fresh: sendMessage calls postMessage", async () => {
     const deps = buildDeps(db);
     const scheduler = new TaskScheduler(deps as never);
