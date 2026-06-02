@@ -139,6 +139,32 @@ export interface IndexedFilesTable {
   share_with_everyone: Generated<number>;
 }
 
+export interface EmailMessageEnvelopesTable {
+  indexed_file_id: string;
+  connector_config_id: string;
+  provider_file_id: string;
+  provider_message_id: string;
+  thread_id: string | null;
+  subject: string | null;
+  sent_at: string | null;
+  from_json: string;
+  to_json: string;
+  cc_json: string;
+  owner_email: string | null;
+  provider_url: string | null;
+  updated_at: Generated<string>;
+}
+
+export interface EmailSuppressedMessagesTable {
+  id: string;
+  connector_config_id: string;
+  provider_file_id: string;
+  provider_message_id: string | null;
+  thread_id: string | null;
+  reason: string;
+  observed_at: string;
+}
+
 export interface ChunkEmbeddingsTable {
   chunk_id: string;
   embedding: string;
@@ -556,6 +582,8 @@ export interface DB {
   settings: SettingsTable;
   connector_configs: ConnectorConfigsTable;
   indexed_files: IndexedFilesTable;
+  email_message_envelopes: EmailMessageEnvelopesTable;
+  email_suppressed_messages: EmailSuppressedMessagesTable;
   access_scopes: AccessScopesTable;
   access_scope_members: AccessScopeMembersTable;
   connector_files: ConnectorFilesTable;
