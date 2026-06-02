@@ -234,6 +234,14 @@ export interface Connector {
   readonly promotableFileTypes?: string[];
 
   /**
+   * Whether this connector's people are email correspondents rather than meeting
+   * attendees / document authors. When true, `attendees` and `authorEmail` seed
+   * `correspondent`/`corresponded` person facts instead of `attendee`/`author`.
+   * Email connectors (Gmail, Outlook) set this; everything else leaves it false.
+   */
+  readonly emitsCorrespondentFacts?: boolean;
+
+  /**
    * Build the source ref key for an assignee (used to match against person entities).
    * Default: `{connectorType}:user:{name}`. Override for connectors with
    * different conventions (e.g. ClickUp uses `clickup:assignee:{name}`).

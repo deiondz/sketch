@@ -250,6 +250,7 @@ export async function runConnectorSync(
           factContext,
           item,
           indexedFileId: itemResult.indexedFileId,
+          emitCorrespondentFacts: connector.emitsCorrespondentFacts ?? false,
         });
 
         if (itemResult.kind === "unchanged") {
