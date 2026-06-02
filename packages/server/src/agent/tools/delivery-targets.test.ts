@@ -28,6 +28,37 @@ function parseMatches(result: Awaited<ReturnType<typeof handleSearchDeliveryTarg
 }
 
 describe("handleSearchDeliveryTargets", () => {
+  it("lists deliverable Slack channels when no query is provided", async () => {
+    const slack = {
+      listChannels: async () => [
+        { id: "CGENERAL", name: "general", type: "public_channel", isMember: true },
+        { id: "CENG", name: "engineering", type: "public_channel", isMember: true },
+        { id: "CRANDOM", name: "random", type: "public_channel", isMember: false },
+      ],
+    } as SlackBot;
+
+    const matches = parseMatches(
+      await handleSearchDeliveryTargets({ platform: "slack" }, { db, getSlack: () => slack }),
+    );
+
+    expect(matches).toEqual([
+      {
+        platform: "slack",
+        targetType: "channel",
+        targetId: "CGENERAL",
+        label: "#general",
+        canDeliver: true,
+      },
+      {
+        platform: "slack",
+        targetType: "channel",
+        targetId: "CENG",
+        label: "#engineering",
+        canDeliver: true,
+      },
+    ]);
+  });
+
   it("finds only deliverable Slack channels by name when Slack is connected", async () => {
     const channels = createChannelRepository(db);
     await channels.create({ slackChannelId: "CENG", name: "engineering", type: "public_channel" });

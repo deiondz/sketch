@@ -4,7 +4,10 @@ import { z } from "zod/v4";
 import type { SketchMcpDeps, ToolResult } from "./types";
 
 const searchDeliveryTargetsSchema = {
-  query: z.string().min(1).describe("Target name to search, such as 'engineering' or 'ops'."),
+  query: z
+    .string()
+    .optional()
+    .describe("Optional target name to search, such as 'engineering' or 'ops'. Omit to list deliverable targets."),
   platform: z.enum(["slack", "whatsapp"]).optional(),
   targetType: z.enum(["channel", "group"]).optional(),
 };
@@ -17,12 +20,16 @@ interface DeliveryTargetMatch {
   canDeliver: boolean;
 }
 
-function normalizeQuery(query: string): string {
-  return query.trim().replace(/^#/, "").toLowerCase();
+function normalizeQuery(query: string | undefined): string {
+  return query?.trim().replace(/^#/, "").toLowerCase() ?? "";
+}
+
+function matchesQuery(value: string, query: string): boolean {
+  return !query || value.toLowerCase().includes(query);
 }
 
 export async function handleSearchDeliveryTargets(
-  params: { query: string; platform?: "slack" | "whatsapp"; targetType?: "channel" | "group" },
+  params: { query?: string; platform?: "slack" | "whatsapp"; targetType?: "channel" | "group" },
   deps: Pick<SketchMcpDeps, "db" | "getSlack">,
 ): Promise<ToolResult> {
   if (!deps.db) {
@@ -37,7 +44,7 @@ export async function handleSearchDeliveryTargets(
     if (slack) {
       const channels = await slack.listChannels();
       for (const channel of channels) {
-        if (!channel.isMember || !channel.name.toLowerCase().includes(query)) continue;
+        if (!channel.isMember || !matchesQuery(channel.name, query)) continue;
         matches.push({
           platform: "slack",
           targetType: "channel",
@@ -45,7 +52,7 @@ export async function handleSearchDeliveryTargets(
           label: `#${channel.name}`,
           canDeliver: true,
         });
-        if (matches.length >= 10) break;
+        if (matches.length >= 25) break;
       }
     } else {
       const rows = await deps.db
@@ -53,7 +60,7 @@ export async function handleSearchDeliveryTargets(
         .select(["slack_channel_id", "name", "type"])
         .where(sql`lower(name)`, "like", `%${query}%`)
         .orderBy("name", "asc")
-        .limit(10)
+        .limit(25)
         .execute();
 
       for (const row of rows) {
@@ -80,7 +87,7 @@ export async function handleSearchDeliveryTargets(
         ]),
       )
       .orderBy("name", "asc")
-      .limit(10)
+      .limit(25)
       .execute();
 
     for (const row of rows) {
@@ -100,7 +107,7 @@ export async function handleSearchDeliveryTargets(
 export function createSearchDeliveryTargetsTool(deps: SketchMcpDeps) {
   return tool(
     "SearchDeliveryTargets",
-    "Search deliverable Slack channels and WhatsApp groups by name. Use this before creating or updating a workflow delivery target when the user names a channel or group.",
+    "Search or list deliverable Slack channels and WhatsApp groups. Omit query to list targets. Use this for delivery-target selection and for questions about which Slack channels or WhatsApp groups the bot can deliver to.",
     searchDeliveryTargetsSchema,
     async (params) => handleSearchDeliveryTargets(params, deps),
   );
