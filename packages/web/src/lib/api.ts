@@ -1128,8 +1128,10 @@ export const api = {
         body: JSON.stringify({ clientId, clientSecret }),
       });
     },
-    authorizeUrl() {
-      return "/api/oauth/google/authorize";
+    authorizeUrl(connectorType?: string) {
+      return connectorType
+        ? `/api/oauth/google/authorize?connector=${encodeURIComponent(connectorType)}`
+        : "/api/oauth/google/authorize";
     },
   },
   identities: {

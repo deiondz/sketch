@@ -44,6 +44,7 @@ import {
 } from "@sketch/ui/components/dialog";
 import { Input } from "@sketch/ui/components/input";
 import { Label } from "@sketch/ui/components/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@sketch/ui/components/select";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -418,6 +419,10 @@ function ScopeEditorDispatch({
   scopeEntries: [string, unknown][];
   onBrowsingChange?: (browsing: boolean) => void;
 }) {
+  if (connectorType === "gmail") {
+    return <EmailScopeEditor connectorId={connectorId} scopeConfig={scopeConfig} />;
+  }
+
   if (scopeType === "none") {
     return (
       <div>
@@ -448,6 +453,101 @@ function ScopeEditorDispatch({
       noun={scopeLabel}
       onBrowsingChange={onBrowsingChange}
     />
+  );
+}
+
+/**
+ * Email connectors (Gmail) have no browsable scope tree — the only meaningful
+ * knobs are the lookback window and an optional provider search query. Saving
+ * replaces scope_config and clears the sync cursor server-side, forcing a full
+ * re-sync over the new window.
+ */
+const LOOKBACK_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "30", label: "Last 30 days" },
+  { value: "90", label: "Last 90 days" },
+  { value: "180", label: "Last 6 months" },
+  { value: "365", label: "Last 12 months" },
+  { value: "3650", label: "All available" },
+];
+
+function EmailScopeEditor({
+  connectorId,
+  scopeConfig,
+}: {
+  connectorId: string;
+  scopeConfig: Record<string, unknown>;
+}) {
+  const queryClient = useQueryClient();
+  const currentDays = typeof scopeConfig.initialDays === "number" ? scopeConfig.initialDays : 90;
+  const currentQuery = typeof scopeConfig.query === "string" ? scopeConfig.query : "";
+  const [days, setDays] = useState(String(currentDays));
+  const [query, setQuery] = useState(currentQuery);
+
+  const dirty = days !== String(currentDays) || query.trim() !== currentQuery.trim();
+
+  const mutation = useMutation({
+    mutationFn: () =>
+      api.integrations.updateScope(connectorId, {
+        ...scopeConfig,
+        initialDays: Number(days),
+        query: query.trim(),
+      }),
+    onSuccess: () => {
+      toast.success("Sync scope updated — re-syncing.");
+      queryClient.invalidateQueries({ queryKey: ["integrations"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  return (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <Label
+          htmlFor="email-lookback"
+          className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground"
+        >
+          Lookback window
+        </Label>
+        <Select value={days} onValueChange={setDays}>
+          <SelectTrigger id="email-lookback" className="h-8 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {LOOKBACK_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value} className="text-xs">
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <p className="text-[11px] text-muted-foreground">How far back to ingest inbox and sent mail on a full sync.</p>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="email-query" className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+          Search filter <span className="font-normal normal-case">(optional)</span>
+        </Label>
+        <Input
+          id="email-query"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="e.g. from:@acme.com"
+          className="h-8 text-xs"
+        />
+        <p className="text-[11px] text-muted-foreground">
+          A Gmail search query. When set, it overrides the inbox/sent + lookback defaults.
+        </p>
+      </div>
+
+      <Button
+        size="sm"
+        className="h-7 text-xs"
+        onClick={() => mutation.mutate()}
+        disabled={!dirty || mutation.isPending}
+      >
+        {mutation.isPending ? "Saving…" : "Save & re-sync"}
+      </Button>
+    </div>
   );
 }
 

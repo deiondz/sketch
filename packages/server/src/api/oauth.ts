@@ -16,7 +16,9 @@ import type { Kysely } from "kysely";
 import type { Logger } from "pino";
 import { z } from "zod";
 import { verifyJwt } from "../auth/jwt";
+import type { Config } from "../config";
 import { ensureValidToken } from "../connectors/google-drive";
+import { runConnectorSync } from "../connectors/sync";
 import type { ConnectorType, OAuthCredentials } from "../connectors/types";
 import type { createConnectorRepository } from "../db/repositories/connectors";
 import type { createProviderIdentityRepository } from "../db/repositories/provider-identities";
@@ -85,6 +87,7 @@ export function oauthRoutes(
   db: Kysely<DB>,
   logger: Logger,
   baseUrl?: string,
+  appConfig?: Config,
 ) {
   const routes = new Hono();
 
@@ -276,6 +279,15 @@ export function oauthRoutes(
         { userId, connectorId: connectorConfig.id, connectorType, providerEmail },
         "Google OAuth tokens saved",
       );
+
+      // Gmail has no post-connect scope-picker step to kick off the first sync
+      // (unlike Drive's folder picker), so connecting would otherwise leave the
+      // user on an empty Files list. Start a background sync with default scope.
+      if (connectorType === "gmail") {
+        runConnectorSync(db, connectorConfig.id, logger, appConfig).catch((err) => {
+          logger.error({ err, connectorId: connectorConfig.id }, "Gmail first sync failed");
+        });
+      }
 
       return c.redirect(`/files?oauth=success&connectorId=${connectorConfig.id}`);
     } catch (err) {
