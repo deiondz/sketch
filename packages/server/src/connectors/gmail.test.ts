@@ -151,6 +151,24 @@ describe("Gmail connector", () => {
     });
     expect(items[0].emailEnvelope.connectorConfigId).toBe("connector-gmail");
     expect(suppressed).toEqual([{ providerFileId: "bulk", reason: "bulk" }]);
+
+    const messageRequests = fetchSpy.mock.calls
+      .map(([input]) => new URL(input.toString()))
+      .filter((url) => url.pathname.includes("/gmail/v1/users/me/messages/"));
+    const retainedRequest = messageRequests.find((url) => url.pathname.endsWith("/messages/retained"));
+    const bulkRequest = messageRequests.find((url) => url.pathname.endsWith("/messages/bulk"));
+    const sentRequest = messageRequests.find((url) => url.pathname.endsWith("/messages/sent"));
+    expect(retainedRequest?.searchParams.get("format")).toBe("full");
+    expect(bulkRequest?.searchParams.get("format")).toBe("full");
+    expect(sentRequest?.searchParams.get("format")).toBe("metadata");
+    expect(sentRequest?.searchParams.getAll("metadataHeaders")).toEqual([
+      "From",
+      "To",
+      "Cc",
+      "Message-ID",
+      "Subject",
+      "Date",
+    ]);
   });
 
   it("returns the history id snapshotted before incremental message processing", async () => {
@@ -198,6 +216,57 @@ describe("Gmail connector", () => {
     expect(fetchSpy).toHaveBeenCalled();
     expect(items).toHaveLength(1);
     expect(nextCursor).toMatchObject({ mode: "history", historyId: "history-before-run" });
+  });
+
+  it("skips failed message fetches while retaining successfully fetched messages", async () => {
+    const connector = createGmailConnector();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      const path = url.pathname;
+
+      if (path === "/gmail/v1/users/me/profile") {
+        return jsonResponse({ historyId: "history-after-run" });
+      }
+
+      if (path === "/gmail/v1/users/me/history") {
+        return jsonResponse({
+          history: [
+            {
+              messagesAdded: [{ message: { id: "broken" } }, { message: { id: "retained" } }],
+            },
+          ],
+        });
+      }
+
+      if (path.endsWith("/messages/broken")) {
+        return new Response("bad message", { status: 400 });
+      }
+
+      if (path.endsWith("/messages/retained")) {
+        return jsonResponse(gmailMessage("retained"));
+      }
+
+      throw new Error(`unexpected fetch ${url.toString()}`);
+    });
+
+    const credentials = validCredentials();
+    const items: EmailSyncedItem[] = [];
+    for await (const item of connector.sync({
+      connectorConfigId: "connector-gmail",
+      credentials,
+      scopeConfig: {},
+      cursor: JSON.stringify({
+        historyId: "history-old",
+        reciprocityEmails: ["jane@example.com"],
+      }),
+      logger,
+      ownerEmail: "owner@canvasx.ai",
+    })) {
+      items.push(item as EmailSyncedItem);
+    }
+
+    expect(items).toHaveLength(1);
+    expect(items[0].providerFileId).toBe("retained");
   });
 
   it("stores a list continuation cursor when the initial window hits the per-run cap", async () => {

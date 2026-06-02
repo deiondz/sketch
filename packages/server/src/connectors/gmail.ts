@@ -4,6 +4,7 @@ import { type EmailAddr, type NormalizedEmail, normalizeHeaderMap } from "./emai
 import { shouldSuppressEmail } from "./email";
 import { updateReciprocitySet } from "./email";
 import { ensureValidToken } from "./google-drive";
+import { runWithConcurrency } from "./sync-utils";
 import type { Connector, ConnectorCredentials, OAuthCredentials, SuppressedEmailRecord } from "./types";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1";
@@ -13,7 +14,8 @@ const RETRY_BASE_MS = 1000;
 const DEFAULT_INITIAL_DAYS = 90;
 const DEFAULT_MAX_MESSAGES = 500;
 const DEFAULT_RECIPROCITY_DAYS = 365;
-const DEFAULT_MAX_RECIPROCITY_SENT = 500;
+const DEFAULT_MAX_RECIPROCITY_SENT = 250;
+const MESSAGE_FETCH_CONCURRENCY = 12;
 
 interface GmailMessageRef {
   id: string;
@@ -106,12 +108,18 @@ function withReciprocity<T extends GmailCursor>(cursor: T, reciprocity: Readonly
 async function gmailRequest(
   path: string,
   accessToken: string,
-  opts?: { params?: Record<string, string> },
+  opts?: { params?: Record<string, string | string[]> },
   attempt = 1,
 ): Promise<unknown> {
   const url = new URL(`${GMAIL_API}${path}`);
   for (const [key, value] of Object.entries(opts?.params ?? {})) {
-    url.searchParams.set(key, value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        url.searchParams.append(key, item);
+      }
+    } else {
+      url.searchParams.set(key, value);
+    }
   }
 
   let response: Response;
@@ -252,9 +260,17 @@ async function listMessageRefs(
   return { refs: refs.slice(0, maxMessages), nextPageToken: pageToken };
 }
 
-async function getMessage(accessToken: string, id: string): Promise<GmailMessage> {
+async function getMessage(
+  accessToken: string,
+  id: string,
+  opts: { format?: "full" | "metadata"; metadataHeaders?: string[] } = {},
+): Promise<GmailMessage> {
+  const format = opts.format ?? "full";
   return (await gmailRequest(`/users/me/messages/${id}`, accessToken, {
-    params: { format: "full" },
+    params: {
+      format,
+      ...(opts.metadataHeaders ? { metadataHeaders: opts.metadataHeaders } : {}),
+    },
   })) as GmailMessage;
 }
 
@@ -263,20 +279,27 @@ async function getNormalizedMessages(
   refs: GmailMessageRef[],
   ownerEmail: string | null,
   logger: Logger,
+  getMessageOpts?: { format?: "full" | "metadata"; metadataHeaders?: string[] },
 ): Promise<NormalizedEmail[]> {
-  const messages: NormalizedEmail[] = [];
+  const uniqueRefs: GmailMessageRef[] = [];
   const seen = new Set<string>();
   for (const ref of refs) {
     if (seen.has(ref.id)) continue;
     seen.add(ref.id);
+    uniqueRefs.push(ref);
+  }
+
+  const messages: Array<NormalizedEmail | null> = new Array(uniqueRefs.length).fill(null);
+  const fetchJobs = uniqueRefs.map((ref, index) => ({ ref, index }));
+  await runWithConcurrency(fetchJobs, MESSAGE_FETCH_CONCURRENCY, async ({ ref, index }) => {
     try {
-      const normalized = toNormalizedEmail(await getMessage(accessToken, ref.id), ownerEmail);
-      if (normalized) messages.push(normalized);
+      messages[index] = toNormalizedEmail(await getMessage(accessToken, ref.id, getMessageOpts), ownerEmail);
     } catch (err) {
       logger.warn({ err, messageId: ref.id }, "Failed to fetch Gmail message");
     }
-  }
-  return messages;
+  });
+
+  return messages.filter((message): message is NormalizedEmail => Boolean(message));
 }
 
 async function getProfileHistoryId(accessToken: string): Promise<string | null> {
@@ -299,7 +322,10 @@ async function loadRecentSentMessages(
       "Gmail sent reciprocity bootstrap hit its per-run cap; continuing with partial reciprocity seed",
     );
   }
-  return getNormalizedMessages(accessToken, refs, ownerEmail, logger);
+  return getNormalizedMessages(accessToken, refs, ownerEmail, logger, {
+    format: "metadata",
+    metadataHeaders: ["From", "To", "Cc", "Message-ID", "Subject", "Date"],
+  });
 }
 
 function mergeReciprocity(
@@ -308,7 +334,8 @@ function mergeReciprocity(
   recentSent: NormalizedEmail[] = [],
 ): Set<string> {
   const reciprocity = new Set(base);
-  for (const email of updateReciprocitySet([...recentSent, ...emails], emails[0]?.ownerEmail ?? null)) {
+  const ownerEmail = emails[0]?.ownerEmail ?? recentSent[0]?.ownerEmail ?? null;
+  for (const email of updateReciprocitySet([...recentSent, ...emails], ownerEmail)) {
     reciprocity.add(email);
   }
   return reciprocity;
