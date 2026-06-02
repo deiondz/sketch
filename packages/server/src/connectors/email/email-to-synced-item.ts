@@ -16,6 +16,10 @@ export interface EmailSyncedItem extends SyncedItem {
   emailEnvelope: NormalizedEmailEnvelope;
 }
 
+export function isEmailSyncedItem(item: SyncedItem): item is EmailSyncedItem {
+  return "emailEnvelope" in item;
+}
+
 export function emailToSyncedItem(
   connectorConfigId: string,
   email: NormalizedEmail,

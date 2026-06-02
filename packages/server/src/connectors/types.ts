@@ -8,7 +8,7 @@
  */
 import type { Logger } from "pino";
 
-export type ConnectorType = "google_drive" | "clickup" | "notion" | "linear" | "fireflies";
+export type ConnectorType = "google_drive" | "gmail" | "clickup" | "notion" | "linear" | "fireflies";
 
 export type AuthType = "oauth" | "api_key" | "service_account";
 
@@ -206,6 +206,13 @@ export interface NameResolution {
  */
 export type NameResolver = (name: string) => NameResolution | null;
 
+export interface SuppressedEmailRecord {
+  providerFileId: string;
+  providerMessageId?: string | null;
+  threadId?: string | null;
+  reason: string;
+}
+
 /**
  * Base interface all connectors must implement.
  */
@@ -253,6 +260,7 @@ export interface Connector {
 
   /** Run initial or incremental sync. Returns items to index. */
   sync(opts: {
+    connectorConfigId?: string;
     credentials: ConnectorCredentials;
     scopeConfig: Record<string, unknown>;
     cursor: string | null;
@@ -273,6 +281,7 @@ export interface Connector {
     resolveNameToEmail?: NameResolver;
     onEntitySeed?: EntitySeedCallback;
     onPersonSeed?: PersonEntitySeedCallback;
+    onEmailSuppressed?: (record: SuppressedEmailRecord) => Promise<void>;
   }): AsyncGenerator<SyncedItem>;
 
   /** Return the new sync cursor after a sync run. */

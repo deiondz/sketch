@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Kysely } from "kysely";
 import type { DB } from "../../db/schema";
 import { isRoleAccountEmail } from "../../entities/affiliations";
+import type { SuppressedEmailRecord } from "../types";
 import { classifyBulk } from "./bulk-classifier";
 import type { NormalizedEmail } from "./normalized-email";
 import { normalizeEmailValue, visibleParticipantEmails } from "./normalized-email";
@@ -62,6 +63,37 @@ export async function recordSuppressedEmail(
         provider_message_id: input.email.providerMessageId,
         thread_id: input.email.threadId,
         reason: input.reason,
+        observed_at: observedAt,
+      }),
+    )
+    .execute();
+}
+
+export async function recordSuppressedEmailRecord(
+  db: Kysely<DB>,
+  input: {
+    connectorConfigId: string;
+    record: SuppressedEmailRecord;
+    observedAt?: string;
+  },
+): Promise<void> {
+  const observedAt = input.observedAt ?? new Date().toISOString();
+  await db
+    .insertInto("email_suppressed_messages")
+    .values({
+      id: randomUUID(),
+      connector_config_id: input.connectorConfigId,
+      provider_file_id: input.record.providerFileId,
+      provider_message_id: input.record.providerMessageId ?? null,
+      thread_id: input.record.threadId ?? null,
+      reason: input.record.reason,
+      observed_at: observedAt,
+    })
+    .onConflict((oc) =>
+      oc.columns(["connector_config_id", "provider_file_id"]).doUpdateSet({
+        provider_message_id: input.record.providerMessageId ?? null,
+        thread_id: input.record.threadId ?? null,
+        reason: input.record.reason,
         observed_at: observedAt,
       }),
     )

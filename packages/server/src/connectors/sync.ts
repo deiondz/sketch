@@ -19,6 +19,7 @@ import type { DB } from "../db/schema";
 import { inferAffiliationFromEmail } from "../entities/affiliations";
 import { runFeatureArchiveSweep } from "../entities/feature-archive-sweep";
 import { isRecreateActive } from "../entities/recreate-state";
+import { isEmailSyncedItem, persistEnvelopeMetadata, recordSuppressedEmailRecord } from "./email";
 import { type EmbeddingProviderConfig, createEmbeddingProvider } from "./embeddings";
 import { runEnrichment } from "./enrichment";
 import { runPostSyncGraphPipeline } from "./post-sync";
@@ -192,6 +193,7 @@ export async function runConnectorSync(
     };
 
     for await (const item of connector.sync({
+      connectorConfigId: config.id,
       credentials,
       scopeConfig,
       cursor: config.sync_cursor,
@@ -223,6 +225,12 @@ export async function runConnectorSync(
           raw: seed,
         });
       },
+      onEmailSuppressed: async (record) => {
+        await recordSuppressedEmailRecord(db, {
+          connectorConfigId: config.id,
+          record,
+        });
+      },
     })) {
       try {
         seenSyncIdentityKeys.add(syncIdentityKey(getSyncIdentityForItem(item, config.id, connectorType)));
@@ -242,6 +250,10 @@ export async function runConnectorSync(
         }
 
         affectedIndexedFileIds.add(itemResult.indexedFileId);
+
+        if (isEmailSyncedItem(item)) {
+          await persistEnvelopeMetadata(db, itemResult.indexedFileId, item.emailEnvelope);
+        }
 
         await emitFactsForSyncedItem({
           factRepo,
