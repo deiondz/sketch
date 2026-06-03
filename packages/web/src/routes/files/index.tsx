@@ -363,7 +363,10 @@ function FilesPage() {
                 hasClientOnlyFilter={hasClientOnlyFilter}
                 allFilesCount={allFiles.length}
                 totalFiles={totalFiles}
-                onView={setViewingFile}
+                onView={(id) => {
+                  const result = searchResults.find((r) => r.id === id);
+                  setViewingFile(result?.hitFileId ?? id);
+                }}
                 onLoadMore={loadMore}
               />
             </div>

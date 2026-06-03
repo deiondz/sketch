@@ -40,7 +40,7 @@ describe("runMigrations on Postgres — full sequence", () => {
     const rows = await sql<{ name: string }>`
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
-    expect(rows.rows).toHaveLength(72);
+    expect(rows.rows).toHaveLength(73);
   });
 
   it("records migrations with correct names in order", async () => {
@@ -106,6 +106,7 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[69]).toBe("074-enrichment-retry-backoff");
     expect(names[70]).toBe("075-message-id-idempotency");
     expect(names[71]).toBe("076-email-message-metadata");
+    expect(names[72]).toBe("077-email-thread-summaries");
   });
 
   it("running migrations twice is idempotent", async () => {
@@ -114,7 +115,7 @@ describe("runMigrations on Postgres — full sequence", () => {
     const rows = await sql<{ name: string }>`
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
-    expect(rows.rows).toHaveLength(72);
+    expect(rows.rows).toHaveLength(73);
   });
 
   it("creates the users table", async () => {

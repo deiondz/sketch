@@ -7,3 +7,4 @@ export * from "./operational-classifier";
 export * from "./seed-gate";
 export * from "./suppression";
 export * from "./thread-context";
+export * from "./thread-summary";

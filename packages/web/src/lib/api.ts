@@ -635,7 +635,9 @@ export type UnifiedFile = ConnectorFile;
 
 /** A result from hybrid search (FTS5 + vector). */
 export interface SearchResult {
+  resultKind?: "file" | "email_thread";
   id: string;
+  hitFileId?: string;
   fileName: string;
   source: string;
   contentCategory: string;
@@ -647,6 +649,11 @@ export interface SearchResult {
   snippet: string | null;
   similarity: number | null;
   score: number;
+  threadKey?: string;
+  messageCount?: number;
+  latestSubject?: string;
+  lastActivity?: string | null;
+  participants?: string[];
 }
 
 export interface FileManualShare {

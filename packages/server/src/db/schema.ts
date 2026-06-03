@@ -165,6 +165,17 @@ export interface EmailSuppressedMessagesTable {
   observed_at: string;
 }
 
+export interface EmailThreadSummariesTable {
+  connector_config_id: string;
+  thread_id: string;
+  summary: string;
+  message_count: number;
+  basis_first_sent_at: string | null;
+  basis_last_sent_at: string | null;
+  basis_hash: string;
+  updated_at: Generated<string>;
+}
+
 export interface ChunkEmbeddingsTable {
   chunk_id: string;
   embedding: string;
@@ -584,6 +595,7 @@ export interface DB {
   indexed_files: IndexedFilesTable;
   email_message_envelopes: EmailMessageEnvelopesTable;
   email_suppressed_messages: EmailSuppressedMessagesTable;
+  email_thread_summaries: EmailThreadSummariesTable;
   access_scopes: AccessScopesTable;
   access_scope_members: AccessScopeMembersTable;
   connector_files: ConnectorFilesTable;

@@ -7,6 +7,7 @@ import { persistEnvelopeMetadata } from "./envelope-metadata";
 import { type NormalizedEmail, normalizeHeaderMap } from "./normalized-email";
 import { recordSuppressedEmail, shouldSuppressEmail } from "./suppression";
 import { buildEmailThreadContext } from "./thread-context";
+import { ensureEmailThreadSummary, rebuildEmailThreadSummary } from "./thread-summary";
 
 const CONNECTOR_ID = "connector-email";
 const OTHER_CONNECTOR_ID = "connector-other";
@@ -166,6 +167,71 @@ describe("email shared layer", () => {
     expect(context.indexOf("Can we discuss pricing?")).toBeLessThan(context.indexOf("Following up."));
     expect(context).toContain("Message (current)");
     expect(context).not.toContain("Other user's same thread");
+  });
+
+  it("seeds and rebuilds thread summaries from ordered email context", async () => {
+    const prompts: string[] = [];
+    const generator = {
+      generate: async (prompt: string) => {
+        prompts.push(prompt);
+        return `summary-${prompts.length}`;
+      },
+      generateJSON: async () => ({}),
+    } as never;
+
+    const first = emailToSyncedItem(CONNECTOR_ID, emailFixture({ providerFileId: "gmail-1" }), {
+      seedableEmails: new Set(["jane@example.com"]),
+    });
+    const second = emailToSyncedItem(
+      CONNECTOR_ID,
+      emailFixture({
+        providerMessageId: "<m-2@example.com>",
+        providerFileId: "gmail-2",
+        sentAt: "2026-05-01T11:00:00.000Z",
+        from: { name: "Owner", email: "owner@canvasx.ai" },
+        to: [{ name: "Jane Doe", email: "jane@example.com" }],
+        bodyText: "Following up.",
+        folder: "sent",
+      }),
+      { seedableEmails: new Set(["jane@example.com"]) },
+    );
+
+    await insertFile(db, CONNECTOR_ID, "file-1", first);
+    await insertFile(db, CONNECTOR_ID, "file-2", second);
+    await persistEnvelopeMetadata(db, "file-1", first.emailEnvelope);
+    await persistEnvelopeMetadata(db, "file-2", second.emailEnvelope);
+
+    await expect(ensureEmailThreadSummary(db, generator, CONNECTOR_ID, "thread-1")).resolves.toBe("summary-1");
+    expect(prompts[0].indexOf("Can we discuss pricing?")).toBeLessThan(prompts[0].indexOf("Following up."));
+
+    await db
+      .updateTable("indexed_files")
+      .set({ summary: "First message summary", summary_status: "done" })
+      .where("id", "=", "file-1")
+      .execute();
+    await db
+      .updateTable("indexed_files")
+      .set({ summary: "Second message summary", summary_status: "done" })
+      .where("id", "=", "file-2")
+      .execute();
+
+    const before = await db
+      .selectFrom("email_thread_summaries")
+      .select("basis_hash")
+      .where("connector_config_id", "=", CONNECTOR_ID)
+      .where("thread_id", "=", "thread-1")
+      .executeTakeFirstOrThrow();
+
+    await expect(rebuildEmailThreadSummary(db, generator, CONNECTOR_ID, "thread-1")).resolves.toBe("rebuilt");
+    expect(prompts[1].indexOf("First message summary")).toBeLessThan(prompts[1].indexOf("Second message summary"));
+
+    const after = await db
+      .selectFrom("email_thread_summaries")
+      .select("basis_hash")
+      .where("connector_config_id", "=", CONNECTOR_ID)
+      .where("thread_id", "=", "thread-1")
+      .executeTakeFirstOrThrow();
+    expect(after.basis_hash).not.toBe(before.basis_hash);
   });
 });
 
