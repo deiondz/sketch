@@ -1,7 +1,7 @@
 import SQLite from "better-sqlite3";
 import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { down, up } from "./075-message-id-idempotency";
+import { down, up } from "./078-message-id-idempotency";
 
 function createBlankDb(): Kysely<unknown> {
   return new Kysely<unknown>({
@@ -65,7 +65,7 @@ async function insertFile(
   `.execute(db);
 }
 
-describe("075-message-id-idempotency migration", () => {
+describe("078-message-id-idempotency migration", () => {
   let db: Kysely<unknown>;
 
   beforeEach(async () => {

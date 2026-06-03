@@ -1,5 +1,7 @@
 import { resolve } from "node:path";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
+import { createReadChatHistoryTool } from "./tools/chat-history";
+import { createSearchDeliveryTargetsTool } from "./tools/delivery-targets";
 import { createInboxWorkflowTools } from "./tools/inbox-workflows";
 import { createMessagingTools } from "./tools/messaging";
 import { createProviderConfigTool } from "./tools/provider-config";
@@ -9,6 +11,7 @@ import { createTeamTools } from "./tools/team";
 import { createTranscribeAudioTool } from "./tools/transcribe-audio";
 import { type SketchMcpDeps, UploadCollector } from "./tools/types";
 import { createSendFileToChatTool } from "./tools/upload";
+import { createVisualAnalysisTool } from "./tools/visual-analysis";
 
 export { handleResolveInboxWorkflow, handleUpdateInboxWorkflow } from "./tools/inbox-workflows";
 export { handleSearchUsers, handleSendMessageToUser, handleSendMessageToUsers } from "./tools/messaging";
@@ -21,7 +24,9 @@ export function createSketchMcpServer(deps: SketchMcpDeps) {
   const absWorkspace = resolve(deps.workspaceDir);
   const tools = [
     createSendFileToChatTool(deps, absWorkspace),
+    createReadChatHistoryTool(deps),
     createProviderConfigTool(deps),
+    createSearchDeliveryTargetsTool(deps),
     createManageScheduledTasksTool({
       scheduler: deps.scheduler,
       taskContext: deps.taskContext,
@@ -40,6 +45,15 @@ export function createSketchMcpServer(deps: SketchMcpDeps) {
           createTranscribeAudioTool({
             absWorkspace,
             loadSettings: deps.loadTranscriptionSettings,
+            logger: deps.logger,
+          }),
+        ]
+      : []),
+    ...(deps.visionAnalysisEnabled && deps.visionConfig
+      ? [
+          createVisualAnalysisTool({
+            absWorkspace,
+            config: deps.visionConfig,
             logger: deps.logger,
           }),
         ]

@@ -30,8 +30,10 @@ const TOOL_EMOJI: Record<string, string> = {
   SendFileToChat: "📎",
   TranscribeAudio: "🎙️",
   ManageScheduledTasks: "⏰",
+  SearchDeliveryTargets: "📍",
   SearchEntities: "🔍",
   GetEntityContext: "📊",
+  ReadChatHistory: "💬",
 };
 
 const FALLBACK_EMOJI = "⚙️";
@@ -49,6 +51,7 @@ const PRIMARY_ARG: Record<string, string> = {
   SendFileToChat: "file_path",
   TranscribeAudio: "file_path",
   ManageScheduledTasks: "action",
+  SearchDeliveryTargets: "query",
   SearchEntities: "queries",
 };
 
@@ -74,11 +77,17 @@ const FRIENDLY_TARGET_LINES: Record<string, FriendlyTargetLine> = {
     keys: ["action"],
     fallback: "Managing scheduled tasks",
   },
+  SearchDeliveryTargets: {
+    prefix: "Searching delivery targets for",
+    keys: ["query"],
+    fallback: "Listing delivery targets",
+  },
   SearchEntities: { prefix: "Searching entities for", keys: ["queries"], fallback: "Searching entities" },
 };
 
 const FRIENDLY_STATIC_LINES: Record<string, string> = {
   GetEntityContext: "Getting entity context",
+  ReadChatHistory: "Reading Chat History",
 };
 
 const CANVAS_FRIENDLY_TARGET_PREFIX: Record<string, string> = {

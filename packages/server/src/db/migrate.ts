@@ -71,12 +71,15 @@ import * as m068 from "./migrations/068-entities-ai-brief";
 import * as m069 from "./migrations/069-admin-can-read-all-files";
 import * as m070 from "./migrations/070-file-shares";
 import * as m071 from "./migrations/071-entity-shares";
-import * as m072 from "./migrations/072-api-tokens";
-import * as m073 from "./migrations/073-external-mcp-tool-calls";
-import * as m074 from "./migrations/074-enrichment-retry-backoff";
-import * as m075 from "./migrations/075-message-id-idempotency";
-import * as m076 from "./migrations/076-email-message-metadata";
-import * as m077 from "./migrations/077-email-thread-summaries";
+import * as m072 from "./migrations/072-enrichment-retry-backoff";
+import * as m073 from "./migrations/073-api-tokens";
+import * as m074 from "./migrations/074-external-mcp-tool-calls";
+import * as m075 from "./migrations/075-conversation-messages";
+import * as m076 from "./migrations/076-slack-conversation-thread-metadata";
+import * as m077 from "./migrations/077-scheduled-task-output-thread";
+import * as m078 from "./migrations/078-message-id-idempotency";
+import * as m079 from "./migrations/079-email-message-metadata";
+import * as m080 from "./migrations/080-email-thread-summaries";
 import type { DB } from "./schema";
 
 export async function runMigrations(db: Kysely<DB>): Promise<void> {
@@ -152,12 +155,15 @@ export async function runMigrations(db: Kysely<DB>): Promise<void> {
           "069-admin-can-read-all-files": m069,
           "070-file-shares": m070,
           "071-entity-shares": m071,
-          "072-api-tokens": m072,
-          "073-external-mcp-tool-calls": m073,
-          "074-enrichment-retry-backoff": m074,
-          "075-message-id-idempotency": m075,
-          "076-email-message-metadata": m076,
-          "077-email-thread-summaries": m077,
+          "072-enrichment-retry-backoff": m072,
+          "073-api-tokens": m073,
+          "074-external-mcp-tool-calls": m074,
+          "075-conversation-messages": m075,
+          "076-slack-conversation-thread-metadata": m076,
+          "077-scheduled-task-output-thread": m077,
+          "078-message-id-idempotency": m078,
+          "079-email-message-metadata": m079,
+          "080-email-thread-summaries": m080,
         };
       },
     },

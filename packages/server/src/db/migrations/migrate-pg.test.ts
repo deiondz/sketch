@@ -40,7 +40,7 @@ describe("runMigrations on Postgres — full sequence", () => {
     const rows = await sql<{ name: string }>`
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
-    expect(rows.rows).toHaveLength(73);
+    expect(rows.rows).toHaveLength(76);
   });
 
   it("records migrations with correct names in order", async () => {
@@ -101,12 +101,15 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[64]).toBe("069-admin-can-read-all-files");
     expect(names[65]).toBe("070-file-shares");
     expect(names[66]).toBe("071-entity-shares");
-    expect(names[67]).toBe("072-api-tokens");
-    expect(names[68]).toBe("073-external-mcp-tool-calls");
-    expect(names[69]).toBe("074-enrichment-retry-backoff");
-    expect(names[70]).toBe("075-message-id-idempotency");
-    expect(names[71]).toBe("076-email-message-metadata");
-    expect(names[72]).toBe("077-email-thread-summaries");
+    expect(names[67]).toBe("072-enrichment-retry-backoff");
+    expect(names[68]).toBe("073-api-tokens");
+    expect(names[69]).toBe("074-external-mcp-tool-calls");
+    expect(names[70]).toBe("075-conversation-messages");
+    expect(names[71]).toBe("076-slack-conversation-thread-metadata");
+    expect(names[72]).toBe("077-scheduled-task-output-thread");
+    expect(names[73]).toBe("078-message-id-idempotency");
+    expect(names[74]).toBe("079-email-message-metadata");
+    expect(names[75]).toBe("080-email-thread-summaries");
   });
 
   it("running migrations twice is idempotent", async () => {
@@ -115,7 +118,7 @@ describe("runMigrations on Postgres — full sequence", () => {
     const rows = await sql<{ name: string }>`
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
-    expect(rows.rows).toHaveLength(73);
+    expect(rows.rows).toHaveLength(76);
   });
 
   it("creates the users table", async () => {
@@ -193,8 +196,16 @@ describe("runMigrations on Postgres — full sequence", () => {
     }
   });
 
-  it("creates mcp_servers, chat_sessions, scheduled_tasks, and inbox_messages tables", async () => {
-    for (const table of ["mcp_servers", "chat_sessions", "scheduled_tasks", "inbox_messages"]) {
+  it("creates mcp_servers, chat_sessions, scheduled_tasks, inbox_messages, and conversation tables", async () => {
+    for (const table of [
+      "mcp_servers",
+      "chat_sessions",
+      "scheduled_tasks",
+      "inbox_messages",
+      "conversations",
+      "conversation_messages",
+      "conversation_cursors",
+    ]) {
       const result = await sql<{ table_name: string }>`
         SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_name = ${sql.lit(table)}

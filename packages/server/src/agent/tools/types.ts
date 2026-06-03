@@ -1,13 +1,16 @@
 import type { Kysely, Selectable } from "kysely";
 import type { createAutomationRunsRepository } from "../../db/repositories/automation-runs";
 import type { createAutomationStepContentRepository } from "../../db/repositories/automation-step-content";
+import type { createConversationRepository } from "../../db/repositories/conversations";
 import type { createInboxMessagesRepository } from "../../db/repositories/inbox-messages";
 import type { DB, UsersTable } from "../../db/schema";
 import type { IntegrationProvider } from "../../integrations/types";
 import type { Logger } from "../../logger";
 import type { TaskScheduler } from "../../scheduler/service";
 import type { TaskContext } from "../../scheduler/types";
+import type { SlackBot } from "../../slack/bot";
 import type { TranscriptionSettings } from "../../transcription/service";
+import type { VisionConfig } from "../../vision/service";
 
 export type SelectableUser = Selectable<UsersTable>;
 
@@ -44,6 +47,7 @@ export interface SketchMcpDeps {
   db?: Kysely<DB>;
   loadIntegrationProvider?: () => Promise<IntegrationProvider | null>;
   taskContext?: TaskContext;
+  getSlack?: () => SlackBot | null;
   scheduler?: TaskScheduler;
   stepContentRepo?: ReturnType<typeof createAutomationStepContentRepository>;
   automationRunsRepo?: ReturnType<typeof createAutomationRunsRepository>;
@@ -61,7 +65,14 @@ export interface SketchMcpDeps {
   enqueueMessage?: (params: { requesterUserId: string; message: string }) => Promise<void>;
   loadTranscriptionSettings?: () => Promise<TranscriptionSettings | null>;
   transcriptionEnabled?: boolean;
+  visionConfig?: VisionConfig | null;
+  visionAnalysisEnabled?: boolean;
   logger?: Logger;
+  conversationRepo?: ReturnType<typeof createConversationRepository>;
+  conversationContext?: {
+    conversationId: number;
+    providerThreadId?: string | null;
+  };
   publicMcp?: {
     userEmails?: string[];
     filterEntityMetadata?: boolean;

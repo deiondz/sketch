@@ -93,7 +93,16 @@ export interface ScheduledTaskListItem {
   triggerConfig: WorkflowTriggerConfig | null;
   outputTarget: string | null;
   outputPlatform: string | null;
+  outputThreadTs: string | null;
   outputMode: "deliver" | "silent";
+  delivery: {
+    platform: "slack" | "whatsapp";
+    targetType: "dm" | "channel" | "group" | "thread";
+    targetId: string;
+    threadTs: string | null;
+    mode: "deliver" | "silent";
+    label: string;
+  };
   lastRunStatus: string | null;
   runCount: number;
 }
@@ -698,7 +707,80 @@ export interface SkillRecord {
   body: string;
 }
 
+export interface WorkspaceSummary {
+  automations: {
+    total: number;
+    active: number;
+    paused: number;
+    completed: number;
+    running: number;
+    nextRunAt: string | null;
+  };
+  skills: {
+    total: number;
+    yours: number;
+    shared: number;
+  };
+  integrations: {
+    connected: number;
+    appNames: string[];
+  };
+  team: {
+    total: number;
+    humans: number;
+    agents: number;
+  };
+}
+
+export type WebChatMessagePart =
+  | { type: "text"; text: string }
+  | { type: "data-progress"; id: string; data: { lines: string[] } }
+  | {
+      type: "data-file";
+      id: string;
+      data: {
+        name: string;
+        url: string;
+        mediaType: string;
+        sizeBytes?: number;
+      };
+    };
+
+export interface WebChatStoredMessage {
+  id: string;
+  role: "user" | "assistant";
+  createdAt?: string;
+  parts: WebChatMessagePart[];
+}
+
+export interface WebChatMessagesResponse {
+  messages: WebChatStoredMessage[];
+  updatedAt: string | null;
+}
+
+export interface WebChatConversationSummary {
+  id: string;
+  title: string;
+  channel: "web";
+  updatedAt: string;
+}
+
 export const api = {
+  webChat: {
+    messages(conversationId = "default") {
+      return request<WebChatMessagesResponse>(
+        `/api/web-chat/messages?conversationId=${encodeURIComponent(conversationId)}`,
+      );
+    },
+    conversations() {
+      return request<{ conversations: WebChatConversationSummary[] }>("/api/web-chat/conversations");
+    },
+    removeConversation(conversationId: string) {
+      return request<{ success: boolean }>(`/api/web-chat/conversations/${encodeURIComponent(conversationId)}`, {
+        method: "DELETE",
+      });
+    },
+  },
   setup: {
     status() {
       return request<SetupStatus>("/api/setup/status");
@@ -1364,6 +1446,15 @@ export const api = {
         method: "DELETE",
       });
     },
+    updateConnectionAccess(providerId: string, connectionId: string, accessLevel: "personal" | "organization") {
+      return request<{ success: true; connection: IntegrationConnection | null }>(
+        `/api/mcp-servers/${providerId}/connections/${encodeURIComponent(connectionId)}/access`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ accessLevel }),
+        },
+      );
+    },
   },
   agentEnvironmentVariables: {
     async list() {
@@ -1627,6 +1718,10 @@ export const api = {
     },
   },
   workspace: {
+    summary() {
+      return request<WorkspaceSummary>("/api/workspace/summary");
+    },
+
     // List directory contents
     async listFiles(scope: WorkspaceScope, path: string): Promise<{ files: FileMetadata[] }> {
       const params = new URLSearchParams();

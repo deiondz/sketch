@@ -14,6 +14,7 @@ import type { Kysely, Selectable } from "kysely";
 import { listIndexedSourcesForPrompt } from "../connectors/search";
 import type { createAutomationRunsRepository } from "../db/repositories/automation-runs";
 import type { createAutomationStepContentRepository } from "../db/repositories/automation-step-content";
+import type { createConversationRepository } from "../db/repositories/conversations";
 import type { createInboxMessagesRepository } from "../db/repositories/inbox-messages";
 import type { DB, UsersTable } from "../db/schema";
 import type { Attachment } from "../files";
@@ -27,10 +28,13 @@ import {
 import type { Logger } from "../logger";
 import type { TaskScheduler } from "../scheduler/service";
 import type { TaskContext } from "../scheduler/types";
+import type { SlackBot } from "../slack/bot";
 import type { TranscriptionSettings } from "../transcription/service";
-import { resolveTranscriptionConfigFromDeps } from "../transcription/service";
+import { resolveTranscriptionConfig } from "../transcription/service";
+import type { VisionConfig } from "../vision/service";
+import { resolveVisionConfig } from "../vision/service";
 import { createCanUseTool } from "./permissions";
-import { buildSystemContext } from "./prompt";
+import { type ResponseSurface, buildSystemContext } from "./prompt";
 import { deleteSessionId, getSessionId, saveSessionId } from "./sessions";
 import { UploadCollector, createSketchMcpServer } from "./sketch-tools";
 
@@ -111,6 +115,7 @@ export interface RunAgentParams {
   userPhone?: string | null;
   logger: Logger;
   platform: "slack" | "whatsapp";
+  responseSurface?: ResponseSurface;
   onProgressEvent: (event: ProgressEvent) => Promise<void>;
   onSessionId?: (sessionId: string) => Promise<void>;
   attachments?: Attachment[];
@@ -133,6 +138,7 @@ export interface RunAgentParams {
   sessionMode?: "fresh" | "persistent" | "chat";
   persistSession?: boolean;
   taskContext?: TaskContext;
+  getSlack?: () => SlackBot | null;
   scheduler?: TaskScheduler;
   stepContentRepo?: ReturnType<typeof createAutomationStepContentRepository>;
   automationRunsRepo?: ReturnType<typeof createAutomationRunsRepository>;
@@ -162,6 +168,7 @@ export interface RunAgentParams {
   enqueueMessage?: (params: { requesterUserId: string; message: string }) => Promise<void>;
   agentEnv?: Record<string, string>;
   loadTranscriptionSettings?: () => Promise<TranscriptionSettings | null>;
+  visionConfig?: VisionConfig | null;
   /**
    * Free-form instruction set for an agent persona, appended to the system
    * prompt. Set when the run is associated with a /team agent (channel-bound,
@@ -175,6 +182,11 @@ export interface RunAgentParams {
    * Null/undefined preserves the runner's default toolset.
    */
   agentAllowedTools?: string[] | null;
+  conversationRepo?: ReturnType<typeof createConversationRepository>;
+  conversationContext?: {
+    conversationId: number;
+    providerThreadId?: string | null;
+  };
 }
 
 const DEFAULT_RUN_TOOLS: readonly string[] = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill"];
@@ -225,20 +237,24 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     return [];
   });
 
-  const transcriptionConfig = await resolveTranscriptionConfigFromDeps({
-    loadSettings: params.loadTranscriptionSettings,
-  }).catch((err) => {
-    logger.warn({ err }, "Failed to resolve transcription config");
-    return null;
-  });
+  const transcriptionSettings = params.loadTranscriptionSettings
+    ? await params.loadTranscriptionSettings().catch((err) => {
+        logger.warn({ err }, "Failed to load transcription settings");
+        return null;
+      })
+    : null;
+  const transcriptionConfig = resolveTranscriptionConfig(transcriptionSettings);
+  const visionConfig = params.visionConfig ?? resolveVisionConfig(process.env, transcriptionSettings);
 
   const systemAppend = buildSystemContext({
-    platform: params.platform,
+    platform: params.responseSurface ?? params.platform,
+    deliveryPlatform: params.responseSurface === "web" && params.taskContext ? params.platform : undefined,
     orgName: params.orgName,
     orgDescription: params.orgDescription,
     botName: params.botName,
     indexedSources,
     agentInstructions: params.agentInstructions,
+    visionAnalysisEnabled: Boolean(visionConfig),
   });
 
   const sdkBuiltInTools = params.agentAllowedTools
@@ -266,6 +282,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
 
   const attachments = params.attachments ?? [];
   const hasImages = attachments.some((a) => isImageAttachment(a));
+  const useVisionToolForImages = hasImages && Boolean(visionConfig);
   let usedExistingSession = existingSessionId !== undefined;
 
   let prompt: string | AsyncIterable<SDKUserMessage>;
@@ -279,12 +296,12 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
       imageCount: images.length,
       nonImageCount: nonImages.length,
       images: images.map((a) => ({ name: a.originalName, mime: a.mimeType })),
-      promptMode: hasImages ? "multimodal" : "text",
+      promptMode: hasImages && !useVisionToolForImages ? "multimodal" : "text",
     },
     "Prompt mode selected",
   );
 
-  if (hasImages) {
+  if (hasImages && !useVisionToolForImages) {
     const content = await buildMultimodalContent(userMessage, attachments);
     prompt = (async function* () {
       yield {
@@ -303,6 +320,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     uploadCollector,
     workspaceDir: absWorkspace,
     db: params.db,
+    getSlack: params.getSlack,
     loadIntegrationProvider: params.loadIntegrationProvider,
     taskContext: params.taskContext,
     scheduler: params.scheduler,
@@ -319,7 +337,11 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     enqueueMessage: params.enqueueMessage,
     loadTranscriptionSettings: params.loadTranscriptionSettings,
     transcriptionEnabled: Boolean(transcriptionConfig),
+    visionConfig,
+    visionAnalysisEnabled: Boolean(visionConfig),
     logger,
+    conversationRepo: params.conversationRepo,
+    conversationContext: params.conversationContext,
   });
 
   const baseCanUseTool = createCanUseTool(absWorkspace, logger, params.claudeConfigDir, params.agentAllowedTools);
@@ -579,7 +601,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     nonImageCount: nonImages.length,
     mimeTypes: attachments.map((a) => a.mimeType),
     fileSizes: attachments.map((a) => a.sizeBytes),
-    promptMode: hasImages ? "multimodal" : "text",
+    promptMode: hasImages && !useVisionToolForImages ? "multimodal" : "text",
     toolCalls,
     trace: {
       progressEvents,

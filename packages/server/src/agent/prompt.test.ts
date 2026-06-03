@@ -101,10 +101,11 @@ describe("buildSystemContext", () => {
   });
 
   describe("memory section", () => {
-    it("includes memory section with persistent memory guidance", () => {
+    it("includes memory section without encouraging unsupported memory claims", () => {
       const result = buildSystemContext({ platform: "slack" });
       expect(result).toContain("## Memory");
-      expect(result).toContain("persistent memory across conversations");
+      expect(result).not.toContain("You have persistent memory across conversations");
+      expect(result).toContain("Do not claim to remember past conversations unless");
     });
 
     it("mentions reducing future steering", () => {
@@ -178,6 +179,18 @@ describe("buildSystemContext", () => {
       expect(buildSystemContext({ platform: "slack" })).toContain(
         "If no transcript is provided and a TranscribeAudio tool is available",
       );
+    });
+
+    it("does not mention VisualAnalysis when vision analysis is unavailable", () => {
+      expect(buildSystemContext({ platform: "slack" })).not.toContain("VisualAnalysis");
+    });
+
+    it("mentions VisualAnalysis when vision analysis is available", () => {
+      const result = buildSystemContext({ platform: "slack", visionAnalysisEnabled: true });
+      expect(result).toContain("VisualAnalysis");
+      expect(result).toContain("visual tasks");
+      expect(result).toContain("OCR");
+      expect(result).not.toContain("Image and GIF files");
     });
   });
 
@@ -267,6 +280,29 @@ describe("buildSystemContext", () => {
       const result = buildSystemContext({ platform: "whatsapp" });
       expect(result).not.toContain("mrkdwn");
       expect(result).not.toContain("<url|text>");
+    });
+  });
+
+  describe("web chat platform formatting", () => {
+    it("includes GitHub-flavored Markdown rules", () => {
+      const result = buildSystemContext({ platform: "web" });
+      expect(result).toContain("Sketch web chat");
+      expect(result).toContain("GitHub-flavored Markdown");
+      expect(result).toContain("[descriptive link text](url)");
+      expect(result).toContain("fenced code blocks");
+    });
+
+    it("does not include Slack or WhatsApp link formatting", () => {
+      const result = buildSystemContext({ platform: "web" });
+      expect(result).not.toContain("<url|text>");
+      expect(result).not.toContain("write URLs inline");
+    });
+
+    it("can mention delivery context without overriding web reply formatting", () => {
+      const result = buildSystemContext({ platform: "web", deliveryPlatform: "slack" });
+      expect(result).toContain("visible reply is rendered in web chat");
+      expect(result).toContain("must use web Markdown formatting");
+      expect(result).toContain("slack delivery context");
     });
   });
 
@@ -661,6 +697,74 @@ describe("buildSketchContext", () => {
       });
       expect(result).not.toContain("<thread>");
       expect(result).not.toContain("<channel_history>");
+    });
+
+    it("renders persisted conversation backlog inside the thread section", () => {
+      const result = buildSketchContext({
+        messages: [],
+        currentUserName: "Alice",
+        currentMessage: "what did I miss?",
+        workspaceDir: "/data/workspaces/u123",
+        orgDir: "/data/.claude",
+        conversationBacklog: {
+          afterMessageId: 10,
+          beforeMessageId: 13,
+          hasMore: false,
+          messages: [
+            {
+              id: 11,
+              senderName: "Bob",
+              text: "first missed message",
+              attachments: [],
+              providerTimestamp: "2026-01-01T00:00:00.000Z",
+              receivedAt: "2026-01-01T00:00:01.000Z",
+            },
+            {
+              id: 12,
+              senderName: "Carol",
+              text: "",
+              attachments: [
+                {
+                  originalName: "note.txt",
+                  mimeType: "text/plain",
+                  localPath: "/ws/attachments/note.txt",
+                  sizeBytes: 12,
+                },
+              ],
+              providerTimestamp: null,
+              receivedAt: "2026-01-01T00:00:02.000Z",
+            },
+          ],
+        },
+      });
+
+      expect(result).toContain("Missed chat messages are shown below using durable row ids.");
+      expect(result).toContain("Bob [messageId=11]: first missed message");
+      expect(result).toContain("Carol [messageId=12]: See attached files.");
+      expect(result).toContain('path="/ws/attachments/note.txt"');
+    });
+
+    it("tells the agent how to continue when backlog is truncated", () => {
+      const result = buildSketchContext({
+        messages: [],
+        currentUserName: "Alice",
+        currentMessage: "summarize",
+        workspaceDir: "/data/workspaces/u123",
+        orgDir: "/data/.claude",
+        conversationBacklog: {
+          afterMessageId: null,
+          beforeMessageId: 50,
+          hasMore: true,
+          nextCursor: 25,
+          messages: [],
+        },
+      });
+
+      expect(result).toContain("<thread>");
+      expect(result).toContain("after messageId 0 and before the current messageId 50");
+      expect(result).toContain(
+        "Use ReadChatHistory with afterMessageId 25, beforeMessageId 50, and includeBotMessages false to continue.",
+      );
     });
   });
 

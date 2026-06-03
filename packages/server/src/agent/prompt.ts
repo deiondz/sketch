@@ -35,6 +35,26 @@ export interface InboxMessageContext {
   metadata?: Record<string, unknown> | null;
 }
 
+export interface ConversationBacklogMessage {
+  id: number;
+  senderName: string;
+  text: string;
+  attachments: Attachment[];
+  providerThreadId?: string | null;
+  providerParentMessageId?: string | null;
+  isThreadReply?: boolean;
+  providerTimestamp: string | null;
+  receivedAt: string;
+}
+
+export interface ConversationBacklogContext {
+  messages: ConversationBacklogMessage[];
+  afterMessageId?: number | null;
+  beforeMessageId: number;
+  hasMore: boolean;
+  nextCursor?: number;
+}
+
 export interface SketchContextParams {
   messages: BufferedMessage[];
   currentUserName: string;
@@ -55,6 +75,48 @@ export interface SketchContextParams {
     groupName: string;
     groupDescription?: string;
   };
+  conversationBacklog?: ConversationBacklogContext;
+}
+
+function renderBufferedMessageLines(messages: BufferedMessage[]): string[] {
+  const lines: string[] = [];
+  for (const msg of messages) {
+    lines.push(`${msg.userName}: ${msg.text}`);
+    if (msg.attachments?.length) {
+      lines.push(formatAttachmentsForPrompt(msg.attachments));
+    }
+  }
+  return lines;
+}
+
+function formatConversationBacklogMessages(messages: ConversationBacklogMessage[]): BufferedMessage[] {
+  return messages.map((message) => ({
+    userName: `${message.senderName} [messageId=${message.id}]`,
+    text: message.text || (message.attachments.length > 0 ? "See attached files." : ""),
+    ts: message.providerTimestamp ?? message.receivedAt,
+    ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
+  }));
+}
+
+function buildConversationBacklogNotice(params: ConversationBacklogContext): string {
+  const lowerBound = params.afterMessageId ?? 0;
+  const lines = [
+    `Missed chat messages are shown below using durable row ids. Included messages are after messageId ${lowerBound} and before the current messageId ${params.beforeMessageId}.`,
+  ];
+  if (params.hasMore) {
+    lines.push(
+      `Only ${params.messages.length} missed messages are inlined. Use ReadChatHistory with afterMessageId ${params.nextCursor ?? lowerBound}, beforeMessageId ${params.beforeMessageId}, and includeBotMessages false to continue.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function renderConversationBacklogLines(backlog: ConversationBacklogContext | undefined): string[] {
+  if (!backlog || (backlog.messages.length === 0 && !backlog.hasMore)) return [];
+
+  const lines = [buildConversationBacklogNotice(backlog)];
+  const messageLines = renderBufferedMessageLines(formatConversationBacklogMessages(backlog.messages));
+  return messageLines.length > 0 ? [...lines, "", ...messageLines] : lines;
 }
 
 function renderInboxMessage(message: InboxMessageContext): string[] {
@@ -108,7 +170,9 @@ function renderInboxMessage(message: InboxMessageContext): string[] {
   return lines;
 }
 
-export function buildPlatformFormattingLines(platform: "slack" | "whatsapp"): string[] {
+export type ResponseSurface = "slack" | "whatsapp" | "web";
+
+export function buildPlatformFormattingLines(platform: ResponseSurface): string[] {
   if (platform === "slack") {
     return [
       "You are responding on Slack. Use Slack mrkdwn formatting:",
@@ -122,17 +186,44 @@ export function buildPlatformFormattingLines(platform: "slack" | "whatsapp"): st
     ];
   }
 
+  if (platform === "whatsapp") {
+    return [
+      "You are responding on WhatsApp. Use WhatsApp formatting:",
+      "",
+      "- *bold* for emphasis",
+      "- _italic_ for secondary emphasis",
+      "- ~strikethrough~ for corrections",
+      "- ```monospace``` for code",
+      "- Do not use tables -- they render poorly on WhatsApp. Use bullet lists instead",
+      "- Do not use markdown links like [text](url) -- write URLs inline",
+      "- Keep responses concise -- WhatsApp is a mobile-first platform",
+    ];
+  }
+
   return [
-    "You are responding on WhatsApp. Use WhatsApp formatting:",
+    "You are responding in Sketch web chat. Use GitHub-flavored Markdown:",
     "",
-    "- *bold* for emphasis",
-    "- _italic_ for secondary emphasis",
-    "- ~strikethrough~ for corrections",
-    "- ```monospace``` for code",
-    "- Do not use tables -- they render poorly on WhatsApp. Use bullet lists instead",
-    "- Do not use markdown links like [text](url) -- write URLs inline",
-    "- Keep responses concise -- WhatsApp is a mobile-first platform",
+    "- Use short paragraphs, headings only when they add structure, and bullet or numbered lists for scans",
+    "- Use **bold** for emphasis, _italic_ for secondary emphasis, and `code` for inline commands, filenames, and IDs",
+    "- Use fenced code blocks with a language when showing multi-line code or logs",
+    "- Use [descriptive link text](url) for links; avoid exposing raw long URLs unless the user asks for the literal URL",
+    "- Use Markdown tables only for small comparisons where rows and columns improve readability",
+    "- Keep responses concise and make lists easy to skim",
   ];
+}
+
+function platformHeading(params: { platform: ResponseSurface; deliveryPlatform?: "slack" | "whatsapp" }): string[] {
+  if (params.platform === "web" && params.deliveryPlatform) {
+    return [
+      "## Platform",
+      "",
+      ...buildPlatformFormattingLines("web"),
+      "",
+      `Background actions may still use ${params.deliveryPlatform} delivery context, but your visible reply is rendered in web chat and must use web Markdown formatting.`,
+    ];
+  }
+
+  return ["## Platform", "", ...buildPlatformFormattingLines(params.platform)];
 }
 
 /**
@@ -158,12 +249,14 @@ function sourceLabel(source: string): { label: string; noun: string } {
 }
 
 export function buildSystemContext(params: {
-  platform: "slack" | "whatsapp";
+  platform: ResponseSurface;
+  deliveryPlatform?: "slack" | "whatsapp";
   orgName?: string | null;
   orgDescription?: string | null;
   botName?: string | null;
   indexedSources?: Array<{ source: string; fileCount: number }>;
   agentInstructions?: string | null;
+  visionAnalysisEnabled?: boolean;
 }): string {
   const sections: string[] = [];
 
@@ -191,7 +284,8 @@ export function buildSystemContext(params: {
     "",
     "## Memory",
     "",
-    "You have persistent memory across conversations. Save durable facts to your workspace CLAUDE.md: user preferences, environment details, working style, and stable conventions. Memory is loaded into every conversation, so keep it compact and focused on facts that will still matter later.",
+    "You may have persistent memory across conversations when Sketch memory files or resumed session context are available. Do not claim to remember past conversations unless the relevant facts are present in the active conversation, the active resumed session, or tool-verified Sketch memory files such as CLAUDE.md.",
+    "Save durable facts to your workspace CLAUDE.md: user preferences, environment details, working style, and stable conventions. Memory is loaded into future conversations only when present there, so keep it compact and focused on facts that will still matter later.",
     "Prioritize what reduces future steering -- the most valuable memory is one that prevents the user from having to correct or remind you again. User preferences and recurring corrections matter more than procedural task details.",
     "Do NOT save task progress, session outcomes, completed-work logs, or temporary state to memory. If you've discovered a reusable workflow or solved a non-trivial problem, save it as a skill instead.",
     "Org-level memory lives in the shared org directory CLAUDE.md. Only write there when the user explicitly asks to save something to org memory. Org memory is shared across all team members -- keep it to org-wide conventions, shared knowledge, and team decisions.",
@@ -210,7 +304,9 @@ export function buildSystemContext(params: {
     "",
     "## Scheduled Tasks",
     "",
-    "Use the ManageScheduledTasks tool when a user asks to do something periodically, on a schedule, or as a reminder. Platform and delivery target are filled in automatically from context. Do not ask the user for these.",
+    "Use the ManageScheduledTasks tool when a user asks to do something periodically, on a schedule, or as a reminder. The creation context is filled in automatically, but final delivery is editable through the delivery fields.",
+    "When the user names a delivery destination, use SearchDeliveryTargets first, then pass the resolved target ID in ManageScheduledTasks delivery.",
+    "If a workflow is created from a Slack thread, default future workflow output to the parent channel top-level. Only set delivery.threadTs when the user explicitly asks to post workflow updates in that thread.",
     "When running a scheduled task, return the final message only; Sketch will automatically deliver your returned text to the task's configured Slack/WhatsApp destination, so do not try to find or use a chat-sending tool unless the task explicitly asks you to DM another person.",
     "For external app events, prefer a Canvas-managed trigger only when a Canvas skill/MCP is available: use Canvas search_components to find the trigger, then create a workflow with triggerConfig.type='canvas'. If Canvas is not available, use a normal scheduled cron/interval/once trigger instead.",
   );
@@ -219,7 +315,9 @@ export function buildSystemContext(params: {
     "",
     "## File Attachments",
     "",
-    "When the user sends files, they are downloaded to your workspace under the attachments/ directory. Images are shown directly in your conversation as native image content. Non-image files are referenced in <attachments> blocks -- use the Read tool to view their contents. To send files back to the user, create the file in your workspace and then use the SendFileToChat tool with the absolute file path.",
+    params.visionAnalysisEnabled
+      ? "When the user sends files, they are downloaded to your workspace under the attachments/ directory. Visual files may be referenced in <attachments> blocks by attachment path. When visual tasks like OCR, screenshot inspection, diagram interpretation, or animation review are relevant and you do not already have native vision, use the VisualAnalysis tool with the attachment path. Non-visual files are referenced in <attachments> blocks -- use the Read tool to view their contents. To send files back to the user, create the file in your workspace and then use the SendFileToChat tool with the absolute file path."
+      : "When the user sends files, they are downloaded to your workspace under the attachments/ directory. Images are shown directly in your conversation as native image content. Non-image files are referenced in <attachments> blocks -- use the Read tool to view their contents. To send files back to the user, create the file in your workspace and then use the SendFileToChat tool with the absolute file path.",
     "Audio files may be referenced as attachments. If a transcript is provided in the message context, treat it as the spoken content of that audio. If no transcript is provided and a TranscribeAudio tool is available, use it with the attachment path when the spoken content is relevant.",
   );
 
@@ -301,13 +399,7 @@ export function buildSystemContext(params: {
     );
   }
 
-  if (params.platform === "slack") {
-    sections.push("", "## Platform", "", ...buildPlatformFormattingLines("slack"));
-  }
-
-  if (params.platform === "whatsapp") {
-    sections.push("", "## Platform", "", ...buildPlatformFormattingLines("whatsapp"));
-  }
+  sections.push("", ...platformHeading({ platform: params.platform, deliveryPlatform: params.deliveryPlatform }));
 
   const agentInstructions = params.agentInstructions?.trim();
   if (agentInstructions) {
@@ -409,16 +501,14 @@ export function buildSketchContext(params: SketchContextParams): string {
     sectionParts.push(`<user>\n${lines.join("\n")}\n</user>`);
   }
 
-  if (messages.length > 0) {
+  const backlogLines = renderConversationBacklogLines(params.conversationBacklog);
+  const messageLines = renderBufferedMessageLines(messages);
+  const separator = backlogLines.length > 0 && messageLines.length > 0 ? [""] : [];
+  const threadLines = [...backlogLines, ...separator, ...messageLines];
+
+  if (threadLines.length > 0) {
     const tag = params.threadTag ?? "thread";
-    const lines: string[] = [];
-    for (const msg of messages) {
-      lines.push(`${msg.userName}: ${msg.text}`);
-      if (msg.attachments?.length) {
-        lines.push(formatAttachmentsForPrompt(msg.attachments));
-      }
-    }
-    sectionParts.push(`<${tag}>\n${lines.join("\n")}\n</${tag}>`);
+    sectionParts.push(`<${tag}>\n${threadLines.join("\n")}\n</${tag}>`);
   }
 
   if (params.taskPrompt) {
