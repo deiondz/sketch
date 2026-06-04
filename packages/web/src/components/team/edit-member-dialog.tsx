@@ -70,6 +70,7 @@ export function EditMemberDialog({
   canManageAuthRoles,
   onOpenChange,
   onSuccess,
+  localDeviceConnected,
 }: {
   user: User | null;
   users: User[];
@@ -77,6 +78,7 @@ export function EditMemberDialog({
   canManageAuthRoles: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
+  localDeviceConnected?: boolean;
 }) {
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
@@ -299,7 +301,12 @@ export function EditMemberDialog({
 
           {isAgent && (
             <>
-              <AgentToolsField value={allowedTools} onChange={setAllowedTools} disabled={updateMutation.isPending} />
+              <AgentToolsField
+                value={allowedTools}
+                onChange={setAllowedTools}
+                disabled={updateMutation.isPending}
+                localDeviceConnected={localDeviceConnected}
+              />
               <SlackChannelsField
                 value={slackChannelIds}
                 onChange={setSlackChannelIds}

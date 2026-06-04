@@ -3,34 +3,40 @@
  * Persists canonical names (e.g. "Read", "mcp__sketch__SendFileToChat") and
  * shows friendly labels. Empty selection means the agent can use no tools.
  */
-import { AGENT_TOOL_CATALOG, type AgentToolCatalogEntry } from "@sketch/shared";
+import { type AgentToolCatalogEntry, getAgentToolCatalog } from "@sketch/shared";
 import { Button } from "@sketch/ui/components/button";
 import { Label } from "@sketch/ui/components/label";
+import { useMemo } from "react";
 
 const CATEGORY_LABELS: Record<AgentToolCatalogEntry["category"], string> = {
   builtin: "Built-in tools",
   sketch: "Sketch tools",
 };
 
-const ENTRIES_BY_CATEGORY = AGENT_TOOL_CATALOG.reduce<Record<string, AgentToolCatalogEntry[]>>((acc, entry) => {
-  if (!acc[entry.category]) acc[entry.category] = [];
-  acc[entry.category].push(entry);
-  return acc;
-}, {});
-
-const ALL_TOOL_NAMES = AGENT_TOOL_CATALOG.map((entry) => entry.name);
-
 export function AgentToolsField({
   value,
   onChange,
   disabled,
+  localDeviceConnected,
 }: {
   value: string[];
   onChange: (next: string[]) => void;
   disabled?: boolean;
+  localDeviceConnected?: boolean;
 }) {
+  const entries = useMemo(() => getAgentToolCatalog({ localDeviceConnected }), [localDeviceConnected]);
+  const entriesByCategory = useMemo(
+    () =>
+      entries.reduce<Record<string, AgentToolCatalogEntry[]>>((acc, entry) => {
+        if (!acc[entry.category]) acc[entry.category] = [];
+        acc[entry.category].push(entry);
+        return acc;
+      }, {}),
+    [entries],
+  );
+  const allToolNames = useMemo(() => entries.map((entry) => entry.name), [entries]);
   const selected = new Set(value);
-  const allSelected = ALL_TOOL_NAMES.every((name) => selected.has(name));
+  const allSelected = allToolNames.every((name) => selected.has(name));
 
   const toggle = (name: string) => {
     if (selected.has(name)) {
@@ -40,7 +46,7 @@ export function AgentToolsField({
     }
   };
 
-  const selectAll = () => onChange([...ALL_TOOL_NAMES]);
+  const selectAll = () => onChange([...allToolNames]);
   const clearAll = () => onChange([]);
 
   return (
@@ -74,7 +80,7 @@ export function AgentToolsField({
         Choose which tools this agent can use. An agent with no tools selected can only reply with text.
       </p>
       <div className="space-y-3 rounded-md border border-border p-3">
-        {(Object.entries(ENTRIES_BY_CATEGORY) as [AgentToolCatalogEntry["category"], AgentToolCatalogEntry[]][]).map(
+        {(Object.entries(entriesByCategory) as [AgentToolCatalogEntry["category"], AgentToolCatalogEntry[]][]).map(
           ([category, entries]) => (
             <div key={category} className="space-y-1.5">
               <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">

@@ -9,7 +9,7 @@
  */
 import { resolve } from "node:path";
 import { type SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
-import { AGENT_BUILT_IN_TOOL_NAMES } from "@sketch/shared";
+import { AGENT_BUILT_IN_TOOL_NAMES, AGENT_LOCAL_DEVICE_TOOL_NAMES } from "@sketch/shared";
 import type { Kysely, Selectable } from "kysely";
 import { listIndexedSourcesForPrompt } from "../connectors/search";
 import type { createAutomationRunsRepository } from "../db/repositories/automation-runs";
@@ -157,6 +157,7 @@ export interface RunAgentParams {
   contextType?: "dm" | "channel_mention" | "scheduled_task";
   currentUserId?: string | null;
   localDeviceInvoker?: Pick<LocalDeviceGateway, "invoke">;
+  localDeviceConnected?: boolean;
   localClaudeSessionService?: LocalClaudeSessionService;
   sendDm?: (params: { userId: string; platform: string; message: string }) => Promise<{
     channelId: string;
@@ -261,6 +262,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
   const transcriptionConfig = resolveTranscriptionConfig(transcriptionSettings);
   const visionConfig = params.visionConfig ?? resolveVisionConfig(process.env, transcriptionSettings);
   const visualAnalysisAllowed = canUseVisualAnalysisTool(visionConfig, params.agentAllowedTools);
+  const localDeviceConnected = params.localDeviceConnected === true;
 
   const systemAppend = buildSystemContext({
     platform: params.responseSurface ?? params.platform,
@@ -271,6 +273,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     indexedSources,
     agentInstructions: params.agentInstructions,
     visionAnalysisEnabled: visualAnalysisAllowed,
+    localDeviceConnected,
   });
 
   const sdkBuiltInTools = params.agentAllowedTools
@@ -350,6 +353,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     userRepo: params.userRepo,
     currentUserId: params.currentUserId ?? undefined,
     localDeviceInvoker: params.localDeviceInvoker,
+    localDeviceConnected,
     localClaudeSessionService: params.localClaudeSessionService,
     originThreadTs: params.threadTs,
     sendDm: params.sendDm,
@@ -378,6 +382,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
   const baseCanUseTool = createCanUseTool(absWorkspace, logger, params.claudeConfigDir, {
     agentAllowedTools: params.agentAllowedTools,
     blockedReadPaths: blockedReadPaths.size > 0 ? Array.from(blockedReadPaths) : undefined,
+    disabledTools: localDeviceConnected ? undefined : AGENT_LOCAL_DEVICE_TOOL_NAMES,
   });
   const canUseToolTimings: CanUseToolTiming[] = [];
   const timedCanUseTool = async (toolName: string, input: Record<string, unknown>) => {

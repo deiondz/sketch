@@ -218,6 +218,14 @@ export const handlers = [
     return HttpResponse.json({ success: true });
   }),
 
+  http.get("/api/local-devices", () => {
+    return HttpResponse.json({
+      devices: [],
+      baseUrl: "localhost:3000",
+      websocketUrl: "ws://localhost:3000/api/local-devices/ws",
+    });
+  }),
+
   http.get("/api/entities/resets/jobs", () => {
     return HttpResponse.json({ active: false, currentJob: null, latestJob: null, blockedBy: null });
   }),

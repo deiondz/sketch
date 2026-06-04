@@ -364,6 +364,18 @@ describe("createCanUseTool", () => {
       expect(result.behavior).toBe("allow");
     });
 
+    it("denies disabled tools even without an agent allowlist", async () => {
+      const logger = createTestLogger();
+      const agentTool = createCanUseTool(WORKSPACE, logger, CLAUDE_DIR, {
+        agentAllowedTools: null,
+        disabledTools: ["mcp__sketch__computer_use"],
+      });
+
+      const result = await agentTool("mcp__sketch__computer_use", {});
+      expectDeny(result);
+      expect(result.message).toContain("not currently available");
+    });
+
     it("treats an empty allowlist as 'block every tool' (admin opted out of all capabilities)", async () => {
       const logger = createTestLogger();
       const agentTool = createCanUseTool(WORKSPACE, logger, CLAUDE_DIR, { agentAllowedTools: [] });

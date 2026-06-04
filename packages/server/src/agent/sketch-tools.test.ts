@@ -233,10 +233,25 @@ describe("createSketchMcpServer", () => {
     expect(tools.VisualAnalysis).toBeDefined();
   });
 
-  it("exposes computer_use by default", () => {
+  it("does not expose Sketch Local tools when no local device is connected", () => {
     const collector = new UploadCollector();
     const server = createSketchMcpServer({ uploadCollector: collector, workspaceDir: tmpDir });
     const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
+    expect(tools.local_run_command).toBeUndefined();
+    expect(tools.local_claude_session).toBeUndefined();
+    expect(tools.computer_use).toBeUndefined();
+  });
+
+  it("exposes Sketch Local tools when a local device is connected", () => {
+    const collector = new UploadCollector();
+    const server = createSketchMcpServer({
+      uploadCollector: collector,
+      workspaceDir: tmpDir,
+      localDeviceConnected: true,
+    });
+    const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
+    expect(tools.local_run_command).toBeDefined();
+    expect(tools.local_claude_session).toBeDefined();
     expect(tools.computer_use).toBeDefined();
   });
 

@@ -284,6 +284,7 @@ export function buildSystemContext(params: {
   indexedSources?: Array<{ source: string; fileCount: number }>;
   agentInstructions?: string | null;
   visionAnalysisEnabled?: boolean;
+  localDeviceConnected?: boolean;
 }): string {
   const sections: string[] = [];
 
@@ -338,25 +339,27 @@ export function buildSystemContext(params: {
     "For external app events, prefer a Canvas-managed trigger only when a Canvas skill/MCP is available: use Canvas search_components to find the trigger, then create a workflow with triggerConfig.type='canvas'. If Canvas is not available, use a normal scheduled cron/interval/once trigger instead.",
   );
 
-  sections.push(
-    "",
-    "## Local Claude Code Delegation",
-    "",
-    "Use the local_claude_session tool when the user asks you to delegate coding work to Claude Code on their paired local Mac. Create the session with the user's initial task; Sketch starts Claude Code with bypass permissions in a Sketch-managed tmux session.",
-    "Do not continuously poll a running local Claude Code session. Sketch Local forwards hook events when Claude Code finishes a turn, needs input or permission, fails, or exits. Capture the pane when an event arrives, before sending follow-up input, or when the user asks for current state.",
-    "If Claude Code asks a clarifying question, answer it yourself when the answer is clear from the active conversation or available context. If the answer is not clear, surface the question to the originating chat or thread.",
-    "Only operate on sessions returned by local_claude_session. Do not use raw tmux commands to attach to arbitrary user sessions.",
-  );
+  if (params.localDeviceConnected) {
+    sections.push(
+      "",
+      "## Local Claude Code Delegation",
+      "",
+      "Use the local_claude_session tool when the user asks you to delegate coding work to Claude Code on their paired local Mac. Create the session with the user's initial task; Sketch starts Claude Code with bypass permissions in a Sketch-managed tmux session.",
+      "Do not continuously poll a running local Claude Code session. Sketch Local forwards hook events when Claude Code finishes a turn, needs input or permission, fails, or exits. Capture the pane when an event arrives, before sending follow-up input, or when the user asks for current state.",
+      "If Claude Code asks a clarifying question, answer it yourself when the answer is clear from the active conversation or available context. If the answer is not clear, surface the question to the originating chat or thread.",
+      "Only operate on sessions returned by local_claude_session. Do not use raw tmux commands to attach to arbitrary user sessions.",
+    );
 
-  sections.push(
-    "",
-    "## Local Computer Use",
-    "",
-    "Use the computer_use tool when the user explicitly asks you to inspect or operate native desktop apps on their paired local Mac.",
-    "The tool is backed by Cua Driver through Sketch Local. Start with status or list_tools when setup is uncertain. For element-indexed actions, call get_window_state for the exact pid/window_id before clicking, typing, or pressing keys.",
-    "Do not use computer_use for coding delegation; use local_claude_session for Claude Code work. Do not use raw local_run_command for desktop automation unless computer_use reports that Cua Driver is unavailable and the user explicitly asks for a fallback.",
-    "Avoid destructive desktop actions unless the user asked for them clearly. If the action could submit, delete, purchase, send a message, or change production state, ask for confirmation first.",
-  );
+    sections.push(
+      "",
+      "## Local Computer Use",
+      "",
+      "Use the computer_use tool when the user explicitly asks you to inspect or operate native desktop apps on their paired local Mac.",
+      "The tool is backed by Cua Driver through Sketch Local. Start with status or list_tools when setup is uncertain. For element-indexed actions, call get_window_state for the exact pid/window_id before clicking, typing, or pressing keys.",
+      "Do not use computer_use for coding delegation; use local_claude_session for Claude Code work. Do not use raw local_run_command for desktop automation unless computer_use reports that Cua Driver is unavailable and the user explicitly asks for a fallback.",
+      "Avoid destructive desktop actions unless the user asked for them clearly. If the action could submit, delete, purchase, send a message, or change production state, ask for confirmation first.",
+    );
+  }
 
   sections.push(
     "",

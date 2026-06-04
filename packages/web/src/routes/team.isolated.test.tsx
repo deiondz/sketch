@@ -257,6 +257,54 @@ describe("TeamPage", () => {
       expect(formBody).toHaveClass("overflow-y-auto");
       expect(within(dialog).getByRole("button", { name: "Add agent" })).toBeInTheDocument();
     });
+
+    it("shows Sketch Local tools only when a local device is online", async () => {
+      const user = userEvent.setup();
+
+      const { unmount } = renderWithProviders(<TeamPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Alice Smith")).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /Add member/i }));
+      let dialog = await screen.findByRole("dialog");
+      await user.click(within(dialog).getByRole("button", { name: "Agent" }));
+      expect(within(dialog).queryByText("Control local computer")).not.toBeInTheDocument();
+      unmount();
+
+      server.use(
+        http.get("/api/local-devices", () => {
+          return HttpResponse.json({
+            devices: [
+              {
+                id: "device-1",
+                name: "Alice Mac",
+                platform: "macos",
+                prefix: "skl_test",
+                status: "online",
+                lastSeenAt: "2026-01-01T00:00:00Z",
+                createdAt: "2026-01-01T00:00:00Z",
+                revokedAt: null,
+              },
+            ],
+            baseUrl: "localhost:3000",
+            websocketUrl: "ws://localhost:3000/api/local-devices/ws",
+          });
+        }),
+      );
+
+      renderWithProviders(<TeamPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Alice Smith")).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /Add member/i }));
+      dialog = await screen.findByRole("dialog");
+      await user.click(within(dialog).getByRole("button", { name: "Agent" }));
+      expect(within(dialog).getByText("Control local computer")).toBeInTheDocument();
+      expect(within(dialog).getByText("Run local Mac command")).toBeInTheDocument();
+      expect(within(dialog).getByText("Run local Claude Code")).toBeInTheDocument();
+    });
   });
 
   it("shows 'You' badge when userId matches a member", async () => {

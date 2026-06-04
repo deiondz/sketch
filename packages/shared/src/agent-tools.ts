@@ -16,6 +16,8 @@ export interface AgentToolCatalogEntry {
   description: string;
   /** Category for grouping in the UI. */
   category: AgentToolCategory;
+  /** Requires an online Sketch Local app for the current user. */
+  requiresLocalDevice?: boolean;
 }
 
 export const AGENT_TOOL_CATALOG: AgentToolCatalogEntry[] = [
@@ -109,18 +111,21 @@ export const AGENT_TOOL_CATALOG: AgentToolCatalogEntry[] = [
     label: "Run local Mac command",
     description: "Run shell commands on a paired local Mac through Sketch Local.",
     category: "sketch",
+    requiresLocalDevice: true,
   },
   {
     name: "mcp__sketch__local_claude_session",
     label: "Run local Claude Code",
     description: "Start and supervise Claude Code in a Sketch-managed tmux session on a paired local Mac.",
     category: "sketch",
+    requiresLocalDevice: true,
   },
   {
     name: "mcp__sketch__computer_use",
     label: "Control local computer",
     description: "Use Cua Driver through Sketch Local to inspect and operate native desktop apps on a paired Mac.",
     category: "sketch",
+    requiresLocalDevice: true,
   },
   {
     name: "mcp__sketch__ManageScheduledTasks",
@@ -199,6 +204,18 @@ export const AGENT_TOOL_NAMES: readonly string[] = AGENT_TOOL_CATALOG.map((entry
 export const AGENT_BUILT_IN_TOOL_NAMES: readonly string[] = AGENT_TOOL_CATALOG.filter(
   (entry) => entry.category === "builtin",
 ).map((entry) => entry.name);
+
+export const AGENT_LOCAL_DEVICE_TOOL_NAMES: readonly string[] = AGENT_TOOL_CATALOG.filter(
+  (entry) => entry.requiresLocalDevice,
+).map((entry) => entry.name);
+
+export function getAgentToolCatalog(options: { localDeviceConnected?: boolean } = {}): AgentToolCatalogEntry[] {
+  return AGENT_TOOL_CATALOG.filter((entry) => !entry.requiresLocalDevice || options.localDeviceConnected === true);
+}
+
+export function getAgentToolNames(options: { localDeviceConnected?: boolean } = {}): string[] {
+  return getAgentToolCatalog(options).map((entry) => entry.name);
+}
 
 export function isKnownAgentToolName(name: string): boolean {
   return CATALOG_BY_NAME.has(name);

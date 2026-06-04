@@ -21,6 +21,7 @@ export const READ_ONLY_FILE_TOOLS = ["Read", "Glob", "Grep"];
 export interface CanUseToolOptions {
   agentAllowedTools?: string[] | null;
   blockedReadPaths?: Iterable<string> | null;
+  disabledTools?: Iterable<string> | null;
 }
 
 /**
@@ -81,6 +82,7 @@ export function createCanUseTool(
 ) {
   const absClaudeDir = claudeDir ? resolve(claudeDir) : null;
   const blockedReadPaths = new Set(Array.from(options.blockedReadPaths ?? [], (path) => resolve(path)));
+  const disabledTools = new Set(options.disabledTools ?? []);
   /**
    * NULL/undefined = no allowlist (legacy or non-agent run). Empty array =
    * deny every tool. Non-empty array = the canonical allowlist. Distinguishing
@@ -94,6 +96,11 @@ export function createCanUseTool(
 
     if (!PERMITTED_TOOLS.includes(toolName) && !toolName.startsWith("mcp__")) {
       return { behavior: "deny", message: `Tool ${toolName} is not allowed` };
+    }
+
+    if (disabledTools.has(toolName)) {
+      logger.warn({ toolName }, "Blocked currently unavailable tool call");
+      return { behavior: "deny", message: `Tool ${toolName} is not currently available` };
     }
 
     if (agentAllowlist && !agentAllowlist.has(toolName)) {

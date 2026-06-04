@@ -179,6 +179,24 @@ describe("buildSystemContext", () => {
     });
   });
 
+  describe("Sketch Local sections", () => {
+    it("omits Sketch Local guidance when no local device is connected", () => {
+      const result = buildSystemContext({ platform: "slack" });
+      expect(result).not.toContain("## Local Claude Code Delegation");
+      expect(result).not.toContain("## Local Computer Use");
+      expect(result).not.toContain("computer_use tool");
+      expect(result).not.toContain("local_claude_session tool");
+    });
+
+    it("includes Sketch Local guidance when a local device is connected", () => {
+      const result = buildSystemContext({ platform: "slack", localDeviceConnected: true });
+      expect(result).toContain("## Local Claude Code Delegation");
+      expect(result).toContain("local_claude_session tool");
+      expect(result).toContain("## Local Computer Use");
+      expect(result).toContain("computer_use tool");
+    });
+  });
+
   describe("file attachments section", () => {
     it("includes file attachments section", () => {
       const result = buildSystemContext({ platform: "slack" });

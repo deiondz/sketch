@@ -60,6 +60,7 @@ export interface SketchMcpDeps {
   userRepo?: SearchableUserRepo;
   currentUserId?: string;
   localDeviceInvoker?: Pick<LocalDeviceGateway, "invoke">;
+  localDeviceConnected?: boolean;
   localClaudeSessionService?: LocalClaudeSessionService;
   originThreadTs?: string;
   activeQueueKey?: string;

@@ -155,6 +155,9 @@ export async function createServer(config: Config, options?: CreateServerOptions
         maxRetries: config.GEMINI_MAX_RETRIES,
       },
       localDeviceInvoker: params.localDeviceInvoker ?? localDeviceGateway,
+      localDeviceConnected:
+        params.localDeviceConnected ??
+        (params.currentUserId ? localDeviceGateway.hasOnlineDevice(params.currentUserId) : false),
       localClaudeSessionService: params.localClaudeSessionService ?? localClaudeSessionService,
       ...(Object.keys(resolvedAgentEnv).length > 0
         ? {

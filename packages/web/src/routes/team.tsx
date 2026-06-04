@@ -42,6 +42,11 @@ export function TeamPage() {
     queryKey: ["users"],
     queryFn: () => api.users.list(),
   });
+  const { data: localDevicesData } = useQuery({
+    queryKey: ["local-devices"],
+    queryFn: () => api.localDevices.list(),
+    refetchInterval: 5000,
+  });
 
   const [showAddDialog, setShowAddDialog] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
@@ -50,6 +55,7 @@ export function TeamPage() {
   const [activeTab, setActiveTab] = useState("list");
 
   const users = data?.users ?? [];
+  const localDeviceConnected = localDevicesData?.devices.some((device) => device.status === "online") === true;
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
@@ -102,6 +108,7 @@ export function TeamPage() {
         open={showAddDialog}
         users={users}
         onOpenChange={setShowAddDialog}
+        localDeviceConnected={localDeviceConnected}
         onSuccess={() => {
           queryClient.invalidateQueries({ queryKey: ["users"] });
         }}
@@ -112,6 +119,7 @@ export function TeamPage() {
         users={users}
         currentUserId={auth.userId}
         canManageAuthRoles={auth.role === "admin"}
+        localDeviceConnected={localDeviceConnected}
         onOpenChange={(open) => !open && setEditingUser(null)}
         onSuccess={() => {
           setEditingUser(null);

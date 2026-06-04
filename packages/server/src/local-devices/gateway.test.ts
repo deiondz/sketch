@@ -38,6 +38,16 @@ function createGateway(socket: { readyState: number; send: (data: string, cb: (e
 }
 
 describe("LocalDeviceGateway", () => {
+  it("reports whether a user has an online device", () => {
+    const { gateway } = createGateway({
+      readyState: 1,
+      send: () => {},
+    });
+
+    expect(gateway.hasOnlineDevice(USER_ID)).toBe(true);
+    expect(gateway.hasOnlineDevice("other-user")).toBe(false);
+  });
+
   it("closes unmatched upgrade sockets", () => {
     const server = new EventEmitter();
     const socket = {

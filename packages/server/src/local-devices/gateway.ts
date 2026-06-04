@@ -119,6 +119,10 @@ export class LocalDeviceGateway {
     return Boolean(connected && isOpen(connected.socket));
   }
 
+  hasOnlineDevice(userId: string): boolean {
+    return [...this.connections.values()].some((device) => device.row.user_id === userId && isOpen(device.socket));
+  }
+
   disconnect(deviceId: string): void {
     const connected = this.connections.get(deviceId);
     if (connected) connected.socket.close(1000, "Device revoked");

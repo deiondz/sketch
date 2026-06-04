@@ -32,9 +32,9 @@ export function createSketchMcpServer(deps: SketchMcpDeps) {
     createSearchChatHistoryTool(deps),
     createProviderConfigTool(deps),
     createSearchDeliveryTargetsTool(deps),
-    createLocalRunCommandTool(deps),
-    createLocalClaudeSessionTool(deps),
-    createComputerUseTool(deps),
+    ...(deps.localDeviceConnected
+      ? [createLocalRunCommandTool(deps), createLocalClaudeSessionTool(deps), createComputerUseTool(deps)]
+      : []),
     createManageScheduledTasksTool({
       scheduler: deps.scheduler,
       taskContext: deps.taskContext,
