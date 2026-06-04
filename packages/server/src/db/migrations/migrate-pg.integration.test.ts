@@ -37,7 +37,7 @@ describe("runMigrations on Postgres — full sequence", () => {
     const rows = await sql<{ name: string }>`
       SELECT name FROM kysely_migration ORDER BY name ASC
     `.execute(db);
-    expect(rows.rows).toHaveLength(81);
+    expect(rows.rows).toHaveLength(83);
   });
 
   it("records migrations with correct names in order", async () => {
@@ -112,6 +112,8 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[78]).toBe("083-local-claude-sessions");
     expect(names[79]).toBe("084-entity-contact-points");
     expect(names[80]).toBe("085-crm-activity-rollups");
+    expect(names[81]).toBe("086-orphan-entity-cleanup");
+    expect(names[82]).toBe("087-cleanup-empty-relationships-and-review");
   });
 
   it("running migrations twice is idempotent", async () => {
@@ -127,7 +129,7 @@ describe("runMigrations on Postgres — full sequence", () => {
       const rows = await sql<{ name: string }>`
         SELECT name FROM kysely_migration ORDER BY name ASC
       `.execute(freshDb);
-      expect(rows.rows).toHaveLength(81);
+      expect(rows.rows).toHaveLength(83);
     } finally {
       await freshDb.destroy();
     }
