@@ -34,7 +34,7 @@ export function createSketchMcpServer(deps: SketchMcpDeps) {
     createSearchDeliveryTargetsTool(deps),
     createLocalRunCommandTool(deps),
     createLocalClaudeSessionTool(deps),
-    ...(deps.computerUseEnabled ? [createComputerUseTool(deps)] : []),
+    createComputerUseTool(deps),
     createManageScheduledTasksTool({
       scheduler: deps.scheduler,
       taskContext: deps.taskContext,

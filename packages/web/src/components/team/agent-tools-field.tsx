@@ -3,7 +3,7 @@
  * Persists canonical names (e.g. "Read", "mcp__sketch__SendFileToChat") and
  * shows friendly labels. Empty selection means the agent can use no tools.
  */
-import { type AgentToolCatalogEntry, getAgentToolCatalog } from "@sketch/shared";
+import { AGENT_TOOL_CATALOG, type AgentToolCatalogEntry } from "@sketch/shared";
 import { Button } from "@sketch/ui/components/button";
 import { Label } from "@sketch/ui/components/label";
 
@@ -12,26 +12,25 @@ const CATEGORY_LABELS: Record<AgentToolCatalogEntry["category"], string> = {
   sketch: "Sketch tools",
 };
 
+const ENTRIES_BY_CATEGORY = AGENT_TOOL_CATALOG.reduce<Record<string, AgentToolCatalogEntry[]>>((acc, entry) => {
+  if (!acc[entry.category]) acc[entry.category] = [];
+  acc[entry.category].push(entry);
+  return acc;
+}, {});
+
+const ALL_TOOL_NAMES = AGENT_TOOL_CATALOG.map((entry) => entry.name);
+
 export function AgentToolsField({
   value,
   onChange,
   disabled,
-  experimentalEnabled,
 }: {
   value: string[];
   onChange: (next: string[]) => void;
   disabled?: boolean;
-  experimentalEnabled?: boolean;
 }) {
-  const entries = getAgentToolCatalog({ experimentalEnabled });
-  const entriesByCategory = entries.reduce<Record<string, AgentToolCatalogEntry[]>>((acc, entry) => {
-    if (!acc[entry.category]) acc[entry.category] = [];
-    acc[entry.category].push(entry);
-    return acc;
-  }, {});
-  const allToolNames = entries.map((entry) => entry.name);
   const selected = new Set(value);
-  const allSelected = allToolNames.every((name) => selected.has(name));
+  const allSelected = ALL_TOOL_NAMES.every((name) => selected.has(name));
 
   const toggle = (name: string) => {
     if (selected.has(name)) {
@@ -41,7 +40,7 @@ export function AgentToolsField({
     }
   };
 
-  const selectAll = () => onChange([...allToolNames]);
+  const selectAll = () => onChange([...ALL_TOOL_NAMES]);
   const clearAll = () => onChange([]);
 
   return (
@@ -75,7 +74,7 @@ export function AgentToolsField({
         Choose which tools this agent can use. An agent with no tools selected can only reply with text.
       </p>
       <div className="space-y-3 rounded-md border border-border p-3">
-        {(Object.entries(entriesByCategory) as [AgentToolCatalogEntry["category"], AgentToolCatalogEntry[]][]).map(
+        {(Object.entries(ENTRIES_BY_CATEGORY) as [AgentToolCatalogEntry["category"], AgentToolCatalogEntry[]][]).map(
           ([category, entries]) => (
             <div key={category} className="space-y-1.5">
               <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">

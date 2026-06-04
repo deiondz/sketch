@@ -42,10 +42,6 @@ export function TeamPage() {
     queryKey: ["users"],
     queryFn: () => api.users.list(),
   });
-  const { data: setupStatus } = useQuery({
-    queryKey: ["setup-status"],
-    queryFn: () => api.setup.status(),
-  });
 
   const [showAddDialog, setShowAddDialog] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
@@ -54,7 +50,6 @@ export function TeamPage() {
   const [activeTab, setActiveTab] = useState("list");
 
   const users = data?.users ?? [];
-  const experimentalEnabled = setupStatus?.experimentalFlag === true;
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
@@ -107,7 +102,6 @@ export function TeamPage() {
         open={showAddDialog}
         users={users}
         onOpenChange={setShowAddDialog}
-        experimentalEnabled={experimentalEnabled}
         onSuccess={() => {
           queryClient.invalidateQueries({ queryKey: ["users"] });
         }}
@@ -118,7 +112,6 @@ export function TeamPage() {
         users={users}
         currentUserId={auth.userId}
         canManageAuthRoles={auth.role === "admin"}
-        experimentalEnabled={experimentalEnabled}
         onOpenChange={(open) => !open && setEditingUser(null)}
         onSuccess={() => {
           setEditingUser(null);

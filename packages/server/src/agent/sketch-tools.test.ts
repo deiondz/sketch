@@ -233,20 +233,9 @@ describe("createSketchMcpServer", () => {
     expect(tools.VisualAnalysis).toBeDefined();
   });
 
-  it("does not expose computer_use when computer use is disabled", () => {
+  it("exposes computer_use by default", () => {
     const collector = new UploadCollector();
     const server = createSketchMcpServer({ uploadCollector: collector, workspaceDir: tmpDir });
-    const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
-    expect(tools.computer_use).toBeUndefined();
-  });
-
-  it("exposes computer_use when computer use is enabled", () => {
-    const collector = new UploadCollector();
-    const server = createSketchMcpServer({
-      uploadCollector: collector,
-      workspaceDir: tmpDir,
-      computerUseEnabled: true,
-    });
     const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
     expect(tools.computer_use).toBeDefined();
   });

@@ -6,7 +6,6 @@
 import {
   AGENT_INSTRUCTIONS_MAX_LENGTH,
   emailSchema,
-  getAgentToolNames,
   isKnownAgentToolName,
   parseAllowedTools,
   whatsappNumberSchema,
@@ -90,16 +89,6 @@ function serializeUser(
     whatsapp_group_jids: whatsappGroupJids,
     is_whatsapp_fallback: isWhatsappFallback,
   };
-}
-
-function findUnavailableAgentTools(allowedTools: string[] | null | undefined, config: Config): string[] {
-  if (!allowedTools) return [];
-  const available = new Set(getAgentToolNames({ experimentalEnabled: config.EXPERIMENTAL_FLAG }));
-  return allowedTools.filter((name) => !available.has(name));
-}
-
-function unavailableToolsMessage(names: string[]): string {
-  return `Tool(s) not available in this environment: ${names.join(", ")}`;
 }
 
 async function findMissingWhatsAppGroups(repo: WhatsAppGroupRepo, jids: string[]): Promise<string[]> {
@@ -259,10 +248,6 @@ export function userRoutes(users: UserRepo, deps: UserRoutesDeps) {
 
     if (parsed.data.allowedTools !== undefined && userType !== "agent") {
       return c.json({ error: { code: "VALIDATION_ERROR", message: "allowedTools can only be set on agents" } }, 400);
-    }
-    const unavailableTools = findUnavailableAgentTools(parsed.data.allowedTools, deps.config);
-    if (unavailableTools.length > 0) {
-      return c.json({ error: { code: "VALIDATION_ERROR", message: unavailableToolsMessage(unavailableTools) } }, 400);
     }
     if (parsed.data.slackChannelIds !== undefined && userType !== "agent") {
       return c.json({ error: { code: "VALIDATION_ERROR", message: "slackChannelIds can only be set on agents" } }, 400);
@@ -441,10 +426,6 @@ export function userRoutes(users: UserRepo, deps: UserRoutesDeps) {
 
     if (parsed.data.allowedTools !== undefined && existing.type !== "agent") {
       return c.json({ error: { code: "VALIDATION_ERROR", message: "allowedTools can only be set on agents" } }, 400);
-    }
-    const unavailableTools = findUnavailableAgentTools(parsed.data.allowedTools, deps.config);
-    if (unavailableTools.length > 0) {
-      return c.json({ error: { code: "VALIDATION_ERROR", message: unavailableToolsMessage(unavailableTools) } }, 400);
     }
     if (parsed.data.slackChannelIds !== undefined && existing.type !== "agent") {
       return c.json({ error: { code: "VALIDATION_ERROR", message: "slackChannelIds can only be set on agents" } }, 400);

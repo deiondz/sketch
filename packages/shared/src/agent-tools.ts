@@ -16,8 +16,6 @@ export interface AgentToolCatalogEntry {
   description: string;
   /** Category for grouping in the UI. */
   category: AgentToolCategory;
-  /** Hide unless the server's EXPERIMENTAL_FLAG is enabled. */
-  experimental?: boolean;
 }
 
 export const AGENT_TOOL_CATALOG: AgentToolCatalogEntry[] = [
@@ -123,7 +121,6 @@ export const AGENT_TOOL_CATALOG: AgentToolCatalogEntry[] = [
     label: "Control local computer",
     description: "Use Cua Driver through Sketch Local to inspect and operate native desktop apps on a paired Mac.",
     category: "sketch",
-    experimental: true,
   },
   {
     name: "mcp__sketch__ManageScheduledTasks",
@@ -205,14 +202,6 @@ export const AGENT_BUILT_IN_TOOL_NAMES: readonly string[] = AGENT_TOOL_CATALOG.f
 
 export function isKnownAgentToolName(name: string): boolean {
   return CATALOG_BY_NAME.has(name);
-}
-
-export function getAgentToolCatalog(options: { experimentalEnabled?: boolean } = {}): AgentToolCatalogEntry[] {
-  return AGENT_TOOL_CATALOG.filter((entry) => !entry.experimental || options.experimentalEnabled === true);
-}
-
-export function getAgentToolNames(options: { experimentalEnabled?: boolean } = {}): string[] {
-  return getAgentToolCatalog(options).map((entry) => entry.name);
 }
 
 /**

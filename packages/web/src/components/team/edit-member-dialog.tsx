@@ -29,7 +29,6 @@ import {
   type PhoneCountryCode,
   emailSchema,
   formatPhoneNumberNationalInput,
-  getAgentToolCatalog,
   getPhoneNumberInputParts,
   normalizePhoneNumberToE164,
   whatsappNumberSchema,
@@ -51,7 +50,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@sketch/ui/components/skeleton";
 import { Textarea } from "@sketch/ui/components/textarea";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { z } from "zod";
 
@@ -71,7 +70,6 @@ export function EditMemberDialog({
   canManageAuthRoles,
   onOpenChange,
   onSuccess,
-  experimentalEnabled,
 }: {
   user: User | null;
   users: User[];
@@ -79,7 +77,6 @@ export function EditMemberDialog({
   canManageAuthRoles: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
-  experimentalEnabled?: boolean;
 }) {
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
@@ -102,11 +99,6 @@ export function EditMemberDialog({
     : null;
   const phoneError =
     phoneNationalNumber.trim() && !normalizedPhone ? "Enter a valid WhatsApp number for the selected country" : "";
-  const availableToolNames = useMemo(
-    () => new Set(getAgentToolCatalog({ experimentalEnabled }).map((tool) => tool.name)),
-    [experimentalEnabled],
-  );
-
   useEffect(() => {
     if (user) {
       setName(user.name);
@@ -118,13 +110,13 @@ export function EditMemberDialog({
       setPhoneNationalNumber(formatPhoneNumberNationalInput(phoneParts.nationalNumber, phoneParts.country));
       setDescription(user.description ?? "");
       setReportsTo(user.reports_to ?? "none");
-      setAllowedTools((user.allowed_tools ?? []).filter((toolName) => availableToolNames.has(toolName)));
+      setAllowedTools(user.allowed_tools ?? []);
       setSlackChannelIds(user.slack_channel_ids ?? []);
       setWhatsappGroupJids(user.whatsapp_group_jids ?? []);
       setIsWhatsappFallback(user.is_whatsapp_fallback ?? false);
       setError("");
     }
-  }, [user, availableToolNames]);
+  }, [user]);
 
   const updateMutation = useMutation({
     mutationFn: () =>
@@ -307,12 +299,7 @@ export function EditMemberDialog({
 
           {isAgent && (
             <>
-              <AgentToolsField
-                value={allowedTools}
-                onChange={setAllowedTools}
-                disabled={updateMutation.isPending}
-                experimentalEnabled={experimentalEnabled}
-              />
+              <AgentToolsField value={allowedTools} onChange={setAllowedTools} disabled={updateMutation.isPending} />
               <SlackChannelsField
                 value={slackChannelIds}
                 onChange={setSlackChannelIds}
