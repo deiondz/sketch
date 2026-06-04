@@ -30,11 +30,14 @@ type WebChatMessage = UIMessage<WebChatMetadata, WebChatDataParts> & { createdAt
 
 export interface ChatSearch {
   message?: string;
+  draft?: string;
 }
 
 export function validateChatSearch(search: Record<string, unknown>): ChatSearch {
   const message = typeof search.message === "string" ? search.message.trim() : "";
-  return message ? { message } : {};
+  if (message) return { message };
+  const draft = typeof search.draft === "string" ? search.draft.trim() : "";
+  return draft ? { draft } : {};
 }
 
 function textFromMessage(message: WebChatMessage): string {
@@ -151,6 +154,8 @@ export function ChatPage() {
   const search = useSearch({ from: chatRoute.id }) as ChatSearch;
   const sentInitialMessage = useRef<string | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [seededDraft] = useState(search.draft ?? "");
   const [loadedConversationId, setLoadedConversationId] = useState<string | null>(null);
   const transport = useMemo(
     () =>
@@ -236,6 +241,18 @@ export function ChatPage() {
     void navigate({ to: "/chat/$conversationId", params: { conversationId }, search: {}, replace: true });
   }, [chat.sendMessage, conversationId, historyReady, navigate, search.message]);
 
+  useEffect(() => {
+    if (!seededDraft) return;
+    const el = inputRef.current;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+    if (search.draft) {
+      void navigate({ to: "/chat/$conversationId", params: { conversationId }, search: {}, replace: true });
+    }
+  }, [seededDraft, search.draft, conversationId, navigate]);
+
   return (
     <TabContentContainer className="mx-auto box-content flex min-h-[calc(100vh-52px)] max-w-4xl flex-col px-10">
       <ChatHeader title={chatTitle} onBack={() => navigate({ to: "/home" })} />
@@ -256,6 +273,8 @@ export function ChatPage() {
       <div className="shrink-0 bg-background">
         <div className="pt-3 pb-[18px]">
           <ChatInput
+            ref={inputRef}
+            initialValue={seededDraft}
             disabled={chatBusy}
             disabledPlaceholder="Sketch is thinking..."
             placeholder="Reply to Sketch..."

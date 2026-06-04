@@ -1,15 +1,13 @@
+import { DailyBrief } from "@/components/brief/daily-brief";
 import type { ConversationRowProps } from "@/components/sketch/conversation-row";
-import { HomePane } from "@/components/sketch/home-pane";
 import { DEFAULT_TILES, type TileDef } from "@/components/sketch/tile-grid";
-import { type WebChatConversationSummary, type WorkspaceSummary, api } from "@/lib/api";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createRoute, useNavigate } from "@tanstack/react-router";
-import { toast } from "sonner";
-import { dashboardRoute, useDashboardAuth } from "./dashboard";
+import type { WebChatConversationSummary, WorkspaceSummary } from "@/lib/api";
+import { fetchMockBrief } from "@/lib/brief-mock";
+import { useQuery } from "@tanstack/react-query";
+import { createRoute } from "@tanstack/react-router";
+import { dashboardRoute } from "./dashboard";
 
-function firstNameOf(name: string): string {
-  return name.trim().split(/\s+/)[0] || "there";
-}
+export { chatTargetFromPrompt, createWebChatConversationId } from "@/lib/chat-target";
 
 const NEXT_RUN_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -60,19 +58,6 @@ export function buildSummaryTiles(summary: WorkspaceSummary): TileDef[] {
   ];
 }
 
-export function createWebChatConversationId(): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  return `chat-${uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`;
-}
-
-export function chatTargetFromPrompt(value: string, createId = createWebChatConversationId) {
-  return {
-    to: "/chat/$conversationId" as const,
-    params: { conversationId: createId() },
-    search: { message: value.trim() },
-  };
-}
-
 export function buildWebChatRecents(conversations: WebChatConversationSummary[]): ConversationRowProps[] {
   return conversations.slice(0, 5).map((conversation) => ({
     id: conversation.id,
@@ -82,63 +67,25 @@ export function buildWebChatRecents(conversations: WebChatConversationSummary[])
   }));
 }
 
-const WEB_CHAT_CONVERSATIONS_QUERY_KEY = ["web-chat", "conversations"];
-
-function removeWebChatConversationFromCache(
-  data: { conversations: WebChatConversationSummary[] } | undefined,
-  conversationId: string,
-) {
-  return { conversations: (data?.conversations ?? []).filter((conversation) => conversation.id !== conversationId) };
-}
-
-function getDeleteConversationError(error: unknown) {
-  return error instanceof Error && error.message ? error.message : "Failed to delete conversation";
-}
-
 export const homeRoute = createRoute({
   getParentRoute: () => dashboardRoute,
   path: "/home",
   component: HomePage,
 });
 
+/**
+ * Home renders "The Brief" — the editorial daily briefing. Content is mock data
+ * served through a single React Query; swap `fetchMockBrief` for `api.brief.today()`
+ * to wire the real backend. The exported `build*`/`chatTargetFromPrompt` helpers
+ * remain available for the web chat composer that lives elsewhere.
+ */
 export function HomePage() {
-  const auth = useDashboardAuth();
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  const summaryQuery = useQuery({
-    queryKey: ["workspace", "summary"],
-    queryFn: () => api.workspace.summary(),
-  });
-  const webChatQuery = useQuery({
-    queryKey: WEB_CHAT_CONVERSATIONS_QUERY_KEY,
-    queryFn: () => api.webChat.conversations(),
-  });
-  const deleteConversationMutation = useMutation({
-    mutationFn: (conversationId: string) => api.webChat.removeConversation(conversationId),
-    onSuccess: (_result, conversationId) => {
-      queryClient.setQueryData<{ conversations: WebChatConversationSummary[] }>(
-        WEB_CHAT_CONVERSATIONS_QUERY_KEY,
-        (data) => removeWebChatConversationFromCache(data, conversationId),
-      );
-      toast.success("Conversation deleted");
-    },
-    onError: (error) => {
-      toast.error(getDeleteConversationError(error));
-    },
+  const briefQuery = useQuery({
+    queryKey: ["brief", "today"],
+    queryFn: fetchMockBrief,
   });
 
-  return (
-    <HomePane
-      firstName={firstNameOf(auth.displayName)}
-      tiles={summaryQuery.data ? buildSummaryTiles(summaryQuery.data) : undefined}
-      recents={webChatQuery.data ? buildWebChatRecents(webChatQuery.data.conversations) : []}
-      deletingConversationId={deleteConversationMutation.variables ?? null}
-      onDeleteConversation={(conversation) => {
-        deleteConversationMutation.mutate(conversation.id);
-      }}
-      onSubmit={(value) => {
-        void navigate(chatTargetFromPrompt(value));
-      }}
-    />
-  );
+  if (!briefQuery.data) return null;
+
+  return <DailyBrief brief={briefQuery.data} />;
 }
