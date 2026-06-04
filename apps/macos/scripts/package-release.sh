@@ -13,11 +13,14 @@ DIST_DIR="${DIST_DIR:-$MACOS_DIR/.dist}"
 APP_DIR="$DIST_DIR/$APP_DISPLAY_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_CONTENTS_DIR="$CONTENTS_DIR/MacOS"
+HELPERS_DIR="$CONTENTS_DIR/Helpers"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 ZIP_PATH="$DIST_DIR/Sketch-Local-macOS.zip"
+CUA_DRIVER_SOURCE="${CUA_DRIVER_BIN:-}"
+CUA_DRIVER_BUNDLE_REQUIRED="${CUA_DRIVER_BUNDLE_REQUIRED:-false}"
 
 rm -rf "$DIST_DIR"
-mkdir -p "$MACOS_CONTENTS_DIR" "$RESOURCES_DIR"
+mkdir -p "$MACOS_CONTENTS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR"
 
 swift build --package-path "$MACOS_DIR" -c release
 BUILD_DIR="$(swift build --package-path "$MACOS_DIR" -c release --show-bin-path)"
@@ -26,6 +29,18 @@ cp "$BUILD_DIR/$EXECUTABLE_NAME" "$MACOS_CONTENTS_DIR/$EXECUTABLE_NAME"
 chmod +x "$MACOS_CONTENTS_DIR/$EXECUTABLE_NAME"
 
 cp -R "$MACOS_DIR/Sources/SketchLocal/Resources/"* "$RESOURCES_DIR/"
+
+if [[ -n "$CUA_DRIVER_SOURCE" ]]; then
+  if [[ ! -f "$CUA_DRIVER_SOURCE" ]]; then
+    echo "CUA_DRIVER_BIN does not point to a file: $CUA_DRIVER_SOURCE" >&2
+    exit 1
+  fi
+  cp "$CUA_DRIVER_SOURCE" "$HELPERS_DIR/cua-driver"
+  chmod +x "$HELPERS_DIR/cua-driver"
+elif [[ "$CUA_DRIVER_BUNDLE_REQUIRED" == "true" || "$CUA_DRIVER_BUNDLE_REQUIRED" == "1" ]]; then
+  echo "CUA_DRIVER_BIN is required when CUA_DRIVER_BUNDLE_REQUIRED is enabled" >&2
+  exit 1
+fi
 
 ICON_SOURCE="$REPO_ROOT/packages/web/public/logos/sketch-icon-light.png"
 ICONSET_DIR="$(mktemp -d)/SketchLocal.iconset"
@@ -78,6 +93,9 @@ cat >"$CONTENTS_DIR/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "$CONTENTS_DIR/Info.plist"
+if [[ -x "$HELPERS_DIR/cua-driver" ]]; then
+  codesign --force --sign - "$HELPERS_DIR/cua-driver"
+fi
 codesign --force --deep --sign - "$APP_DIR"
 
 COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP_DIR" "$ZIP_PATH"

@@ -160,7 +160,7 @@ final class CommandRunner {
         try requireSpawnSuccess(posix_spawnattr_setpgroup(&attributes, 0))
 
         let arguments = ["/bin/zsh", "-lc", command]
-        let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+        let environment = commandEnvironment().map { "\($0.key)=\($0.value)" }
         var pid: pid_t = 0
         let result = withCStringArray(arguments) { argv in
             withCStringArray(environment) { envp in
@@ -179,6 +179,31 @@ final class CommandRunner {
         guard result == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(result))
         }
+    }
+
+    private static func commandEnvironment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        if let cuaDriverPath = bundledCuaDriverPath() {
+            let helperDir = URL(fileURLWithPath: cuaDriverPath).deletingLastPathComponent().path
+            environment["CUA_DRIVER_BIN"] = cuaDriverPath
+            environment["PATH"] = "\(helperDir):\(environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")"
+        }
+        return environment
+    }
+
+    private static func bundledCuaDriverPath() -> String? {
+        var candidates = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/cua-driver")
+        ]
+        if let executableUrl = Bundle.main.executableURL {
+            candidates.append(
+                executableUrl
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("Helpers/cua-driver")
+            )
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }?.path
     }
 }
 
