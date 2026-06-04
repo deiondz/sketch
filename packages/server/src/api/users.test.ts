@@ -115,6 +115,40 @@ describe("Users API — agent fields", () => {
     expect(body.error.code).toBe("VALIDATION_ERROR");
   });
 
+  it("rejects experimental agent tools when the experimental flag is off", async () => {
+    const res = await app.request("/api/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        name: "Desktop Agent",
+        type: "agent",
+        allowedTools: ["Read", "mcp__sketch__computer_use"],
+      }),
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error.code).toBe("VALIDATION_ERROR");
+    expect(body.error.message).toContain("mcp__sketch__computer_use");
+  });
+
+  it("accepts experimental agent tools when the experimental flag is on", async () => {
+    app = createApp(db, createTestConfig({ EXPERIMENTAL_FLAG: true }), { logger: createTestLogger() });
+    cookie = await login(app, ADMIN_EMAIL);
+
+    const res = await app.request("/api/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        name: "Desktop Agent",
+        type: "agent",
+        allowedTools: ["Read", "mcp__sketch__computer_use"],
+      }),
+    });
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.user.allowed_tools).toEqual(["Read", "mcp__sketch__computer_use"]);
+  });
+
   it("normalizes formatted WhatsApp numbers on human user create", async () => {
     const res = await app.request("/api/users", {
       method: "POST",

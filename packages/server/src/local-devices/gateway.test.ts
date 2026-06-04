@@ -100,6 +100,28 @@ describe("LocalDeviceGateway", () => {
     );
   });
 
+  it("uses an audit tool name override for local command metadata", async () => {
+    const { gateway, repo } = createGateway({
+      readyState: 1,
+      send: (_data, cb) => cb(new Error("send failed")),
+    });
+
+    await expect(
+      gateway.invoke(USER_ID, {
+        command: "cua-driver call list_apps '{}'",
+        auditToolName: "computer_use",
+        auditCommand: "cua-driver call list_apps <json>",
+      }),
+    ).rejects.toThrow("send failed");
+
+    expect(repo.recordToolCall).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: "computer_use",
+        command: "cua-driver call list_apps <json>",
+      }),
+    );
+  });
+
   it("audits pending local command attempts when the device disconnects", async () => {
     const { gateway, repo } = createGateway({
       readyState: 1,

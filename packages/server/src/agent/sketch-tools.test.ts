@@ -7,6 +7,7 @@ import type { UsersTable } from "../db/schema";
 import {
   UploadCollector,
   createSketchMcpServer,
+  handleComputerUse,
   handleGetTeamDirectory,
   handleResolveInboxWorkflow,
   handleSearchUsers,
@@ -230,6 +231,24 @@ describe("createSketchMcpServer", () => {
     });
     const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
     expect(tools.VisualAnalysis).toBeDefined();
+  });
+
+  it("does not expose computer_use when computer use is disabled", () => {
+    const collector = new UploadCollector();
+    const server = createSketchMcpServer({ uploadCollector: collector, workspaceDir: tmpDir });
+    const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
+    expect(tools.computer_use).toBeUndefined();
+  });
+
+  it("exposes computer_use when computer use is enabled", () => {
+    const collector = new UploadCollector();
+    const server = createSketchMcpServer({
+      uploadCollector: collector,
+      workspaceDir: tmpDir,
+      computerUseEnabled: true,
+    });
+    const tools = (server.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
+    expect(tools.computer_use).toBeDefined();
   });
 
   it("VisualAnalysis validates workspace paths", async () => {
@@ -606,6 +625,68 @@ describe("handleSendMessageToUsers", () => {
           error: "Charlie has no connected channel (Slack or WhatsApp).",
         },
       ],
+    });
+  });
+});
+
+describe("handleComputerUse", () => {
+  it("reports unavailable when no local device bridge is configured", async () => {
+    const result = await handleComputerUse(
+      { action: "status" },
+      { uploadCollector: new UploadCollector(), workspaceDir: "/tmp" },
+    );
+
+    expect(result.content[0].text).toContain("Computer use is not available");
+  });
+
+  it("routes Cua Driver calls through the local device bridge with redacted audit metadata", async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      deviceId: "device-1",
+      exitCode: 0,
+      stdout: '{"ok":true}',
+      stderr: "",
+      timedOut: false,
+      durationMs: 123,
+      stdoutBytes: 11,
+      stderrBytes: 0,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      errorMessage: null,
+    });
+
+    const result = await handleComputerUse(
+      {
+        action: "call",
+        tool: "type_text",
+        args: { pid: 123, text: "secret input" },
+        deviceId: "device-1",
+      },
+      {
+        uploadCollector: new UploadCollector(),
+        workspaceDir: "/tmp",
+        currentUserId: "user-1",
+        localDeviceInvoker: { invoke },
+      },
+    );
+
+    expect(invoke).toHaveBeenCalledWith(
+      "user-1",
+      expect.objectContaining({
+        deviceId: "device-1",
+        auditToolName: "computer_use",
+        auditCommand: "cua-driver call type_text <json>",
+      }),
+    );
+    const request = invoke.mock.calls[0]?.[1] as { command: string };
+    expect(request.command).toContain("cua-driver");
+    expect(request.command).toContain("type_text");
+    expect(request.command).toContain("secret input");
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      deviceId: "device-1",
+      action: "call",
+      tool: "type_text",
+      exitCode: 0,
+      stdout: '{"ok":true}',
     });
   });
 });

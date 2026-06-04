@@ -16,6 +16,7 @@ export interface LocalCommandRequest {
   timeoutMs?: number;
   maxOutputBytes?: number;
   auditCommand?: string;
+  auditToolName?: string;
 }
 
 export interface LocalCommandResult {
@@ -132,6 +133,7 @@ export class LocalDeviceGateway {
     const auditBase = {
       deviceId: connected.row.id,
       userId,
+      toolName: request.auditToolName ?? "local_run_command",
       command: request.auditCommand ?? request.command,
       cwd: request.cwd,
       startedAt,
@@ -199,6 +201,7 @@ export class LocalDeviceGateway {
     input: {
       deviceId: string;
       userId: string;
+      toolName: string;
       command: string;
       cwd?: string;
       startedAt: number;
@@ -223,6 +226,7 @@ export class LocalDeviceGateway {
   private async recordLocalRunCommandAudit(input: {
     deviceId: string;
     userId: string;
+    toolName: string;
     command: string;
     cwd?: string | null;
     success: boolean;
@@ -238,7 +242,7 @@ export class LocalDeviceGateway {
     await this.repo.recordToolCall({
       deviceId: input.deviceId,
       userId: input.userId,
-      toolName: "local_run_command",
+      toolName: input.toolName,
       command: input.command,
       cwd: input.cwd,
       success: input.success,

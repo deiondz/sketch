@@ -8,10 +8,10 @@ import { api } from "@/lib/api";
 import { SpinnerGapIcon } from "@phosphor-icons/react";
 import {
   AGENT_INSTRUCTIONS_MAX_LENGTH,
-  AGENT_TOOL_CATALOG,
   DEFAULT_PHONE_COUNTRY,
   type PhoneCountryCode,
   emailSchema,
+  getAgentToolCatalog,
   normalizePhoneNumberToE164,
   whatsappNumberSchema,
 } from "@sketch/shared";
@@ -36,7 +36,7 @@ import { Label } from "@sketch/ui/components/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@sketch/ui/components/select";
 import { Textarea } from "@sketch/ui/components/textarea";
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { z } from "zod";
 
@@ -57,11 +57,13 @@ export function AddMemberDialog({
   users,
   onOpenChange,
   onSuccess,
+  experimentalEnabled,
 }: {
   open: boolean;
   users: User[];
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
+  experimentalEnabled?: boolean;
 }) {
   const [memberType, setMemberType] = useState<"human" | "agent">("human");
   const [name, setName] = useState("");
@@ -71,7 +73,11 @@ export function AddMemberDialog({
   const [phoneNationalNumber, setPhoneNationalNumber] = useState("");
   const [description, setDescription] = useState("");
   const [reportsTo, setReportsTo] = useState("none");
-  const [allowedTools, setAllowedTools] = useState<string[]>(() => AGENT_TOOL_CATALOG.map((t) => t.name));
+  const availableToolNames = useMemo(
+    () => getAgentToolCatalog({ experimentalEnabled }).map((t) => t.name),
+    [experimentalEnabled],
+  );
+  const [allowedTools, setAllowedTools] = useState<string[]>(availableToolNames);
   const [slackChannelIds, setSlackChannelIds] = useState<string[]>([]);
   const [whatsappGroupJids, setWhatsappGroupJids] = useState<string[]>([]);
   const [isWhatsappFallback, setIsWhatsappFallback] = useState(false);
@@ -81,6 +87,10 @@ export function AddMemberDialog({
     : null;
   const phoneError =
     phoneNationalNumber.trim() && !normalizedPhone ? "Enter a valid WhatsApp number for the selected country" : "";
+
+  useEffect(() => {
+    if (!open) setAllowedTools(availableToolNames);
+  }, [open, availableToolNames]);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -129,7 +139,7 @@ export function AddMemberDialog({
     setPhoneNationalNumber("");
     setDescription("");
     setReportsTo("none");
-    setAllowedTools(AGENT_TOOL_CATALOG.map((t) => t.name));
+    setAllowedTools(availableToolNames);
     setSlackChannelIds([]);
     setWhatsappGroupJids([]);
     setIsWhatsappFallback(false);
@@ -246,7 +256,12 @@ export function AddMemberDialog({
 
           {memberType === "agent" && (
             <>
-              <AgentToolsField value={allowedTools} onChange={setAllowedTools} disabled={createMutation.isPending} />
+              <AgentToolsField
+                value={allowedTools}
+                onChange={setAllowedTools}
+                disabled={createMutation.isPending}
+                experimentalEnabled={experimentalEnabled}
+              />
               <SlackChannelsField
                 value={slackChannelIds}
                 onChange={setSlackChannelIds}

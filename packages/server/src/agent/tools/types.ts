@@ -61,6 +61,7 @@ export interface SketchMcpDeps {
   currentUserId?: string;
   localDeviceInvoker?: Pick<LocalDeviceGateway, "invoke">;
   localClaudeSessionService?: LocalClaudeSessionService;
+  computerUseEnabled?: boolean;
   originThreadTs?: string;
   activeQueueKey?: string;
   sendDm?: (params: { userId: string; platform: string; message: string }) => Promise<{

@@ -158,6 +158,7 @@ export interface RunAgentParams {
   currentUserId?: string | null;
   localDeviceInvoker?: Pick<LocalDeviceGateway, "invoke">;
   localClaudeSessionService?: LocalClaudeSessionService;
+  experimentalFlag?: boolean;
   sendDm?: (params: { userId: string; platform: string; message: string }) => Promise<{
     channelId: string;
     messageRef: string;
@@ -271,6 +272,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     indexedSources,
     agentInstructions: params.agentInstructions,
     visionAnalysisEnabled: visualAnalysisAllowed,
+    computerUseEnabled: params.experimentalFlag === true,
   });
 
   const sdkBuiltInTools = params.agentAllowedTools
@@ -351,6 +353,7 @@ export async function runAgent(params: RunAgentParams): Promise<AgentResult> {
     currentUserId: params.currentUserId ?? undefined,
     localDeviceInvoker: params.localDeviceInvoker,
     localClaudeSessionService: params.localClaudeSessionService,
+    computerUseEnabled: params.experimentalFlag === true,
     originThreadTs: params.threadTs,
     sendDm: params.sendDm,
     enqueueMessage: params.enqueueMessage,

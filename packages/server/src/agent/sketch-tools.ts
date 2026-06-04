@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { createReadChatHistoryTool, createSearchChatHistoryTool } from "./tools/chat-history";
+import { createComputerUseTool } from "./tools/computer-use";
 import { createSearchDeliveryTargetsTool } from "./tools/delivery-targets";
 import { createInboxWorkflowTools } from "./tools/inbox-workflows";
 import { createLocalClaudeSessionTool } from "./tools/local-claude-session";
@@ -16,6 +17,7 @@ import { createSendFileToChatTool } from "./tools/upload";
 import { createVisualAnalysisTool } from "./tools/visual-analysis";
 
 export { handleResolveInboxWorkflow, handleUpdateInboxWorkflow } from "./tools/inbox-workflows";
+export { handleComputerUse } from "./tools/computer-use";
 export { handleSearchUsers, handleSendMessageToUser, handleSendMessageToUsers } from "./tools/messaging";
 export { handleManageScheduledTasks } from "./tools/scheduled-tasks";
 export { handleGetTeamDirectory, handleSetUserTimezone } from "./tools/team";
@@ -32,6 +34,7 @@ export function createSketchMcpServer(deps: SketchMcpDeps) {
     createSearchDeliveryTargetsTool(deps),
     createLocalRunCommandTool(deps),
     createLocalClaudeSessionTool(deps),
+    ...(deps.computerUseEnabled ? [createComputerUseTool(deps)] : []),
     createManageScheduledTasksTool({
       scheduler: deps.scheduler,
       taskContext: deps.taskContext,

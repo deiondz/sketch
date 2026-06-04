@@ -203,6 +203,17 @@ describe("createProgressRenderer", () => {
     expect(lines).toEqual(["💻 Running local Mac command"]);
   });
 
+  it("renders computer use without echoing desktop action payloads", () => {
+    const { lines } = renderEvents({ toolProgress: "friendly", reasoningText: false }, [
+      {
+        kind: "tool_use",
+        toolName: "mcp__sketch__computer_use",
+        input: { action: "call", tool: "type_text", args: { text: "secret input" } },
+      },
+    ]);
+    expect(lines).toEqual(["🖥️ Using local computer"]);
+  });
+
   it("does not include unsafe fallback input fields", () => {
     const { lines } = renderEvents({ toolProgress: "friendly", reasoningText: false }, [
       { kind: "tool_use", toolName: "UnknownTool", input: { apiKey: "secret", message: "hello" } },

@@ -156,6 +156,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
       },
       localDeviceInvoker: params.localDeviceInvoker ?? localDeviceGateway,
       localClaudeSessionService: params.localClaudeSessionService ?? localClaudeSessionService,
+      experimentalFlag: params.experimentalFlag ?? config.EXPERIMENTAL_FLAG,
       ...(Object.keys(resolvedAgentEnv).length > 0
         ? {
             agentEnv: resolvedAgentEnv,

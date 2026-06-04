@@ -38,6 +38,7 @@ const TOOL_EMOJI: Record<string, string> = {
   SearchChatHistory: "🔎",
   local_run_command: "💻",
   local_claude_session: "💻",
+  computer_use: "🖥️",
 };
 
 const FALLBACK_EMOJI = "⚙️";
@@ -59,6 +60,7 @@ const PRIMARY_ARG: Record<string, string> = {
   SearchDeliveryTargets: "query",
   SearchEntities: "queries",
   local_claude_session: "action",
+  computer_use: "action",
   SearchChatHistory: "query",
 };
 
@@ -103,6 +105,7 @@ const FRIENDLY_STATIC_LINES: Record<string, string> = {
   ReadChatHistory: "Reading Chat History",
   local_run_command: "Running local Mac command",
   local_claude_session: "Supervising local Claude Code",
+  computer_use: "Using local computer",
 };
 
 const CANVAS_FRIENDLY_TARGET_PREFIX: Record<string, string> = {
