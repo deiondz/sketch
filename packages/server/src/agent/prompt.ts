@@ -1,5 +1,5 @@
-import type { Attachment } from "../files";
-import { formatAttachmentsForPrompt } from "../files";
+import type { Attachment, AttachmentPromptOptions } from "../files";
+import { formatAttachmentsForPrompt, isImageAttachment } from "../files";
 
 /**
  * Returns a human-readable relative time string for a given ISO timestamp.
@@ -76,14 +76,18 @@ export interface SketchContextParams {
     groupDescription?: string;
   };
   conversationBacklog?: ConversationBacklogContext;
+  visionAnalysisEnabled?: boolean;
 }
 
-function renderBufferedMessageLines(messages: BufferedMessage[]): string[] {
+function renderBufferedMessageLines(
+  messages: BufferedMessage[],
+  attachmentOptions: AttachmentPromptOptions = {},
+): string[] {
   const lines: string[] = [];
   for (const msg of messages) {
     lines.push(`${msg.userName}: ${msg.text}`);
     if (msg.attachments?.length) {
-      lines.push(formatAttachmentsForPrompt(msg.attachments));
+      lines.push(formatAttachmentsForPrompt(msg.attachments, attachmentOptions));
     }
   }
   return lines;
@@ -105,18 +109,41 @@ function buildConversationBacklogNotice(params: ConversationBacklogContext): str
   ];
   if (params.hasMore) {
     lines.push(
-      `Only ${params.messages.length} missed messages are inlined. Use ReadChatHistory with afterMessageId ${params.nextCursor ?? lowerBound}, beforeMessageId ${params.beforeMessageId}, and includeBotMessages false to continue.`,
+      `Only ${params.messages.length} missed messages are inlined. If the user asks for a targeted keyword, topic, decision, person, project, or phrase lookup, you must call SearchChatHistory first instead of paging sequentially. For chronological continuation, use ReadChatHistory with afterMessageId ${params.nextCursor ?? lowerBound}, beforeMessageId ${params.beforeMessageId}, and includeBotMessages false.`,
     );
   }
   return lines.join("\n");
 }
 
-function renderConversationBacklogLines(backlog: ConversationBacklogContext | undefined): string[] {
+function renderConversationBacklogLines(
+  backlog: ConversationBacklogContext | undefined,
+  attachmentOptions: AttachmentPromptOptions = {},
+): string[] {
   if (!backlog || (backlog.messages.length === 0 && !backlog.hasMore)) return [];
 
   const lines = [buildConversationBacklogNotice(backlog)];
-  const messageLines = renderBufferedMessageLines(formatConversationBacklogMessages(backlog.messages));
+  const messageLines = renderBufferedMessageLines(
+    formatConversationBacklogMessages(backlog.messages),
+    attachmentOptions,
+  );
   return messageLines.length > 0 ? [...lines, "", ...messageLines] : lines;
+}
+
+export function getImageAttachmentPathsFromSketchContext(
+  params: Pick<SketchContextParams, "messages" | "conversationBacklog">,
+): string[] {
+  const paths: string[] = [];
+  for (const message of params.messages) {
+    for (const attachment of message.attachments ?? []) {
+      if (isImageAttachment(attachment)) paths.push(attachment.localPath);
+    }
+  }
+  for (const message of params.conversationBacklog?.messages ?? []) {
+    for (const attachment of message.attachments) {
+      if (isImageAttachment(attachment)) paths.push(attachment.localPath);
+    }
+  }
+  return paths;
 }
 
 function renderInboxMessage(message: InboxMessageContext): string[] {
@@ -360,6 +387,19 @@ export function buildSystemContext(params: {
 
   sections.push(
     "",
+    "## Chat History",
+    "",
+    "Use SearchChatHistory to find relevant stored chat messages by keyword, topic, decision, person, project, or older/wider chat reference in the current conversation.",
+    "When a user asks about a named topic, decision, person, project, phrase, or older chat reference that is not already visible, you must call SearchChatHistory first. Do not page through chat history with ReadChatHistory as the first step for targeted lookup.",
+    "Use ReadChatHistory for chronological paging, missed-message continuation, or reading around a known chat message row id.",
+    'For Slack thread-local questions, use SearchChatHistory with scope: "current_thread" when active thread metadata is available.',
+    'For wider Slack channel, WhatsApp group, Slack DM, or WhatsApp DM memory, use SearchChatHistory with scope: "conversation". This is how you discover ambient Slack messages that were stored but not inlined.',
+    "SearchChatHistory is scoped to the active chat conversation. It is not org-wide knowledge search and does not replace the existing Search tool for indexed docs, tasks, meetings, or connector data.",
+    "If SearchChatHistory returns a promising row but the surrounding chronology matters, call ReadChatHistory around that row id.",
+  );
+
+  sections.push(
+    "",
     "## Workspace",
     "",
     "You can read, write, and execute files within your workspace and the shared org directory. NEVER access files outside these two directories.",
@@ -511,8 +551,9 @@ export function buildSketchContext(params: SketchContextParams): string {
     sectionParts.push(`<user>\n${lines.join("\n")}\n</user>`);
   }
 
-  const backlogLines = renderConversationBacklogLines(params.conversationBacklog);
-  const messageLines = renderBufferedMessageLines(messages);
+  const attachmentOptions = { visionAnalysisEnabled: params.visionAnalysisEnabled };
+  const backlogLines = renderConversationBacklogLines(params.conversationBacklog, attachmentOptions);
+  const messageLines = renderBufferedMessageLines(messages, attachmentOptions);
   const separator = backlogLines.length > 0 && messageLines.length > 0 ? [""] : [];
   const threadLines = [...backlogLines, ...separator, ...messageLines];
 
