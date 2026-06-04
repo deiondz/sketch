@@ -92,7 +92,8 @@ function textFromPayload(payload: unknown): string | null {
 
 function notificationType(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
-  const value = (payload as Record<string, unknown>).notificationType ?? (payload as Record<string, unknown>).type;
+  const record = payload as Record<string, unknown>;
+  const value = record.notification_type ?? record.notificationType ?? record.type;
   return typeof value === "string" ? value : null;
 }
 

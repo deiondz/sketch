@@ -147,7 +147,7 @@ describe("LocalClaudeSessionService", () => {
     const result = await service.recordEvent({
       token: "token",
       eventType: "Notification",
-      payload: { notificationType: "permission_prompt", message: "Allow Bash?" },
+      payload: { notification_type: "permission_prompt", message: "Allow Bash?" },
     });
 
     expect(result.status).toBe("needs_permission");
