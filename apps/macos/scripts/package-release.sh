@@ -19,6 +19,7 @@ ZIP_PATH="$DIST_DIR/Sketch-Local-macOS.zip"
 CUA_DRIVER_SOURCE="${CUA_DRIVER_BIN:-}"
 CUA_DRIVER_VERSION="${CUA_DRIVER_VERSION:-0.2.0}"
 CUA_DRIVER_DOWNLOAD_URL="${CUA_DRIVER_DOWNLOAD_URL:-}"
+CUA_DRIVER_APP_BUNDLED=0
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -48,6 +49,7 @@ bundle_cua_driver_payload() {
   cp -R "$source_dir/CuaDriver.app" "$HELPERS_DIR/CuaDriver.app"
   chmod +x "$HELPERS_DIR/cua-driver"
   chmod +x "$HELPERS_DIR/CuaDriver.app/Contents/MacOS/cua-driver"
+  CUA_DRIVER_APP_BUNDLED=1
 }
 
 download_cua_driver_payload() {
@@ -135,7 +137,7 @@ plutil -lint "$CONTENTS_DIR/Info.plist"
 if [[ -x "$HELPERS_DIR/cua-driver" ]]; then
   codesign --force --sign - "$HELPERS_DIR/cua-driver"
 fi
-codesign --force --deep --sign - "$APP_DIR"
+codesign --force --sign - "$APP_DIR"
 
 COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 echo "$ZIP_PATH"
