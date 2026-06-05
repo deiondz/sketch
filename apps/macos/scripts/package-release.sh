@@ -17,7 +17,11 @@ HELPERS_DIR="$CONTENTS_DIR/Helpers"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 ZIP_PATH="$DIST_DIR/Sketch-Local-macOS.zip"
 CUA_DRIVER_SOURCE="${CUA_DRIVER_BIN:-}"
-CUA_DRIVER_BUNDLE_REQUIRED="${CUA_DRIVER_BUNDLE_REQUIRED:-false}"
+CUA_DRIVER_VERSION="${CUA_DRIVER_VERSION:-0.2.0}"
+CUA_DRIVER_DOWNLOAD_URL="${CUA_DRIVER_DOWNLOAD_URL:-}"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 rm -rf "$DIST_DIR"
 mkdir -p "$MACOS_CONTENTS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR"
@@ -30,20 +34,55 @@ chmod +x "$MACOS_CONTENTS_DIR/$EXECUTABLE_NAME"
 
 cp -R "$MACOS_DIR/Sources/SketchLocal/Resources/"* "$RESOURCES_DIR/"
 
+bundle_cua_driver_payload() {
+  local source_dir="$1"
+  if [[ ! -f "$source_dir/cua-driver" ]]; then
+    echo "Cua Driver payload is missing cua-driver wrapper: $source_dir" >&2
+    exit 1
+  fi
+  if [[ ! -d "$source_dir/CuaDriver.app" ]]; then
+    echo "Cua Driver payload is missing CuaDriver.app: $source_dir" >&2
+    exit 1
+  fi
+  cp "$source_dir/cua-driver" "$HELPERS_DIR/cua-driver"
+  cp -R "$source_dir/CuaDriver.app" "$HELPERS_DIR/CuaDriver.app"
+  chmod +x "$HELPERS_DIR/cua-driver"
+  chmod +x "$HELPERS_DIR/CuaDriver.app/Contents/MacOS/cua-driver"
+}
+
+download_cua_driver_payload() {
+  local arch
+  arch="$(uname -m)"
+  if [[ "$arch" != "arm64" && "$arch" != "x86_64" ]]; then
+    echo "Unsupported macOS architecture for Cua Driver: $arch" >&2
+    exit 1
+  fi
+
+  local url="${CUA_DRIVER_DOWNLOAD_URL:-https://github.com/trycua/cua/releases/download/cua-driver-v$CUA_DRIVER_VERSION/cua-driver-$CUA_DRIVER_VERSION-darwin-$arch.tar.gz}"
+  local tarball="$TMP_DIR/cua-driver.tar.gz"
+  curl -fsSL -o "$tarball" "$url"
+  tar -xzf "$tarball" -C "$TMP_DIR"
+  bundle_cua_driver_payload "$TMP_DIR"
+}
+
 if [[ -n "$CUA_DRIVER_SOURCE" ]]; then
   if [[ ! -f "$CUA_DRIVER_SOURCE" ]]; then
     echo "CUA_DRIVER_BIN does not point to a file: $CUA_DRIVER_SOURCE" >&2
     exit 1
   fi
-  cp "$CUA_DRIVER_SOURCE" "$HELPERS_DIR/cua-driver"
-  chmod +x "$HELPERS_DIR/cua-driver"
-elif [[ "$CUA_DRIVER_BUNDLE_REQUIRED" == "true" || "$CUA_DRIVER_BUNDLE_REQUIRED" == "1" ]]; then
-  echo "CUA_DRIVER_BIN is required when CUA_DRIVER_BUNDLE_REQUIRED is enabled" >&2
-  exit 1
+  CUA_DRIVER_DIR="$(cd "$(dirname "$CUA_DRIVER_SOURCE")" && pwd)"
+  if [[ -d "$CUA_DRIVER_DIR/CuaDriver.app" ]]; then
+    bundle_cua_driver_payload "$CUA_DRIVER_DIR"
+  else
+    cp "$CUA_DRIVER_SOURCE" "$HELPERS_DIR/cua-driver"
+    chmod +x "$HELPERS_DIR/cua-driver"
+  fi
+else
+  download_cua_driver_payload
 fi
 
 ICON_SOURCE="$REPO_ROOT/packages/web/public/logos/sketch-icon-light.png"
-ICONSET_DIR="$(mktemp -d)/SketchLocal.iconset"
+ICONSET_DIR="$TMP_DIR/SketchLocal.iconset"
 mkdir -p "$ICONSET_DIR"
 sips -z 16 16 "$ICON_SOURCE" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
 sips -z 32 32 "$ICON_SOURCE" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
