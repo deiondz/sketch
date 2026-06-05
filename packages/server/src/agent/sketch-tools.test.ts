@@ -693,6 +693,38 @@ describe("handleComputerUse", () => {
       stdout: '{"ok":true}',
     });
   });
+
+  it("checks one-shot Cua Driver availability for status instead of daemon status", async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      deviceId: "device-1",
+      exitCode: 0,
+      stdout: "Cua Driver one-shot commands are available through Sketch Local.",
+      stderr: "",
+      timedOut: false,
+      durationMs: 123,
+      stdoutBytes: 62,
+      stderrBytes: 0,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      errorMessage: null,
+    });
+
+    await handleComputerUse(
+      { action: "status" },
+      {
+        uploadCollector: new UploadCollector(),
+        workspaceDir: "/tmp",
+        currentUserId: "user-1",
+        localDeviceInvoker: { invoke },
+      },
+    );
+
+    const request = invoke.mock.calls[0]?.[1] as { command: string; auditCommand: string };
+    expect(request.auditCommand).toBe("cua-driver status");
+    expect(request.command).toContain("check_permissions");
+    expect(request.command).toContain("list-tools");
+    expect(request.command).not.toContain('exec "$cua_driver_bin" status');
+  });
 });
 
 describe("handleUpdateInboxWorkflow", () => {

@@ -33,7 +33,7 @@ const CUA_DRIVER_TOOLS = [
 
 const computerUseDescription = `Use Cua Driver through the user's paired Sketch Local Mac to inspect and operate native desktop apps.
 
-This tool runs only through Sketch Local on the user's paired Mac. Use status, doctor, diagnose, list_tools, and describe before action calls when setup is uncertain. For element-indexed actions, call get_window_state for the exact pid/window_id first, then use the returned element_index values.`;
+This tool runs only through Sketch Local on the user's paired Mac. Use status, list_tools, and describe before action calls when setup is uncertain. The status action checks the Sketch Local one-shot command path; the Cua Driver daemon is not required for Sketch computer use. For element-indexed actions, call get_window_state for the exact pid/window_id first, then use the returned element_index values.`;
 
 const computerUseSchema = {
   action: z
@@ -71,7 +71,25 @@ function buildCuaDriverCommand(args: ComputerUseArgs): { command: string; auditC
   const lines = [cuaDriverBootstrap()];
   const auditParts = ["cua-driver", args.action];
 
-  if (args.action === "status" || args.action === "doctor" || args.action === "diagnose") {
+  if (args.action === "status") {
+    lines.push('driver_version="$("$cua_driver_bin" --version 2>/dev/null || true)"');
+    lines.push('printf "cua-driver version: %s\\n" "${driver_version:-unknown}"');
+    lines.push('permissions_output="$("$cua_driver_bin" check_permissions 2>&1)"');
+    lines.push("permissions_rc=$?");
+    lines.push('printf "%s\\n" "$permissions_output"');
+    lines.push('tools_output="$("$cua_driver_bin" list-tools 2>&1)"');
+    lines.push("tools_rc=$?");
+    lines.push('if [ "$tools_rc" -eq 0 ]; then');
+    lines.push('  echo "Cua Driver one-shot commands are available through Sketch Local."');
+    lines.push('  echo "The Cua Driver daemon is not required for Sketch computer use."');
+    lines.push("else");
+    lines.push('  printf "%s\\n" "$tools_output" >&2');
+    lines.push("fi");
+    lines.push('if [ "$permissions_rc" -ne 0 ] || [ "$tools_rc" -ne 0 ]; then exit 1; fi');
+    return { command: lines.join("\n"), auditCommand: auditParts.join(" ") };
+  }
+
+  if (args.action === "doctor" || args.action === "diagnose") {
     lines.push(`exec "$cua_driver_bin" ${args.action}`);
     return { command: lines.join("\n"), auditCommand: auditParts.join(" ") };
   }
