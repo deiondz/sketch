@@ -286,8 +286,10 @@ export function mcpOAuthRoutes(params: {
     const clientJson = parseOAuthClientJson(client);
     const scopes = normalizeScopes(query.data.scope);
     const baseUrl = resolveBaseUrl(c, params.config);
+    if (!clientJson.redirectUris.includes(query.data.redirect_uri)) {
+      return c.text("Invalid redirect URI", 400);
+    }
     if (
-      !clientJson.redirectUris.includes(query.data.redirect_uri) ||
       !scopes ||
       !scopes.every((scope) => clientJson.scopes.includes(scope)) ||
       (query.data.resource && query.data.resource !== `${baseUrl}/mcp`)
@@ -323,23 +325,29 @@ export function mcpOAuthRoutes(params: {
     const redirectUri = formValue(body, "redirect_uri");
     const state = formValue(body, "state");
     if (!redirectUri) return c.text("Missing redirect URI", 400);
+
+    const clientId = formValue(body, "client_id");
+    if (!clientId) return c.text("Missing client ID", 400);
+    const client = await clients.findByClientId(clientId);
+    if (!client) return c.text("Unknown OAuth client", 400);
+    const clientJson = parseOAuthClientJson(client);
+    if (!clientJson.redirectUris.includes(redirectUri)) {
+      return c.text("Invalid redirect URI", 400);
+    }
+
     if (formValue(body, "decision") !== "approve") {
       return c.redirect(redirectWithOAuthError(redirectUri, "access_denied", state));
     }
 
-    const clientId = formValue(body, "client_id");
     const codeChallenge = formValue(body, "code_challenge");
     const scopes = normalizeScopes(formValue(body, "scope") ?? undefined);
     const resource = formValue(body, "resource");
-    if (!clientId || !codeChallenge || !scopes)
-      return c.redirect(redirectWithOAuthError(redirectUri, "invalid_request", state));
+    if (!codeChallenge || !scopes) return c.redirect(redirectWithOAuthError(redirectUri, "invalid_request", state));
 
-    const client = await clients.findByClientId(clientId);
     const user = await resolveSessionUser({ c, settings: params.settings, users: params.users, config: params.config });
-    if (!client || !user) return c.redirect(redirectWithOAuthError(redirectUri, "invalid_request", state));
+    if (!user) return c.redirect(redirectWithOAuthError(redirectUri, "invalid_request", state));
 
-    const clientJson = parseOAuthClientJson(client);
-    if (!clientJson.redirectUris.includes(redirectUri) || !scopes.every((scope) => clientJson.scopes.includes(scope))) {
+    if (!scopes.every((scope) => clientJson.scopes.includes(scope)) || (resource && resource !== `${baseUrl}/mcp`)) {
       return c.redirect(redirectWithOAuthError(redirectUri, "invalid_request", state));
     }
 

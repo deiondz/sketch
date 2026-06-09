@@ -196,6 +196,53 @@ describe("MCP OAuth routes", () => {
     ]);
   });
 
+  it("rejects authorize requests with unregistered redirect URIs without redirecting", async () => {
+    const app = createTestApp();
+    const client = await registerClaudeClient(app);
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: "https://attacker.example/callback",
+      code_challenge: codeChallenge(CODE_VERIFIER),
+      code_challenge_method: "S256",
+      state: "test-state",
+      scope: "mcp:read",
+      resource: `${BASE_URL}/mcp`,
+    });
+
+    const res = await app.request(`/oauth/authorize?${params.toString()}`, { redirect: "manual" });
+
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.text()).toBe("Invalid redirect URI");
+  });
+
+  it("rejects authorize form posts with unregistered redirect URIs without redirecting", async () => {
+    const app = createTestApp();
+    const client = await registerClaudeClient(app);
+
+    const res = await app.request("/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: BASE_URL,
+      },
+      body: new URLSearchParams({
+        decision: "deny",
+        client_id: client.client_id,
+        redirect_uri: "https://attacker.example/callback",
+        code_challenge: codeChallenge(CODE_VERIFIER),
+        scope: "mcp:read",
+        state: "test-state",
+        resource: `${BASE_URL}/mcp`,
+      }).toString(),
+    });
+
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.text()).toBe("Invalid redirect URI");
+  });
+
   it("enforces PKCE and single-use authorization codes", async () => {
     const { cookie } = await setupSession();
     const app = createTestApp();
