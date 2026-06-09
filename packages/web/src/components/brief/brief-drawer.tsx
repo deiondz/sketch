@@ -127,7 +127,7 @@ function DrawerBody({ state }: { state: BriefDrawerState }) {
     case "todo":
       return (
         <DetailShell
-          eyebrow={`Linear · ${state.todo.status}`}
+          eyebrow={`Task · ${state.todo.status}`}
           title={`${state.todo.key} · ${state.todo.title}`}
           sub="Assigned to you"
           action={state.todo.action}

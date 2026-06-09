@@ -39,7 +39,7 @@ export interface BriefAction {
 
 export interface MeetingAttendee {
   name: string;
-  /** One-line role, e.g. "Partner @ Oliver Wyman". */
+  /** One-line role, e.g. "Partner @ Meridian Partners". */
   role: string;
   /** Optional one-line context about why they matter today. */
   note?: string;
@@ -54,7 +54,7 @@ export interface BriefMeeting {
   /** Display time, e.g. "9:30 AM". */
   time: string;
   title: string;
-  /** Channel + organiser line, e.g. "Teams · organised by OW". */
+  /** Channel + organiser line, e.g. "Teams · organised by MP". */
   via?: string;
   /** Marks the next/current meeting. */
   isNext?: boolean;
@@ -85,9 +85,9 @@ export interface PipelineRow {
 
 export interface Workstream {
   id: string;
-  /** Title, e.g. "OW · Tourism / GCC Dashboards". */
+  /** Title, e.g. "MP · Tourism / GCC Dashboards". */
   title: string;
-  /** Owner / point of contact, e.g. "Ohoud Zitan". */
+  /** Owner / point of contact, e.g. "Salma Nasser". */
   owner: string;
   detail: string;
   /** Real Sketch source link surfaced in the detail drawer. */
@@ -124,16 +124,45 @@ export interface RecentItem {
   action: BriefAction;
 }
 
-/** A Linear ticket assigned to you — its action asks Claude to work on it. */
+/**
+ * A task assigned to you — its action asks Claude to work on it. Tool-agnostic:
+ * `key`/`title`/`status`/`url` come from whatever task connector(s) feed the
+ * graph (Linear, ClickUp, Jira, …), not a hardcoded tool. The section header
+ * reflects the connected tool(s) via {@link BriefSection.note}.
+ */
 export interface TodoItem {
   /** Issue identifier, e.g. "SKE-180". */
   key: string;
   title: string;
   /** Workflow state, e.g. "In Progress", "In Review", "Todo". */
   status: string;
-  /** Real Linear issue URL. */
+  /** Real issue URL in the source task tool. */
   url: string;
   action: BriefAction;
+}
+
+/**
+ * The connector that feeds a Brief section. The Brief is a read over the graph,
+ * so each section renders only when its source is connected + has data; a
+ * dormant section degrades to a slim connect-nudge.
+ */
+export type BriefSource = "calendar" | "tasks" | "crm" | "projects" | "misc" | "activity";
+
+export type BriefSectionState = "present" | "dormant";
+
+/**
+ * A connector-gated Brief section: its payload plus the source it reads from and
+ * whether that source is `present` (connected + has data) or `dormant` (render
+ * the slim {@link nudge} instead).
+ */
+export interface BriefSection<T> {
+  source: BriefSource;
+  state: BriefSectionState;
+  /** Slim one-line connect-nudge shown when the section is dormant. */
+  nudge: string;
+  /** Header note — e.g. the connected task tool(s), or a pipeline summary. */
+  note?: string;
+  items: T;
 }
 
 export interface DailyBrief {
@@ -142,11 +171,10 @@ export interface DailyBrief {
     date: string;
     subtitle: string;
   };
-  meetings: BriefMeeting[];
-  todos: TodoItem[];
-  pipelineSummary: string;
-  pipeline: PipelineRow[];
-  workstreams: Workstream[];
-  admin: AdminItem[];
-  recent: RecentItem[];
+  meetings: BriefSection<BriefMeeting[]>;
+  todos: BriefSection<TodoItem[]>;
+  pipeline: BriefSection<PipelineRow[]>;
+  workstreams: BriefSection<Workstream[]>;
+  admin: BriefSection<AdminItem[]>;
+  recent: BriefSection<RecentItem[]>;
 }

@@ -11,8 +11,9 @@ const STATUS_DOT: Record<string, string> = {
 };
 
 /**
- * A Linear to-do row — issue key, title, status. Clicking opens detail; the
- * action button hands the ticket to Sketch ("Ask Claude to start / continue").
+ * A to-do row — issue key, title, status, from whatever task tool feeds the
+ * graph. Clicking opens detail; the action button hands the ticket to Sketch
+ * ("Ask Claude to start / continue").
  */
 export function TodoRow({ todo, isLast }: { todo: TodoItem; isLast: boolean }) {
   const ui = useBriefUi();

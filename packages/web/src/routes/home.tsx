@@ -1,10 +1,11 @@
 import { DailyBrief } from "@/components/brief/daily-brief";
+import { HomeChatDrawer } from "@/components/brief/home-chat-drawer";
 import type { ConversationRowProps } from "@/components/sketch/conversation-row";
 import { DEFAULT_TILES, type TileDef } from "@/components/sketch/tile-grid";
 import type { WebChatConversationSummary, WorkspaceSummary } from "@/lib/api";
 import { fetchMockBrief } from "@/lib/brief-mock";
 import { useQuery } from "@tanstack/react-query";
-import { createRoute } from "@tanstack/react-router";
+import { createRoute, useSearch } from "@tanstack/react-router";
 import { dashboardRoute } from "./dashboard";
 
 export { chatTargetFromPrompt, createWebChatConversationId } from "@/lib/chat-target";
@@ -67,19 +68,31 @@ export function buildWebChatRecents(conversations: WebChatConversationSummary[])
   }));
 }
 
+export interface HomeSearch {
+  /** When set, opens that chat in the drawer over the Brief (`/home?chat=:id`). */
+  chat?: string;
+}
+
+function validateHomeSearch(search: Record<string, unknown>): HomeSearch {
+  return typeof search.chat === "string" && search.chat ? { chat: search.chat } : {};
+}
+
 export const homeRoute = createRoute({
   getParentRoute: () => dashboardRoute,
   path: "/home",
+  validateSearch: validateHomeSearch,
   component: HomePage,
 });
 
 /**
  * Home renders "The Brief" — the editorial daily briefing. Content is mock data
  * served through a single React Query; swap `fetchMockBrief` for `api.brief.today()`
- * to wire the real backend. The exported `build*`/`chatTargetFromPrompt` helpers
- * remain available for the web chat composer that lives elsewhere.
+ * to wire the real backend. A Home item's action opens its Sketch chat in the
+ * drawer over the Brief (`?chat=:id`). The exported `build*`/`chatTargetFromPrompt`
+ * helpers remain available for the web chat composer that lives elsewhere.
  */
 export function HomePage() {
+  const search = useSearch({ from: homeRoute.id });
   const briefQuery = useQuery({
     queryKey: ["brief", "today"],
     queryFn: fetchMockBrief,
@@ -87,5 +100,10 @@ export function HomePage() {
 
   if (!briefQuery.data) return null;
 
-  return <DailyBrief brief={briefQuery.data} />;
+  return (
+    <>
+      <DailyBrief brief={briefQuery.data} />
+      <HomeChatDrawer chatId={search.chat} />
+    </>
+  );
 }

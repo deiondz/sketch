@@ -400,7 +400,7 @@ export function EntityExplorer() {
                 value={newName}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewName(e.target.value)}
                 className="mt-1 text-sm"
-                placeholder="e.g. CanvasX, Epik, Product Alpha"
+                placeholder="e.g. CanvasX, Lumen, Product Alpha"
               />
             </div>
             <div>

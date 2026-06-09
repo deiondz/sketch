@@ -233,19 +233,19 @@ function ProjectView({ projectId }: { projectId: string }) {
 
 // --- Create: the same anatomy as a form ------------------------------------
 
-const COMPANY_SUGGESTIONS = ["Oliver Wyman", "Habuild", "TAQA"];
+const COMPANY_SUGGESTIONS = ["Meridian Partners", "FitFlow", "Helios"];
 const PEOPLE_SUGGESTIONS = [
-  { name: "Sanaa Khalloq", external: true },
-  { name: "Ohoud Zitan", external: true },
+  { name: "Yasmin Farouk", external: true },
+  { name: "Salma Nasser", external: true },
   { name: "Himanshu Kalra", external: false },
-  { name: "Vedant", external: false },
+  { name: "Sameer", external: false },
 ];
 const GROUP_SUGGESTIONS: { label: string; platform: Platform }[] = [
-  { label: "#OW", platform: "slack" },
-  { label: "Habuild group", platform: "whatsapp" },
-  { label: "OWxcanvas weekly", platform: "web" },
+  { label: "#MP", platform: "slack" },
+  { label: "FitFlow group", platform: "whatsapp" },
+  { label: "MPxcanvas weekly", platform: "web" },
 ];
-const BOARD_SUGGESTIONS = ["Notion · OW", "Linear · Sketch", "ClickUp · Delivery"];
+const BOARD_SUGGESTIONS = ["Notion · MP", "Linear · Sketch", "ClickUp · Delivery"];
 const AGENT_SUGGESTIONS = [
   { id: "atlas", name: "Atlas", blurb: "to-dos" },
   { id: "forge", name: "Forge", blurb: "code" },
@@ -282,7 +282,7 @@ function ProjectCreate({ onDone }: { onDone: () => void }) {
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="flex flex-col gap-6">
           <Field label="Name">
-            <Input placeholder="e.g. TAQA + DMT CAPEX" autoFocus className="h-9" />
+            <Input placeholder="e.g. Helios + DMX CAPEX" autoFocus className="h-9" />
           </Field>
 
           <Field label="Company">
@@ -370,7 +370,7 @@ function ProjectCreate({ onDone }: { onDone: () => void }) {
               {machines.map((m) => (
                 <div key={m.id} className="flex items-center gap-2">
                   <DesktopIcon size={17} weight="fill" aria-hidden className="shrink-0 text-muted-foreground" />
-                  <Input placeholder="Machine (e.g. Vedant · MBP)" className="h-9" />
+                  <Input placeholder="Machine (e.g. Sameer · MBP)" className="h-9" />
                   <Input placeholder="~/path/to/repo" className="h-9" />
                   <button
                     type="button"
