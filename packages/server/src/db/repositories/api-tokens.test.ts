@@ -75,6 +75,30 @@ describe("api token repository", () => {
     expect(found).toBeUndefined();
   });
 
+  it("lists PATs without internal OAuth tokens", async () => {
+    const user = await users.create({ name: "Mixed User", email: "mixed@example.com", emailVerified: true });
+    const pat = generateApiToken();
+    await apiTokens.create({
+      userId: user.id,
+      name: "CLI",
+      tokenHash: hashApiToken(pat),
+      prefix: getApiTokenDisplayPrefix(pat),
+    });
+    await apiTokens.createOAuth({
+      userId: user.id,
+      name: "Claude",
+      tokenHash: hashApiToken("sko_test"),
+      prefix: "sko_test",
+      clientId: "client",
+      scopes: ["mcp:read"],
+      refreshTokenHash: hashApiToken("skr_test"),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+
+    const rows = await apiTokens.listForUser(user.id);
+    expect(rows.map((row) => row.name)).toEqual(["CLI"]);
+  });
+
   it("throttles last_used_at updates", async () => {
     const user = await users.create({ name: "Touched User", email: "touched@example.com", emailVerified: true });
     const plaintext = generateApiToken();
