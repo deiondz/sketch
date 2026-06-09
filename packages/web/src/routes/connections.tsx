@@ -28,6 +28,7 @@ import { LoadingSkeleton } from "@/components/connections/shared";
 import { api } from "@/lib/api";
 import { PlusIcon } from "@phosphor-icons/react";
 import type { AgentEnvironmentVariableRecord, IntegrationConnection, McpServerRecord } from "@sketch/shared";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { TabButton } from "@sketch/ui/components/tab-button";
 import { TabContentContainer } from "@sketch/ui/components/tab-content-container";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -162,10 +163,7 @@ function ConnectionsPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      <div>
-        <h1 className="text-xl font-semibold text-foreground">Integrations</h1>
-        <p className="mt-2 text-sm text-muted-foreground">Connect apps and tools to extend your workspace.</p>
-      </div>
+      <PageHeader title="Integrations" description="Connect apps and tools to extend your workspace." />
 
       <div className="mt-6 flex items-center gap-6 border-b border-border">
         <TabButton

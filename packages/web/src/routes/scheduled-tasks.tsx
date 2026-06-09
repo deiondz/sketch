@@ -38,6 +38,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@sketch/ui/components/dropdown-menu";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { Skeleton } from "@sketch/ui/components/skeleton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@sketch/ui/components/tooltip";
 import { cn } from "@sketch/ui/lib/utils";
@@ -226,10 +227,7 @@ export function ScheduledTasksPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      <div>
-        <h1 className="text-xl font-semibold text-foreground">Automations</h1>
-        <p className="mt-2 text-sm text-muted-foreground">{getSubtitle(auth.role ?? "member")}</p>
-      </div>
+      <PageHeader title="Automations" description={getSubtitle(auth.role ?? "member")} />
 
       <div className="mt-6">
         {tasksQuery.isLoading ? (

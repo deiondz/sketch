@@ -19,6 +19,7 @@ import { Avatar, AvatarFallback } from "@sketch/ui/components/avatar";
 import { Badge } from "@sketch/ui/components/badge";
 import { Button } from "@sketch/ui/components/button";
 import { Card, CardContent } from "@sketch/ui/components/card";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { Skeleton } from "@sketch/ui/components/skeleton";
 import { TabButton } from "@sketch/ui/components/tab-button";
 import { TabContentContainer } from "@sketch/ui/components/tab-content-container";
@@ -53,21 +54,21 @@ export function TeamPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">Team</h1>
-          <p className="mt-2 text-sm text-muted-foreground">Manage your workspace members and roles.</p>
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="gap-1.5 hover:bg-brand-accent/8"
-          onClick={() => setShowAddDialog(true)}
-        >
-          <PlusIcon size={14} weight="bold" />
-          Add member
-        </Button>
-      </div>
+      <PageHeader
+        title="Team"
+        description="Manage your workspace members and roles."
+        actions={
+          <Button
+            variant="ghost"
+            size="sm"
+            className="gap-1.5 hover:bg-brand-accent/8"
+            onClick={() => setShowAddDialog(true)}
+          >
+            <PlusIcon size={14} weight="bold" />
+            Add member
+          </Button>
+        }
+      />
 
       <div className="mt-6 w-full">
         <div className="flex items-center gap-6 border-b border-border">

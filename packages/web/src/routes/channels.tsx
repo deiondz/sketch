@@ -49,6 +49,7 @@ import {
 } from "@sketch/ui/components/dropdown-menu";
 import { Input } from "@sketch/ui/components/input";
 import { Label } from "@sketch/ui/components/label";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { Skeleton } from "@sketch/ui/components/skeleton";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createRoute } from "@tanstack/react-router";
@@ -75,8 +76,7 @@ export function ChannelsPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      <h1 className="text-xl font-semibold text-foreground">Channels</h1>
-      <p className="mt-2 text-sm text-muted-foreground">Manage your messaging platform connections.</p>
+      <PageHeader title="Channels" description="Manage your messaging platform connections." />
       {!canManageChannels && (
         <p className="mt-3 rounded-md border border-border bg-muted/30 px-3 py-2 text-sm text-muted-foreground">
           Channel settings are managed by admins.

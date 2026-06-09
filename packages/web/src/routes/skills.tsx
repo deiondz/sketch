@@ -9,6 +9,7 @@ import { api } from "@/lib/api";
 import { type Skill, categoryMeta, fromApiSkill, isSkillEnabled } from "@/lib/skills-data";
 import { PlusIcon } from "@phosphor-icons/react";
 import { Button } from "@sketch/ui/components/button";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { Skeleton } from "@sketch/ui/components/skeleton";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createRoute } from "@tanstack/react-router";
@@ -256,10 +257,7 @@ export function SkillsPage() {
   if (skillsQuery.isError && skills.length === 0) {
     return (
       <div className="mx-auto box-content max-w-4xl px-10 py-8">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">Skills</h1>
-          <p className="mt-2 text-sm text-muted-foreground">Discover and manage your bot&apos;s capabilities.</p>
-        </div>
+        <PageHeader title="Skills" description="Discover and manage your bot's capabilities." />
         <div className="mt-6 rounded-xl border border-destructive/20 bg-destructive/5 p-6">
           <h2 className="text-sm font-semibold text-destructive">Couldn&apos;t load skills</h2>
           <p className="mt-2 text-sm text-muted-foreground">{skillsErrorMessage}</p>
@@ -324,17 +322,16 @@ export function SkillsPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">Skills</h1>
-          <p className="mt-2 text-sm text-muted-foreground">Discover and manage your bot&apos;s capabilities.</p>
-        </div>
-        <Button variant="ghost" size="sm" className="gap-1.5 hover:bg-brand-accent/8" onClick={handleCreateClick}>
-          <PlusIcon size={14} weight="bold" />
-          Create Skill
-        </Button>
-      </div>
+      <PageHeader
+        title="Skills"
+        description="Discover and manage your bot's capabilities."
+        actions={
+          <Button variant="ghost" size="sm" className="gap-1.5 hover:bg-brand-accent/8" onClick={handleCreateClick}>
+            <PlusIcon size={14} weight="bold" />
+            Create Skill
+          </Button>
+        }
+      />
 
       {/* Search */}
       <SkillsFilterBar

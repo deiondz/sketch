@@ -17,6 +17,7 @@ import type { IntegrationDefinition, IntegrationType } from "@/lib/integrations"
 import { getIntegration } from "@/lib/integrations";
 import { SparkleIcon, SpinnerGapIcon } from "@phosphor-icons/react";
 import { Button } from "@sketch/ui/components/button";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { TabContentContainer } from "@sketch/ui/components/tab-content-container";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createRoute } from "@tanstack/react-router";
@@ -243,13 +244,12 @@ function FilesPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-bold">Files</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Your team's indexed knowledge base</p>
-        </div>
-        <div className="flex items-center gap-3">
-          {!isLoadingConnectors && totalFiles > 0 && (
+      <PageHeader
+        title="Files"
+        description="Your team's indexed knowledge base"
+        actions={
+          !isLoadingConnectors &&
+          totalFiles > 0 && (
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
               <span>
                 {totalFiles.toLocaleString()} file{totalFiles !== 1 ? "s" : ""}
@@ -264,9 +264,9 @@ function FilesPage() {
                 </>
               )}
             </div>
-          )}
-        </div>
-      </div>
+          )
+        }
+      />
 
       {/* Tab switcher */}
       <div className="mt-4 flex gap-1 border-b border-border">

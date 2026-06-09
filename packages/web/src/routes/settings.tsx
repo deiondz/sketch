@@ -21,6 +21,7 @@ import {
 } from "@sketch/ui/components/alert-dialog";
 import { Button } from "@sketch/ui/components/button";
 import { Input } from "@sketch/ui/components/input";
+import { PageHeader } from "@sketch/ui/components/page-header";
 import { Skeleton } from "@sketch/ui/components/skeleton";
 import { Switch } from "@sketch/ui/components/switch";
 import { Textarea } from "@sketch/ui/components/textarea";
@@ -49,8 +50,7 @@ function SettingsPage() {
   if (auth.role !== "admin") {
     return (
       <div className="mx-auto box-content max-w-4xl px-10 py-8">
-        <h1 className="text-xl font-semibold text-foreground">Settings</h1>
-        <p className="mt-2 text-sm text-muted-foreground">Manage your personal Sketch settings.</p>
+        <PageHeader title="Settings" description="Manage your personal Sketch settings." />
         <div className="mt-6 space-y-8">
           <LocalDevicesSection />
           {showApiTokens ? <ApiTokensSection /> : null}
@@ -61,8 +61,7 @@ function SettingsPage() {
 
   return (
     <div className="mx-auto box-content max-w-4xl px-10 py-8">
-      <h1 className="text-xl font-semibold text-foreground">Settings</h1>
-      <p className="mt-2 text-sm text-muted-foreground">Manage workspace-level configuration.</p>
+      <PageHeader title="Settings" description="Manage workspace-level configuration." />
 
       <div className="mt-6 space-y-8">
         <OrgContextSection />

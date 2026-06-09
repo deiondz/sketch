@@ -1,7 +1,9 @@
-import { AppSidebar } from "@/components/app-sidebar";
+import { SketchShell } from "@/components/sketch/shell";
 import { api } from "@/lib/api";
-import { SidebarInset, SidebarProvider, SidebarTrigger } from "@sketch/ui/components/sidebar";
-import { Outlet, createRoute, redirect, useRouteContext } from "@tanstack/react-router";
+import { ChatsStoreProvider, useChatsStore } from "@/lib/chats-store";
+import { NAV_F } from "@/lib/nav-variants";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Outlet, createRoute, redirect, useNavigate, useRouteContext } from "@tanstack/react-router";
 import { redirectToManagedLogin } from "./managed-redirect";
 import { rootRoute } from "./root";
 
@@ -60,17 +62,64 @@ export const dashboardRoute = createRoute({
 });
 
 function DashboardLayout() {
+  return (
+    <ChatsStoreProvider>
+      <DashboardShell />
+    </ChatsStoreProvider>
+  );
+}
+
+/**
+ * Credits content is placeholder demo data for the sidebar account zone — the
+ * chrome is faithful to the design, but the value is not yet wired to a real API.
+ */
+const DEMO_CREDITS = { count: 1240, total: 2000, renewsAt: "Renews May 21" } as const;
+
+function DashboardShell() {
   const auth = useDashboardAuth();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { recents } = useChatsStore();
+
+  const { data: identity } = useQuery({
+    queryKey: ["settings", "identity"],
+    queryFn: () => api.settings.identity(),
+  });
+
+  const { data: setupStatus } = useQuery({
+    queryKey: ["setup", "status"],
+    queryFn: () => api.setup.status(),
+  });
+
+  const logoutMutation = useMutation({
+    mutationFn: () => api.auth.logout(),
+    onSuccess: () => {
+      queryClient.clear();
+      navigate({ to: "/login" });
+    },
+  });
+
+  const managedUrl = setupStatus?.managedUrl;
+  const openManaged = managedUrl ? () => window.open(managedUrl, "_blank", "noopener,noreferrer") : undefined;
 
   return (
-    <SidebarProvider>
-      <AppSidebar displayName={auth.displayName} displayIdentifier={auth.displayIdentifier} role={auth.role} />
-      <SidebarInset>
-        <SidebarTrigger className="absolute left-3 top-3 z-20" />
-        <main className="flex-1 overflow-auto pt-[52px]">
-          <Outlet />
-        </main>
-      </SidebarInset>
-    </SidebarProvider>
+    <SketchShell
+      nav={NAV_F}
+      orgName={identity?.orgName ?? identity?.botName ?? "Sketch"}
+      recents={recents.slice(0, 6)}
+      onNewChat={() => navigate({ to: "/chat" })}
+      profile={{
+        name: auth.displayName,
+        identifier: auth.displayIdentifier,
+        isAdmin: auth.role === "admin",
+        onSettings: () => navigate({ to: "/settings" }),
+        onUsage: () => navigate({ to: "/usage" }),
+        onPricing: openManaged,
+        onSignOut: () => logoutMutation.mutate(),
+      }}
+      credits={{ ...DEMO_CREDITS, onClick: openManaged }}
+    >
+      <Outlet />
+    </SketchShell>
   );
 }
