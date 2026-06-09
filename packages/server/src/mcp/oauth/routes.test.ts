@@ -196,6 +196,39 @@ describe("MCP OAuth routes", () => {
     ]);
   });
 
+  it("sends managed unauthenticated OAuth users to platform login with the tenant return URL", async () => {
+    const app = createApp(
+      db,
+      createTestConfig({
+        BASE_URL,
+        MANAGED_URL: "https://app.getsketch.ai",
+        MANAGED_AUTH_SECRET: "managed-secret-at-least-32chars-long",
+      }),
+      { logger: createTestLogger() },
+    );
+    const client = await registerClaudeClient(app);
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: REDIRECT_URI,
+      code_challenge: codeChallenge(CODE_VERIFIER),
+      code_challenge_method: "S256",
+      state: "test-state",
+      scope: "mcp:read",
+      resource: `${BASE_URL}/mcp`,
+    });
+
+    const res = await app.request(`/oauth/authorize?${params.toString()}`, { redirect: "manual" });
+
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("location") ?? "");
+    expect(location.origin + location.pathname).toBe("https://app.getsketch.ai/login");
+    const returnTo = new URL(location.searchParams.get("return_to") ?? "");
+    expect(returnTo.origin + returnTo.pathname).toBe(`${BASE_URL}/oauth/authorize`);
+    expect(returnTo.searchParams.get("client_id")).toBe(client.client_id);
+    expect(returnTo.searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
+  });
+
   it("rejects authorize requests with unregistered redirect URIs without redirecting", async () => {
     const app = createTestApp();
     const client = await registerClaudeClient(app);

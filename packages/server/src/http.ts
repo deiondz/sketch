@@ -479,7 +479,12 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
         !!(await verifyJwt(platformToken, config.MANAGED_AUTH_SECRET));
 
       if (!isValidPlatformSession) {
-        return c.redirect(`${config.MANAGED_URL}/login`);
+        const loginUrl = new URL("/login", config.MANAGED_URL);
+        const returnTo = new URL(c.req.url).searchParams.get("return_to");
+        if (path === "/login" && returnTo) {
+          loginUrl.searchParams.set("return_to", returnTo);
+        }
+        return c.redirect(loginUrl.toString());
       }
 
       return next();

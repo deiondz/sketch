@@ -300,6 +300,11 @@ export function mcpOAuthRoutes(params: {
     const user = await resolveSessionUser({ c, settings: params.settings, users: params.users, config: params.config });
     if (!user) {
       const returnTo = `${new URL(c.req.url).pathname}${new URL(c.req.url).search}`;
+      if (params.config.MANAGED_URL) {
+        const loginUrl = new URL("/login", params.config.MANAGED_URL);
+        loginUrl.searchParams.set("return_to", new URL(returnTo, baseUrl).toString());
+        return c.redirect(loginUrl.toString());
+      }
       return c.redirect(`/login?return_to=${encodeURIComponent(returnTo)}`);
     }
 
