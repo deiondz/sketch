@@ -91,9 +91,15 @@ export function createApiTokenRepository(db: Kysely<DB>) {
 
     async rotateOAuthToken(
       tokenId: string,
-      input: { tokenHash: string; prefix: string; refreshTokenHash: string; expiresAt: string },
+      input: {
+        previousRefreshTokenHash: string;
+        tokenHash: string;
+        prefix: string;
+        refreshTokenHash: string;
+        expiresAt: string;
+      },
     ): Promise<ApiTokenRow | undefined> {
-      await db
+      const result = await db
         .updateTable("api_tokens")
         .set({
           token_hash: input.tokenHash,
@@ -104,8 +110,11 @@ export function createApiTokenRepository(db: Kysely<DB>) {
         })
         .where("id", "=", tokenId)
         .where("kind", "=", "oauth")
+        .where("refresh_token_hash", "=", input.previousRefreshTokenHash)
         .where("revoked_at", "is", null)
-        .execute();
+        .executeTakeFirst();
+
+      if (Number(result.numUpdatedRows) === 0) return undefined;
 
       return db.selectFrom("api_tokens").selectAll().where("id", "=", tokenId).executeTakeFirst();
     },

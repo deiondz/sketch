@@ -430,18 +430,21 @@ export function mcpOAuthRoutes(params: {
       const refreshToken = formValue(body, "refresh_token");
       if (!refreshToken) return c.json(oauthError("invalid_request", "Missing refresh_token").body, 400);
 
-      const row = await apiTokens.findByRefreshHash(hashApiToken(refreshToken));
+      const refreshTokenHash = hashApiToken(refreshToken);
+      const row = await apiTokens.findByRefreshHash(refreshTokenHash);
       if (!row || row.client_id !== clientId)
         return c.json(oauthError("invalid_grant", "Invalid refresh token").body, 400);
 
       const accessToken = generateOAuthAccessToken();
       const nextRefreshToken = generateOAuthRefreshToken();
-      await apiTokens.rotateOAuthToken(row.id, {
+      const rotated = await apiTokens.rotateOAuthToken(row.id, {
+        previousRefreshTokenHash: refreshTokenHash,
         tokenHash: hashApiToken(accessToken),
         prefix: getApiTokenDisplayPrefix(accessToken),
         refreshTokenHash: hashApiToken(nextRefreshToken),
         expiresAt: new Date(Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString(),
       });
+      if (!rotated) return c.json(oauthError("invalid_grant", "Invalid refresh token").body, 400);
 
       return c.json({
         access_token: accessToken,
