@@ -11,3 +11,4 @@ data/
 .worktrees/
 apps/macos/.build/
 apps/macos/.dist/
+tmp/
