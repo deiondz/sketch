@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## [0.36.1] -- 2026-06-16
+
+- Microsoft OAuth: add a self-service admin consent flow for Teams and Outlook so tenant admins can approve the app once for their organization.
+- Files UI: turn Microsoft admin-consent failures into actionable toasts and connect-dialog CTAs instead of leaving non-admin users at the provider dead end.
+
 ## [0.36.0] -- 2026-06-13
 
 - Zoho CRM: make the connector generally available by removing the experimental flag from the OAuth routes, connector APIs, and Files connector picker.
