@@ -20,8 +20,19 @@ import type { Connector, ConnectorCredentials, EntitySeedCallback, OAuthCredenti
 const LINEAR_API = "https://api.linear.app/graphql";
 const TOKEN_ENDPOINT = "https://api.linear.app/oauth/token";
 
-/** Max items per GraphQL page. */
-const PAGE_SIZE = 50;
+/**
+ * Max items per GraphQL page. Kept at 25 because Linear costs a query by the
+ * product of every connection's `first:` down the tree against a hard budget of
+ * 10,000; the outer page size multiplies the bounded nested connections below
+ * (issue comments/labels, team members, project teams). 50 overflowed the budget.
+ */
+const PAGE_SIZE = 25;
+
+/** Bounded nested-connection page sizes — see PAGE_SIZE for the complexity rationale. */
+const ISSUE_COMMENTS_PAGE_SIZE = 25;
+const ISSUE_LABELS_PAGE_SIZE = 15;
+const PROJECT_TEAMS_PAGE_SIZE = 15;
+const TEAM_MEMBERS_PAGE_SIZE = 25;
 
 /** Rate limit: ~1,500 req/hour, we stay conservative at ~20 req/s. */
 const MIN_REQUEST_INTERVAL_MS = 50;
@@ -361,14 +372,14 @@ query Issues($first: Int!, $after: String, $filter: IssueFilter) {
 			priority
 			priorityLabel
 			assignee { name displayName }
-			labels { nodes { name } }
+			labels(first: ${ISSUE_LABELS_PAGE_SIZE}) { nodes { name } }
 			team { id name key }
 			project { id name }
 			estimate
 			dueDate
 			createdAt
 			updatedAt
-			comments {
+			comments(first: ${ISSUE_COMMENTS_PAGE_SIZE}) {
 				nodes {
 					body
 					user { name }
@@ -395,7 +406,7 @@ query Projects($first: Int!, $after: String, $filter: ProjectFilter) {
 			lead { name displayName }
 			startDate
 			targetDate
-			teams { nodes { name key } }
+			teams(first: ${PROJECT_TEAMS_PAGE_SIZE}) { nodes { name key } }
 			createdAt
 			updatedAt
 		}
@@ -413,7 +424,7 @@ query Teams($first: Int!, $after: String) {
 			id
 			name
 			key
-			members(first: 250) {
+			members(first: ${TEAM_MEMBERS_PAGE_SIZE}) {
 				pageInfo {
 					hasNextPage
 					endCursor
