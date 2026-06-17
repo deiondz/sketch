@@ -21,12 +21,14 @@ const LINEAR_API = "https://api.linear.app/graphql";
 const TOKEN_ENDPOINT = "https://api.linear.app/oauth/token";
 
 /**
- * Max items per GraphQL page. Kept at 25 because Linear costs a query by the
+ * Max items per GraphQL page. Kept at 10 because Linear costs a query by the
  * product of every connection's `first:` down the tree against a hard budget of
  * 10,000; the outer page size multiplies the bounded nested connections below
- * (issue comments/labels, team members, project teams). 50 overflowed the budget.
+ * (issue comments/labels, team members, project teams). 50 overflowed the budget
+ * outright, and 25 left only a thin margin (~7.8k worst case); 10 keeps every
+ * query near ~2.2k–3.1k for comfortable headroom at the cost of more pages.
  */
-const PAGE_SIZE = 25;
+const PAGE_SIZE = 10;
 
 /** Bounded nested-connection page sizes — see PAGE_SIZE for the complexity rationale. */
 const ISSUE_COMMENTS_PAGE_SIZE = 25;
