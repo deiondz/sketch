@@ -27,9 +27,15 @@ function emptyPage(field: string): Response {
  */
 function routeLinearRequest(
   body: string,
-  handlers: { teams?: () => Response; teamMembers?: () => Response },
+  handlers: {
+    issues?: () => Response;
+    issueComments?: () => Response;
+    teams?: () => Response;
+    teamMembers?: () => Response;
+  },
 ): Response {
-  if (body.includes("query Issues(")) return emptyPage("issues");
+  if (body.includes("query Issues(")) return handlers.issues?.() ?? emptyPage("issues");
+  if (body.includes("query IssueComments(")) return handlers.issueComments?.() ?? jsonResponse({ issue: null });
   if (body.includes("query Projects(")) return emptyPage("projects");
   if (body.includes("query TeamMembers(")) return handlers.teamMembers?.() ?? emptyPage("team");
   if (body.includes("query Teams(")) return handlers.teams?.() ?? emptyPage("teams");
@@ -268,6 +274,89 @@ describe("Linear team sync honors configured team scope", () => {
 
     const memberEdgeTargets = teamItems.flatMap((i) => i.relationships?.map((r) => r.target.sourceId) ?? []);
     expect(memberEdgeTargets).toEqual(["team-eng"]);
+  });
+});
+
+describe("Linear issue sync paginates nested comments", () => {
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    fetchSpy = vi.spyOn(globalThis, "fetch");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("indexes comments beyond the first nested issue comment page", async () => {
+    const firstComments = Array.from({ length: 25 }, (_, i) => ({
+      body: `First page comment ${i}`,
+      user: { name: "Reviewer" },
+      createdAt: `2026-01-01T00:${String(i).padStart(2, "0")}:00.000Z`,
+    }));
+    const remainingComments = [
+      {
+        body: "Follow-up comment after page one",
+        user: { name: "Reviewer" },
+        createdAt: "2026-01-01T01:00:00.000Z",
+      },
+    ];
+
+    const issuesPage = () =>
+      jsonResponse({
+        issues: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              id: "issue-1",
+              identifier: "SK-1",
+              title: "Long running issue",
+              description: "Issue body",
+              url: "https://linear.example/SK-1",
+              state: { name: "Todo", type: "unstarted" },
+              priority: 0,
+              priorityLabel: "No priority",
+              assignee: null,
+              labels: { nodes: [] },
+              team: null,
+              project: null,
+              estimate: null,
+              dueDate: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T02:00:00.000Z",
+              comments: {
+                pageInfo: { hasNextPage: true, endCursor: "comments-cursor-1" },
+                nodes: firstComments,
+              },
+            },
+          ],
+        },
+      });
+
+    const issueCommentsPage = () =>
+      jsonResponse({
+        issue: {
+          comments: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: remainingComments,
+          },
+        },
+      });
+
+    let issueCommentsCalls = 0;
+    fetchSpy.mockImplementation((async (_url: unknown, init?: RequestInit) => {
+      const body = String(init?.body ?? "");
+      if (body.includes("query IssueComments(")) issueCommentsCalls++;
+      return routeLinearRequest(body, { issues: issuesPage, issueComments: issueCommentsPage });
+    }) as typeof globalThis.fetch);
+
+    const connector = createLinearConnector();
+    const items = await drainSync(connector);
+
+    expect(issueCommentsCalls).toBe(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.content).toContain("First page comment 24");
+    expect(items[0]?.content).toContain("Follow-up comment after page one");
   });
 });
 

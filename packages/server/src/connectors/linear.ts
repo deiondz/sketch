@@ -60,7 +60,13 @@ interface LinearIssue {
   dueDate: string | null;
   createdAt: string;
   updatedAt: string;
-  comments: { nodes: Array<{ body: string; user: { name: string } | null; createdAt: string }> };
+  comments: { pageInfo?: PageInfo; nodes: LinearIssueComment[] };
+}
+
+interface LinearIssueComment {
+  body: string;
+  user: { name: string } | null;
+  createdAt: string;
 }
 
 interface LinearProject {
@@ -382,6 +388,10 @@ query Issues($first: Int!, $after: String, $filter: IssueFilter) {
 			createdAt
 			updatedAt
 			comments(first: ${ISSUE_COMMENTS_PAGE_SIZE}) {
+				pageInfo {
+					hasNextPage
+					endCursor
+				}
 				nodes {
 					body
 					user { name }
@@ -446,6 +456,23 @@ query TeamMembers($teamId: String!, $first: Int!, $after: String) {
 				endCursor
 			}
 			nodes { id name email }
+		}
+	}
+}`;
+
+const ISSUE_COMMENTS_QUERY = `
+query IssueComments($issueId: String!, $first: Int!, $after: String) {
+	issue(id: $issueId) {
+		comments(first: $first, after: $after) {
+			pageInfo {
+				hasNextPage
+				endCursor
+			}
+			nodes {
+				body
+				user { name }
+				createdAt
+			}
 		}
 	}
 }`;
@@ -548,6 +575,11 @@ async function* syncIssues(
     }>(ISSUES_QUERY, variables, token, logger);
 
     for (const issue of data.issues.nodes) {
+      if (issue.comments.pageInfo?.hasNextPage) {
+        issue.comments.nodes.push(
+          ...(await fetchRemainingIssueComments(token, issue.id, issue.comments.pageInfo, logger, linearRequest)),
+        );
+      }
       yield issueToSyncedItem(issue);
       totalIssues++;
     }
@@ -598,6 +630,33 @@ async function* syncProjects(
   } while (afterCursor);
 
   logger.info({ totalProjects }, "Projects sync complete");
+}
+
+/**
+ * Completes the bounded nested issue comment page from the top-level issues
+ * query so long-lived Linear issues still index comments beyond the first page.
+ */
+async function fetchRemainingIssueComments(
+  token: string,
+  issueId: string,
+  initialPageInfo: PageInfo,
+  logger: Logger,
+  linearRequest: LinearRequestFn,
+): Promise<LinearIssueComment[]> {
+  const comments: LinearIssueComment[] = [];
+  let afterCursor: string | null = initialPageInfo.hasNextPage ? initialPageInfo.endCursor : null;
+
+  while (afterCursor) {
+    const data = await linearRequest<{
+      issue: { comments: { pageInfo: PageInfo; nodes: LinearIssueComment[] } } | null;
+    }>(ISSUE_COMMENTS_QUERY, { issueId, first: ISSUE_COMMENTS_PAGE_SIZE, after: afterCursor }, token, logger);
+
+    if (!data.issue) break;
+    comments.push(...data.issue.comments.nodes);
+    afterCursor = data.issue.comments.pageInfo.hasNextPage ? data.issue.comments.pageInfo.endCursor : null;
+  }
+
+  return comments;
 }
 
 /**
