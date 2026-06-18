@@ -308,7 +308,13 @@ export class AgentRunService {
     agentKey: string,
     userId: string,
     outputDate?: string,
-  ): Promise<{ output: AgentOutputApi | null; running: boolean; outputDate: string; timezone: string }> {
+  ): Promise<{
+    output: AgentOutputApi | null;
+    running: boolean;
+    outputDate: string;
+    timezone: string;
+    enabledSections: string[];
+  }> {
     const def = requireAgentDefinition(agentKey);
     const user = await this.deps.users.findById(userId);
     if (!user) throw new Error("User not found");
@@ -325,6 +331,7 @@ export class AgentRunService {
       running: Boolean(running && !this.isRunningStale(running, now)),
       outputDate: date,
       timezone,
+      enabledSections: def.sections.filter((s) => config.enabledSections[s.key]).map((s) => s.key),
     };
   }
 

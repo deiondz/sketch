@@ -133,7 +133,7 @@ export function AgentDetail({ agentKey }: { agentKey: string }) {
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
-    <div className="mx-auto box-content max-w-2xl px-10 py-8">
+    <div className="mx-auto box-content max-w-4xl px-10 py-8">
       <Link
         to="/agents"
         className="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground transition-colors hover:text-foreground"

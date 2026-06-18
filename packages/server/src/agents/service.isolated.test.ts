@@ -460,5 +460,9 @@ describe("AgentRunService", () => {
     expect(reread?.enabled).toBe(false);
     expect(reread?.focus).toBe("Prioritize enterprise accounts");
     expect(reread?.sections.find((s) => s.key === "customer_updates")?.enabled).toBe(false);
+
+    const latest = await service.getLatestForUser(DAILY_BRIEF_AGENT_KEY, user.id);
+    expect(latest.enabledSections).toContain("todos");
+    expect(latest.enabledSections).not.toContain("customer_updates");
   });
 });

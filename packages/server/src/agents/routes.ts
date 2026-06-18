@@ -44,6 +44,7 @@ export function dailyBriefRoutes(service: AgentRunService) {
       running: result.running,
       briefDate: result.outputDate,
       timezone: result.timezone,
+      enabledSections: result.enabledSections,
     });
   });
 

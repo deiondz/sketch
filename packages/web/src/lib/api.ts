@@ -967,6 +967,8 @@ export interface DailyBriefResponse {
   running: boolean;
   briefDate: string;
   timezone: string;
+  /** Section keys currently enabled in the user's config. Disabled sections are hidden on Home. */
+  enabledSections?: string[];
 }
 
 export interface AgentSummary {
