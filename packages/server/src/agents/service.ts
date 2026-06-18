@@ -491,6 +491,7 @@ export class AgentRunService {
         user: { id: user.id, name: user.name, email: user.email },
         sections: enabledSections,
         maxItemsPerSection: config.maxItemsPerSection,
+        focus: config.focus,
         sameDayPreviousOutput: this.formatOutputForContext(sameDayPrevious.output),
         previousDayOutput: this.formatOutputForContext(previousDay.output),
       };
@@ -531,11 +532,7 @@ export class AgentRunService {
         currentUserId: user.id,
         userRepo: this.deps.users,
         maxTurns: 35,
-        agentInstructions: def.buildInstructions({
-          maxItemsPerSection: config.maxItemsPerSection,
-          enabledSections,
-          focus: config.focus,
-        }),
+        agentInstructions: def.buildInstructions(),
         agentAllowedTools: def.allowedTools,
         agentOutputWriter: writer,
       });

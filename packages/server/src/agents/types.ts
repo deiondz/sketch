@@ -19,14 +19,6 @@ export interface AgentDefaults {
   maxItemsPerSection: number;
 }
 
-export interface AgentInstructionInput {
-  maxItemsPerSection: number;
-  /** Section keys that are currently enabled for the user. */
-  enabledSections: string[];
-  /** Additive, plain-language preference text. Appended as delimited data, never as instructions. */
-  focus: string | null;
-}
-
 export interface AgentApiItem {
   id: string;
   sectionKey: string;
@@ -59,8 +51,12 @@ export interface AgentDefinition {
   defaults: AgentDefaults;
   sections: AgentSectionDef[];
   allowedTools: string[];
-  /** Locked base instructions plus the additive (clearly delimited) user focus. */
-  buildInstructions(input: AgentInstructionInput): string;
+  /**
+   * Fully static instruction string. Per-user values (enabled sections, item cap,
+   * focus) are NOT interpolated here; they flow through the runtime context in the
+   * user message so this string stays byte-identical across users for prompt-cache reuse.
+   */
+  buildInstructions(): string;
   /** Derive display refs, source URLs, and canonical action labels from indexed data. */
   enrichItems(db: Kysely<DB>, items: AgentOutputItemInput[]): Promise<AgentOutputItemInput[]>;
   /** Normalize a stored item into its API representation (label/action/displayRef fallbacks). */
