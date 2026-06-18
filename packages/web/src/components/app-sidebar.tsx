@@ -66,7 +66,7 @@ interface NavItem {
 
 const allPrimaryNav: NavItem[] = [
   { label: "Home", icon: <HouseIcon size={18} />, href: "/home" },
-  { label: "Agents", icon: <RobotIcon size={18} />, href: "/agents", experimentalOnly: true },
+  { label: "Agents", icon: <RobotIcon size={18} />, href: "/agents" },
   { label: "Chat", icon: <ChatCircleIcon size={18} />, href: "/chat" },
   { label: "Channels", icon: <ChatCircleIcon size={18} />, href: "/channels" },
   { label: "Files", icon: <FolderSimpleIcon size={18} />, href: "/files" },

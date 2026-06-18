@@ -348,9 +348,7 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
   app.route("/api/workspace/summary", workspaceSummaryRoutes({ db, config, users, mcpServers }));
   if (deps?.agentRunService) {
     app.route("/api/daily-briefs", dailyBriefRoutes(deps.agentRunService));
-    if (config.EXPERIMENTAL_FLAG) {
-      app.route("/api/agents", agentRoutes(deps.agentRunService));
-    }
+    app.route("/api/agents", agentRoutes(deps.agentRunService));
   }
   app.route("/api/workspace", createWorkspaceApi({ config }));
   if (deps?.scheduler) {
