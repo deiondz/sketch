@@ -969,6 +969,68 @@ export interface DailyBriefResponse {
   timezone: string;
 }
 
+export interface AgentSummary {
+  key: string;
+  title: string;
+  tagline: string;
+  description: string;
+  category: string;
+  version: string;
+  enabled: boolean;
+  scheduleHour: number;
+  scheduleMinute: number;
+}
+
+export interface AgentSectionConfig {
+  key: string;
+  title: string;
+  enabled: boolean;
+}
+
+export interface AgentConfig {
+  agentKey: string;
+  enabled: boolean;
+  scheduleHour: number;
+  scheduleMinute: number;
+  timezone: string | null;
+  maxItemsPerSection: number;
+  focus: string | null;
+  sections: AgentSectionConfig[];
+}
+
+export interface AgentOutput {
+  id: string;
+  agentKey: string;
+  userId: string;
+  outputDate: string;
+  timezone: string;
+  status: string;
+  generatedAt: string | null;
+  masthead: {
+    title: string;
+    summary: string;
+    generatedFor?: string;
+  } | null;
+  sections: Record<string, DailyBriefItem[]>;
+}
+
+export interface AgentDetailResponse {
+  agent: AgentConfig;
+  output: AgentOutput | null;
+  running: boolean;
+  outputDate: string;
+  timezone: string;
+}
+
+export interface AgentConfigPatch {
+  enabled?: boolean;
+  scheduleHour?: number;
+  scheduleMinute?: number;
+  maxItemsPerSection?: number;
+  sections?: Record<string, boolean>;
+  focus?: string | null;
+}
+
 export type WebChatMessagePart =
   | { type: "text"; text: string }
   | { type: "data-progress"; id: string; data: { lines: string[] } }
@@ -1027,6 +1089,26 @@ export const api = {
         method: "POST",
         body: JSON.stringify(body ?? {}),
       });
+    },
+  },
+  agents: {
+    list() {
+      return request<{ agents: AgentSummary[] }>("/api/agents");
+    },
+    get(agentKey: string) {
+      return request<AgentDetailResponse>(`/api/agents/${agentKey}`);
+    },
+    updateConfig(agentKey: string, patch: AgentConfigPatch) {
+      return request<{ agent: AgentConfig }>(`/api/agents/${agentKey}/config`, {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+    },
+    run(agentKey: string) {
+      return request<{ generation: { id: string; status: string; outputDate: string } | null }>(
+        `/api/agents/${agentKey}/runs`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
     },
   },
   webChat: {
