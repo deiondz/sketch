@@ -65,11 +65,15 @@ export interface AgentSectionView {
 
 export interface AgentConfigView {
   agentKey: string;
+  title: string;
+  tagline: string;
+  description: string;
   enabled: boolean;
   scheduleHour: number;
   scheduleMinute: number;
   timezone: string | null;
   maxItemsPerSection: number;
+  itemsPerSectionRange: { min: number; max: number };
   focus: string | null;
   sections: AgentSectionView[];
 }
@@ -219,11 +223,15 @@ export class AgentRunService {
     const config = await this.resolveConfig(def, userId);
     return {
       agentKey: def.key,
+      title: def.title,
+      tagline: def.tagline,
+      description: def.description,
       enabled: config.enabled,
       scheduleHour: config.scheduleHour,
       scheduleMinute: config.scheduleMinute,
       timezone: config.timezone,
       maxItemsPerSection: config.maxItemsPerSection,
+      itemsPerSectionRange: def.itemsPerSectionRange,
       focus: config.focus,
       sections: def.sections.map((section) => ({
         key: section.key,
@@ -249,6 +257,12 @@ export class AgentRunService {
     if (!def) return null;
     const current = await this.resolveConfig(def, userId);
 
+    const range = def.itemsPerSectionRange;
+    const maxItemsPerSection =
+      patch.maxItemsPerSection !== undefined
+        ? Math.min(range.max, Math.max(range.min, patch.maxItemsPerSection))
+        : undefined;
+
     let prefs: AgentUserPrefs | undefined;
     if (patch.sections !== undefined || patch.focus !== undefined) {
       const sections: Record<string, boolean> = { ...current.enabledSections };
@@ -268,7 +282,7 @@ export class AgentRunService {
         enabled: patch.enabled,
         scheduleHour: patch.scheduleHour,
         scheduleMinute: patch.scheduleMinute,
-        maxItemsPerSection: patch.maxItemsPerSection,
+        maxItemsPerSection,
         prefs,
       },
       {
@@ -581,7 +595,7 @@ export class AgentRunService {
           (item) => sectionKeys.has(item.sectionKey) && params.enabledSections.has(item.sectionKey),
         );
         const items = await def.enrichItems(this.deps.db, filtered);
-        await this.validateItemRefs(items);
+        await this.validateItemRefs(def, items);
         await this.repo.completeOutput({
           outputId: params.outputId,
           masthead: payload.masthead,
@@ -593,10 +607,10 @@ export class AgentRunService {
     };
   }
 
-  private async validateItemRefs(items: AgentOutputItemInput[]): Promise<void> {
+  private async validateItemRefs(def: AgentDefinition, items: AgentOutputItemInput[]): Promise<void> {
     const errors: string[] = [];
     for (const item of items) {
-      if (item.knowledgeRefs.entityIds.length + item.knowledgeRefs.fileIds.length === 0) {
+      if (def.requiresKnowledgeRefs && item.knowledgeRefs.entityIds.length + item.knowledgeRefs.fileIds.length === 0) {
         errors.push(`${item.sectionKey}:${item.title} has no entityIds or fileIds`);
       }
       const entityCount = await this.repo.countKnownEntities(item.knowledgeRefs.entityIds);

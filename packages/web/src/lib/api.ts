@@ -991,13 +991,34 @@ export interface AgentSectionConfig {
 
 export interface AgentConfig {
   agentKey: string;
+  title: string;
+  tagline: string;
+  description: string;
   enabled: boolean;
   scheduleHour: number;
   scheduleMinute: number;
   timezone: string | null;
   maxItemsPerSection: number;
+  itemsPerSectionRange: { min: number; max: number };
   focus: string | null;
   sections: AgentSectionConfig[];
+}
+
+/** Generic output item for any prebuilt agent. `sectionKey` is whatever the agent defines. */
+export interface AgentOutputItem {
+  id: string;
+  sectionKey: string;
+  title: string;
+  summary: string;
+  priority: "high" | "medium" | "low";
+  label: string;
+  displayRef: string | null;
+  actionType: string | null;
+  actionLabel: string | null;
+  actionPrompt: string | null;
+  sourceUrl: string | null;
+  knowledgeRefs: DailyBriefKnowledgeRefs;
+  sortOrder: number;
 }
 
 export interface AgentOutput {
@@ -1013,7 +1034,7 @@ export interface AgentOutput {
     summary: string;
     generatedFor?: string;
   } | null;
-  sections: Record<string, DailyBriefItem[]>;
+  sections: Record<string, AgentOutputItem[]>;
 }
 
 export interface AgentDetailResponse {

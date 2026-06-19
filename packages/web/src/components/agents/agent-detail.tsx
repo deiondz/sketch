@@ -83,8 +83,8 @@ export function AgentDetail({ agentKey }: { agentKey: string }) {
     <Shell>
       <header className="mt-5 flex items-start gap-4">
         <div className="min-w-0 flex-1">
-          <h1 className="text-[19px] font-semibold text-foreground">{agentTitle(agentKey, data)}</h1>
-          <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{agentTagline(data)}</p>
+          <h1 className="text-[19px] font-semibold text-foreground">{agent.title}</h1>
+          <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{agent.tagline}</p>
         </div>
         <span className="flex shrink-0 items-center gap-2 text-[12px] font-medium text-muted-foreground">
           <Switch
@@ -146,14 +146,6 @@ function Shell({ children }: { children: React.ReactNode }) {
   );
 }
 
-function agentTitle(agentKey: string, _data: AgentDetailResponse): string {
-  return agentKey === "daily_brief" ? "Daily Brief" : agentKey;
-}
-
-function agentTagline(_data: AgentDetailResponse): string {
-  return "Your morning rundown of to-dos, customers, and projects.";
-}
-
 // --- Latest tab -------------------------------------------------------------
 
 function LatestTab({
@@ -168,6 +160,7 @@ function LatestTab({
   runPending: boolean;
 }) {
   const output = data.output;
+  const sectionTitles = Object.fromEntries(data.agent.sections.map((section) => [section.key, section.title]));
   return (
     <div>
       <div className="mb-4 flex items-center justify-between">
@@ -182,13 +175,13 @@ function LatestTab({
       ) : !output ? (
         <EmptyCard>Nothing yet. Run it now or wait for its next scheduled run.</EmptyCard>
       ) : (
-        <OutputView output={output} />
+        <OutputView output={output} sectionTitles={sectionTitles} />
       )}
     </div>
   );
 }
 
-function OutputView({ output }: { output: AgentOutput }) {
+function OutputView({ output, sectionTitles }: { output: AgentOutput; sectionTitles: Record<string, string> }) {
   const sectionEntries = Object.entries(output.sections).filter(([, items]) => items.length > 0);
   return (
     <div className="flex flex-col gap-6">
@@ -205,7 +198,7 @@ function OutputView({ output }: { output: AgentOutput }) {
           <div key={sectionKey}>
             <div className="mb-2 border-b border-border/60 pb-2">
               <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
-                {humanizeSection(sectionKey)}
+                {sectionTitles[sectionKey] ?? sectionKey}
               </span>
             </div>
             <div className="flex flex-col gap-2">
@@ -271,9 +264,7 @@ function ConfigTab({
     <>
       <div className="rounded-xl border-[0.5px] border-border bg-card px-4">
         <Row label="What it does">
-          <p className="text-[12.5px] leading-relaxed text-foreground/85">
-            Reads your indexed knowledge and assembles a prioritized brief. Managed by Sketch.
-          </p>
+          <p className="text-[12.5px] leading-relaxed text-foreground/85">{agent.description}</p>
         </Row>
         <Row label="Runs on" onEdit={() => onEdit("schedule")}>
           <p className="text-[12.5px] text-foreground/85">
@@ -465,7 +456,13 @@ function EditDrawer({
               </p>
             </div>
           ) : field === "volume" ? (
-            <NumberField label="Items per section" min={1} max={10} value={volume} onChange={setVolume} />
+            <NumberField
+              label="Items per section"
+              min={agent.itemsPerSectionRange.min}
+              max={agent.itemsPerSectionRange.max}
+              value={volume}
+              onChange={setVolume}
+            />
           ) : null}
         </div>
 
@@ -524,13 +521,6 @@ function NumberField({
 }
 
 // --- helpers ----------------------------------------------------------------
-
-function humanizeSection(sectionKey: string): string {
-  return sectionKey
-    .split("_")
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(" ");
-}
 
 function formatDate(value: string): string {
   const parsed = new Date(value.length === 10 ? `${value}T00:00:00` : value);

@@ -279,6 +279,8 @@ export const dailyBriefDefinition: AgentDefinition = {
     },
   ],
   allowedTools: DAILY_BRIEF_ALLOWED_TOOLS,
+  itemsPerSectionRange: { min: 1, max: 10 },
+  requiresKnowledgeRefs: true,
   buildInstructions,
   enrichItems,
   toApiItem,

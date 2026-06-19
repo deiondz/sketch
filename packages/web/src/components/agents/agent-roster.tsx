@@ -26,18 +26,38 @@ export function AgentRoster() {
         </p>
       </header>
 
-      <GroupHeader title="Background" note="defined jobs · switch on what you need" />
-      <div className="flex flex-col">
-        {agentsQuery.isLoading ? (
-          <p className="px-4 py-6 text-[12.5px] text-muted-foreground">Loading…</p>
-        ) : agents.length === 0 ? (
-          <p className="px-4 py-6 text-[12.5px] text-muted-foreground">No agents available yet.</p>
-        ) : (
-          agents.map((agent) => <BackgroundRow key={agent.key} agent={agent} />)
-        )}
-      </div>
+      {agentsQuery.isLoading ? (
+        <p className="px-4 py-6 text-[12.5px] text-muted-foreground">Loading…</p>
+      ) : agents.length === 0 ? (
+        <p className="px-4 py-6 text-[12.5px] text-muted-foreground">No agents available yet.</p>
+      ) : (
+        groupByCategory(agents).map((group) => (
+          <div key={group.category} className="mb-6 last:mb-0">
+            <GroupHeader title={group.category} note="switch on what you need" />
+            <div className="flex flex-col">
+              {group.items.map((agent) => (
+                <BackgroundRow key={agent.key} agent={agent} />
+              ))}
+            </div>
+          </div>
+        ))
+      )}
     </div>
   );
+}
+
+/** Groups agents by their definition category, preserving first-seen order. */
+function groupByCategory(agents: AgentSummary[]): { category: string; items: AgentSummary[] }[] {
+  const groups: { category: string; items: AgentSummary[] }[] = [];
+  for (const agent of agents) {
+    let group = groups.find((g) => g.category === agent.category);
+    if (!group) {
+      group = { category: agent.category, items: [] };
+      groups.push(group);
+    }
+    group.items.push(agent);
+  }
+  return groups;
 }
 
 function GroupHeader({ title, note, className }: { title: string; note: string; className?: string }) {

@@ -90,7 +90,7 @@ function parseConfigPatch(body: Record<string, unknown>) {
     patch.scheduleMinute = Math.min(59, Math.max(0, body.scheduleMinute));
   }
   if (typeof body.maxItemsPerSection === "number" && Number.isInteger(body.maxItemsPerSection)) {
-    patch.maxItemsPerSection = Math.min(10, Math.max(1, body.maxItemsPerSection));
+    patch.maxItemsPerSection = body.maxItemsPerSection;
   }
   if (body.sections && typeof body.sections === "object") {
     const sections: Record<string, boolean> = {};

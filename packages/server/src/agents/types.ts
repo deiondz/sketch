@@ -51,6 +51,10 @@ export interface AgentDefinition {
   defaults: AgentDefaults;
   sections: AgentSectionDef[];
   allowedTools: string[];
+  /** Allowed range for the per-section item cap; surfaced to the config editor. */
+  itemsPerSectionRange: { min: number; max: number };
+  /** When true, every output item must cite at least one known entity or file. */
+  requiresKnowledgeRefs: boolean;
   /**
    * Fully static instruction string. Per-user values (enabled sections, item cap,
    * focus) are NOT interpolated here; they flow through the runtime context in the
