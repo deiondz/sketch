@@ -88,6 +88,7 @@ export interface SketchMcpDeps {
   agentInstructions?: string | null;
   agentAllowedTools?: string[] | null;
   dailyBriefWriter?: DailyBriefWriter;
+  experimentalFlag?: boolean;
   originOrgContextEnabled?: boolean;
   publicMcp?: {
     userEmails?: string[];
