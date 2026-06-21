@@ -18,6 +18,7 @@ import {
   createDailyBriefRepository,
 } from "../db/repositories/daily-briefs";
 import type { createSettingsRepository } from "../db/repositories/settings";
+import { createTaskRepository } from "../db/repositories/tasks";
 import type { createUserRepository } from "../db/repositories/users";
 import type { DB, UsersTable } from "../db/schema";
 import type { IntegrationProvider } from "../integrations/types";
@@ -234,24 +235,26 @@ function normalizeActionLabel(item: DailyBriefItemInput): string {
   return defaultActionLabel(item.sectionKey, item.label, item.actionType ?? null);
 }
 
-function formatBriefForContext(brief: DailyBriefApiBrief | null) {
+function formatBriefForContext(brief: DailyBriefApiBrief | null, opts?: { dropCompletedTodos?: boolean }) {
   if (!brief) return null;
   return {
     id: brief.id,
     briefDate: brief.briefDate,
     generatedAt: brief.generatedAt,
     items: SECTION_KEYS.flatMap((sectionKey) =>
-      brief.sections[sectionKey].map((item) => ({
-        id: item.id,
-        sectionKey,
-        title: item.title,
-        summary: item.summary,
-        priority: item.priority,
-        label: item.label,
-        actionType: item.actionType,
-        entityIds: item.knowledgeRefs.entityIds,
-        fileIds: item.knowledgeRefs.fileIds,
-      })),
+      brief.sections[sectionKey]
+        .filter((item) => !(opts?.dropCompletedTodos && sectionKey === "todos" && item.label === "done"))
+        .map((item) => ({
+          id: item.id,
+          sectionKey,
+          title: item.title,
+          summary: item.summary,
+          priority: item.priority,
+          label: item.label,
+          actionType: item.actionType,
+          entityIds: item.knowledgeRefs.entityIds,
+          fileIds: item.knowledgeRefs.fileIds,
+        })),
     ),
   };
 }
@@ -297,7 +300,7 @@ function toApiBrief(
   };
 }
 
-function buildStableInstructions(maxItemsPerSection: number): string {
+function buildStableInstructions(maxItemsPerSection: number, includeDurableTasksInstruction = false): string {
   return [
     `You are Sketch's Daily Briefing Agent (${DAILY_BRIEF_AGENT_VERSION}).`,
     "",
@@ -331,6 +334,11 @@ function buildStableInstructions(maxItemsPerSection: number): string {
     "- Do not invent IDs. Use only IDs returned by tools.",
     "- Prefer entityIds and fileIds because those are exposed by the existing knowledge tools.",
     "- For todos, if a source task issue key such as SKE-180 is visible in the source title or URL, keep it in the title or summary; the system will derive the display ref from source metadata.",
+    ...(includeDurableTasksInstruction
+      ? [
+          "- These tasks already exist with the shown status — render them as-is and only create todos for genuinely new work; do not duplicate an existing task.",
+        ]
+      : []),
     "- Keep titles and summaries short, specific, and useful for someone starting their day.",
     "- Use prior brief context to avoid needless churn, but include still-active items when they remain important.",
   ].join("\n");
@@ -507,7 +515,7 @@ export class DailyBriefService {
         this.getLatestForUser(user.id, brief.brief_date),
         this.getLatestForUser(user.id, addDays(brief.brief_date, -1)),
       ]);
-      const runtimeContext = {
+      const runtimeContext: Record<string, unknown> = {
         agentKey: DAILY_BRIEF_AGENT_KEY,
         agentVersion: DAILY_BRIEF_AGENT_VERSION,
         briefId,
@@ -523,6 +531,31 @@ export class DailyBriefService {
         sameDayPreviousBrief: formatBriefForContext(sameDayPrevious.brief),
         previousDayBrief: formatBriefForContext(previousDay.brief),
       };
+      if (this.deps.config.EXPERIMENTAL_FLAG) {
+        const taskRepo = createTaskRepository(this.deps.db);
+        const userEmails = await this.deps.users.getAllEmailsForUser(user.id);
+        const openDurableTasks = await taskRepo.loadOpenDurableTasksForBrief({
+          userId: user.id,
+          userEmails,
+          limit: config.maxItemsPerSection * 4,
+        });
+        runtimeContext.openDurableTasks = openDurableTasks.map((task) => ({
+          id: task.id,
+          title: task.title,
+          status: task.status,
+          statusRaw: task.status_raw,
+          provenance: task.provenance,
+          externalRef: task.external_ref,
+          parentEntityId: task.parent_entity_id,
+          updatedAt: task.updated_at,
+        }));
+        runtimeContext.sameDayPreviousBrief = formatBriefForContext(sameDayPrevious.brief, {
+          dropCompletedTodos: true,
+        });
+        runtimeContext.previousDayBrief = formatBriefForContext(previousDay.brief, {
+          dropCompletedTodos: true,
+        });
+      }
       const userMessage = buildSketchContext({
         messages: [],
         currentUserName: user.name,
@@ -560,7 +593,7 @@ export class DailyBriefService {
         currentUserId: user.id,
         userRepo: this.deps.users,
         maxTurns: 35,
-        agentInstructions: buildStableInstructions(config.maxItemsPerSection),
+        agentInstructions: buildStableInstructions(config.maxItemsPerSection, this.deps.config.EXPERIMENTAL_FLAG),
         agentAllowedTools: DAILY_BRIEF_ALLOWED_TOOLS,
         dailyBriefWriter: writer,
       });
@@ -609,6 +642,24 @@ export class DailyBriefService {
           rawPayload: payload.rawPayload,
           items,
         });
+        if (this.deps.config.EXPERIMENTAL_FLAG) {
+          const taskRepo = createTaskRepository(this.deps.db);
+          for (const item of items) {
+            if (item.sectionKey !== "todos") continue;
+            try {
+              await taskRepo.promoteBriefTask({
+                userId: params.expectedUserId,
+                todo: item,
+                knowledgeRefs: item.knowledgeRefs,
+              });
+            } catch (err) {
+              this.deps.logger.warn(
+                { err, briefId: params.briefId, userId: params.expectedUserId },
+                "Daily Brief: task promotion failed",
+              );
+            }
+          }
+        }
         params.onSaved();
       },
     };
