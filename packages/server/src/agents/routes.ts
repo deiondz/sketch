@@ -11,7 +11,7 @@ async function getCurrentUserId(c: { get: (key: "sub" | "email") => string | und
 /**
  * Adapts the generic agent output into the legacy Daily Brief response shape the
  * `/home` page consumes. Keeps `/api/daily-briefs` byte-compatible so the flagship
- * surface works regardless of the experimental Agents flag.
+ * Home surface stays decoupled from the generic `/api/agents` routes.
  */
 function toBriefShape(output: AgentOutputApi | null) {
   if (!output) return null;
