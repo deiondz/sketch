@@ -143,7 +143,11 @@ export function agentRoutes(service: AgentRunService) {
   routes.get("/:agentKey/outputs/:id", async (c) => {
     const userId = await getCurrentUserId(c, service);
     if (!userId) return c.json({ error: { code: "UNAUTHORIZED", message: "User not found" } }, 401);
-    const output = await service.getByIdForUser(c.req.param("agentKey"), c.req.param("id"), userId);
+    const agentKey = c.req.param("agentKey");
+    if (!service.listDefinitions().some((def) => def.key === agentKey)) {
+      return c.json({ error: { code: "NOT_FOUND", message: "Agent not found" } }, 404);
+    }
+    const output = await service.getByIdForUser(agentKey, c.req.param("id"), userId);
     if (!output) return c.json({ error: { code: "NOT_FOUND", message: "Output not found" } }, 404);
     return c.json({ output });
   });

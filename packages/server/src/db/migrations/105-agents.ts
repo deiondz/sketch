@@ -143,8 +143,16 @@ async function backfillFromDailyBrief(db: Kysely<unknown>): Promise<void> {
   `.execute(db);
 }
 
-export async function down(db: Kysely<unknown>): Promise<void> {
-  await db.schema.dropTable("agent_output_items").execute();
-  await db.schema.dropTable("agent_outputs").execute();
-  await db.schema.dropTable("agent_user_configs").execute();
+/**
+ * Irreversible: the up() migration consolidated and dropped the legacy `daily_brief_*`
+ * tables, so simply dropping the generic tables would leave migration 104 without the
+ * `daily_brief_items` table its own down() expects, and would discard the migrated brief
+ * data. We fail fast here rather than corrupt the chain. Roll back by restoring a backup
+ * taken before this migration ran.
+ */
+export async function down(): Promise<void> {
+  throw new Error(
+    "Migration 105-agents is irreversible: it consolidated and dropped the legacy daily_brief_* tables. " +
+      "Restore from a backup taken before migration 105 instead of rolling back.",
+  );
 }
