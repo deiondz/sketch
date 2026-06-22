@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
 
-const EXPECTED_MIGRATION_COUNT = 101;
+const EXPECTED_MIGRATION_COUNT = 102;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({
@@ -156,7 +156,8 @@ describe("runMigrations — full sequence", () => {
     expect(names[97]).toBe("102-entity-creation-suppressions");
     expect(names[98]).toBe("103-daily-briefs");
     expect(names[99]).toBe("104-daily-brief-item-metadata");
-    expect(names[100]).toBe("105-agents");
+    expect(names[100]).toBe("105-normalize-indexed-file-source-timestamps");
+    expect(names[101]).toBe("106-agents");
   });
 
   it("creates the entity merge ledger tombstone schema", async () => {
@@ -416,7 +417,7 @@ describe("runMigrations — full sequence", () => {
     expect(row?.gemini_api_key).toBeNull();
   });
 
-  it("migration 105 replaces the daily brief tables with generic agent tables", async () => {
+  it("migration 106 replaces the daily brief tables with generic agent tables", async () => {
     await runMigrations(db, { quiet: true });
 
     for (const table of ["agent_outputs", "agent_output_items", "agent_user_configs"]) {

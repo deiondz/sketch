@@ -13,6 +13,7 @@ import type {
   LlmProvider,
   McpServerRecord,
   PageInfo,
+  WebChatIntegrationConnectionData,
 } from "@sketch/shared";
 
 export type WorkspaceScope = "personal" | "org";
@@ -1056,7 +1057,24 @@ export interface AgentConfigPatch {
 
 export type WebChatMessagePart =
   | { type: "text"; text: string }
-  | { type: "data-progress"; id: string; data: { lines: string[] } }
+  | {
+      type: "data-progress";
+      id: string;
+      data: {
+        lines?: string[];
+        items?: Array<{
+          id?: string;
+          kind: string;
+          label: string;
+          detail?: string;
+          toolName?: string;
+          icon?: {
+            type: "tool" | "skill" | "canvas" | "generic";
+            name?: string;
+          };
+        }>;
+      };
+    }
   | {
       type: "data-file";
       id: string;
@@ -1066,6 +1084,11 @@ export type WebChatMessagePart =
         mediaType: string;
         sizeBytes?: number;
       };
+    }
+  | {
+      type: "data-integration-connection";
+      id: string;
+      data: WebChatIntegrationConnectionData;
     };
 
 export interface WebChatStoredMessage {
@@ -1094,6 +1117,12 @@ export interface WebChatUploadedAttachment {
   url: string;
   mediaType: string;
   sizeBytes: number;
+}
+
+export type WebChatToolProgress = "off" | "friendly" | "technical";
+
+export interface WebChatProgressSettings {
+  toolProgress: WebChatToolProgress;
 }
 
 export const api = {
@@ -1135,6 +1164,15 @@ export const api = {
     },
   },
   webChat: {
+    progressSettings() {
+      return request<WebChatProgressSettings>("/api/web-chat/progress-settings");
+    },
+    updateProgressSettings(toolProgress: WebChatToolProgress) {
+      return request<WebChatProgressSettings>("/api/web-chat/progress-settings", {
+        method: "PATCH",
+        body: JSON.stringify({ toolProgress }),
+      });
+    },
     messages(conversationId = "default") {
       return request<WebChatMessagesResponse>(
         `/api/web-chat/messages?conversationId=${encodeURIComponent(conversationId)}`,
@@ -1147,6 +1185,12 @@ export const api = {
       return request<{ success: boolean }>(`/api/web-chat/conversations/${encodeURIComponent(conversationId)}`, {
         method: "DELETE",
       });
+    },
+    interrupt(conversationId: string) {
+      return request<{ success: boolean; interrupted: boolean }>(
+        `/api/web-chat/conversations/${encodeURIComponent(conversationId)}/interruptions`,
+        { method: "POST" },
+      );
     },
     transcribe(audioBlob: Blob, filename = "recording.webm") {
       const form = new FormData();
@@ -1703,6 +1747,9 @@ export const api = {
       return connectorType
         ? `/api/oauth/microsoft/authorize?connector=${encodeURIComponent(connectorType)}`
         : "/api/oauth/microsoft/authorize";
+    },
+    adminConsentUrl(connectorType: string) {
+      return `/api/oauth/microsoft/admin-consent?connector=${encodeURIComponent(connectorType)}`;
     },
   },
   identities: {

@@ -152,7 +152,7 @@ async function backfillFromDailyBrief(db: Kysely<unknown>): Promise<void> {
  */
 export async function down(): Promise<void> {
   throw new Error(
-    "Migration 105-agents is irreversible: it consolidated and dropped the legacy daily_brief_* tables. " +
-      "Restore from a backup taken before migration 105 instead of rolling back.",
+    "Migration 106-agents is irreversible: it consolidated and dropped the legacy daily_brief_* tables. " +
+      "Restore from a backup taken before migration 106 instead of rolling back.",
   );
 }
