@@ -106,6 +106,7 @@ import * as m103 from "./migrations/103-daily-briefs";
 import * as m104 from "./migrations/104-daily-brief-item-metadata";
 import * as m105 from "./migrations/105-tasks";
 import * as m106 from "./migrations/106-tasks-owner";
+import * as m107 from "./migrations/107-sub-entities";
 import type { DB } from "./schema";
 
 export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean }): Promise<void> {
@@ -216,6 +217,7 @@ export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean 
           "104-daily-brief-item-metadata": m104,
           "105-tasks": m105,
           "106-tasks-owner": m106,
+          "107-sub-entities": m107,
         };
       },
     },
