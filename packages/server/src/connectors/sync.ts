@@ -506,6 +506,7 @@ const SYNC_CONCURRENCY = 4;
 const STALE_SYNCING_THRESHOLD_MS = 60 * 60 * 1000;
 const DEFAULT_SYNC_INTERVAL_MS = 30 * 60 * 1000;
 const FEATURE_ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const SCHEDULER_BUSY_RETRY_MS = 5_000;
 let lastFeatureArchiveSweepAt = 0;
 
 async function resolveConnectorCredentialsForSync(params: {
@@ -728,8 +729,6 @@ export function startSyncScheduler(
 ): SyncSchedulerHandle {
   let aborted = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let enrichmentTimer: ReturnType<typeof setTimeout> | null = null;
-  let enrichmentInFlight = false;
 
   // Recover any connectors stuck in "syncing" from a previous crash
   recoverStaleSyncs(db, logger, 0, deps?.appConfig?.ENCRYPTION_KEY).catch((err) => {
@@ -742,17 +741,25 @@ export function startSyncScheduler(
   });
 
   // Startup enrichment disabled — enrichment now runs only when explicitly
-  // triggered from the UI or during the scheduled sync cycle. This prevents
-  // DB contention between enrichment and manual syncs.
+  // triggered from the UI or after the scheduled sync cycle. This prevents
+  // DB contention between enrichment and sync writes.
   logger.info("Startup enrichment skipped (trigger manually from UI)");
 
-  async function scheduleNext(): Promise<void> {
+  async function scheduleNext(delayMs?: number): Promise<void> {
     if (aborted) return;
-    const nextMs = await getIntervalMsFromSettings(db, intervalMs);
+    const nextMs = delayMs ?? (await getIntervalMsFromSettings(db, intervalMs));
     timer = setTimeout(async () => {
       if (aborted) return;
+      if (isEnrichmentActive()) {
+        logger.warn("Delaying scheduled sync because enrichment is active");
+        scheduleNext(SCHEDULER_BUSY_RETRY_MS);
+        return;
+      }
       try {
         await runAllSyncs(db, logger, deps);
+        if (!aborted) {
+          await runScheduledEnrichment(db, logger, deps);
+        }
       } catch (err) {
         logger.error({ err }, "Sync scheduler tick failed");
       }
@@ -761,38 +768,13 @@ export function startSyncScheduler(
     logger.debug({ intervalMs: nextMs }, "Next sync scheduled");
   }
 
-  async function scheduleNextEnrichment(): Promise<void> {
-    if (aborted) return;
-    const nextMs = await getIntervalMsFromSettings(db, intervalMs);
-    enrichmentTimer = setTimeout(async () => {
-      if (aborted) return;
-      if (enrichmentInFlight) {
-        logger.warn("Skipping scheduled enrichment because previous slice is still running");
-        scheduleNextEnrichment();
-        return;
-      }
-      enrichmentInFlight = true;
-      try {
-        await runScheduledEnrichment(db, logger, deps);
-      } catch (err) {
-        logger.error({ err }, "Enrichment scheduler tick failed");
-      } finally {
-        enrichmentInFlight = false;
-      }
-      scheduleNextEnrichment();
-    }, nextMs);
-    logger.debug({ intervalMs: nextMs }, "Next enrichment scheduled");
-  }
-
   scheduleNext();
-  scheduleNextEnrichment();
   logger.info({ intervalMs }, "Sync scheduler started");
 
   return {
     async stop() {
       aborted = true;
       if (timer) clearTimeout(timer);
-      if (enrichmentTimer) clearTimeout(enrichmentTimer);
       logger.info("Sync scheduler stopped");
     },
   };

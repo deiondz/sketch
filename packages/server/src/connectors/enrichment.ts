@@ -263,6 +263,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
       "embedding_next_retry_at",
       "summary_attempts",
       "summary_next_retry_at",
+      "synced_at",
     ])
     .where("is_archived", "=", 0);
 
@@ -454,6 +455,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
         .set({ embedding_status: "processing" })
         .where("id", "=", file.id)
         .where("embedding_status", "in", claimableStatuses)
+        .where("synced_at", "=", file.synced_at)
         .executeTakeFirst();
       if (claimResult.numUpdatedRows === BigInt(0)) {
         result.filesSkipped++;

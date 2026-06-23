@@ -78,6 +78,7 @@ describe("startSyncScheduler", () => {
   const logger = createTestLogger();
 
   afterEach(async () => {
+    vi.useRealTimers();
     if (db) {
       try {
         await db.destroy();
