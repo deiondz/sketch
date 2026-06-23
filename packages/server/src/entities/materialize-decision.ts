@@ -1,5 +1,6 @@
 import { createSubEntityRepository } from "../db/repositories/sub-entities";
 import { resolveParent } from "./materialize-commitment";
+import { resolveEffectiveAt } from "./materialize-effective-time";
 import { readJsonObject } from "./materialize-json";
 import type { IndexedFileFactRow, MaterializeDeps, MaterializeResult } from "./materialize-types";
 
@@ -11,7 +12,7 @@ export async function materializeDecision(deps: MaterializeDeps, fact: IndexedFi
 
   const parent = resolveParent(deps, decision, ["project", "person"]);
   if (!parent) return { kind: "skipped", reason: "missing_decision_parent" };
-  const effectiveAt = await resolveEffectiveAt(deps, fact, decision);
+  const effectiveAt = await resolveEffectiveAt(deps, fact, decision.decidedAt);
   if (!effectiveAt) return { kind: "skipped", reason: "missing_decision_effective_time" };
 
   const repo = createSubEntityRepository(deps.db);
@@ -37,18 +38,6 @@ export async function materializeDecision(deps: MaterializeDeps, fact: IndexedFi
     await repo.upsertSubEntityEvidence(result.subEntityId, "entity", entityId);
   }
   return { kind: "decision_materialized" };
-}
-
-async function resolveEffectiveAt(
-  deps: MaterializeDeps,
-  fact: IndexedFileFactRow,
-  decision: DecisionInput,
-): Promise<string | null> {
-  const sourceTimes = fact.indexed_file_id ? await deps.getIndexedFileSourceTime(fact.indexed_file_id) : null;
-  const value =
-    decision.decidedAt ?? sourceTimes?.source_updated_at ?? sourceTimes?.source_created_at ?? sourceTimes?.synced_at;
-  if (!value) return null;
-  return new Date(value).toISOString();
 }
 
 interface DecisionInput {
