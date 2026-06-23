@@ -12,12 +12,13 @@
 import { randomUUID } from "node:crypto";
 import type { Kysely } from "kysely";
 import { sql } from "kysely";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEntityRepository } from "../db/repositories/entities";
 import { createIndexedFileFactRepository } from "../db/repositories/indexed-file-facts";
 import type { DB } from "../db/schema";
 import { createTestDb, createTestLogger } from "../test-utils";
-import { clearEnrichmentData, matchesAsWord, runEnrichment } from "./enrichment";
+import type { EmbeddingProvider } from "./embeddings/types";
+import { clearEnrichmentData, isEnrichmentActive, matchesAsWord, runEnrichment } from "./enrichment";
 
 /** Insert the minimum rows needed to have an indexed file ready for enrichment. */
 async function seedFile(db: Kysely<DB>, fileId: string, content: string): Promise<void> {
@@ -344,6 +345,57 @@ describe("runEnrichment — claim semantics", () => {
     expect(result.stoppedReason).toBe("time_budget");
     expect(statuses.filter((row) => row.embedding_status === "done")).toHaveLength(1);
     expect(statuses.filter((row) => row.embedding_status === "pending")).toHaveLength(1);
+  });
+
+  it("tracks overlapping enrichment runs until all have finished", async () => {
+    const firstId = randomUUID();
+    const secondId = randomUUID();
+    await seedFile(db, firstId, "some content here");
+    await seedFile(db, secondId, "some other content here");
+    await setStatus(firstId, "pending");
+    await setStatus(secondId, "pending");
+
+    const embedResolves: Array<() => void> = [];
+    const embeddingProvider: EmbeddingProvider = {
+      name: "blocking-test",
+      dimensions: 1,
+      supportsImages: false,
+      embedTexts: async (texts) =>
+        new Promise((resolve) => {
+          embedResolves.push(() => resolve(texts.map(() => [1])));
+        }),
+    };
+    let firstDone = false;
+    let secondDone = false;
+
+    const firstRun = runEnrichment({
+      db,
+      logger: createTestLogger(),
+      embeddingProvider,
+      fileIds: [firstId],
+    }).finally(() => {
+      firstDone = true;
+    });
+    const secondRun = runEnrichment({
+      db,
+      logger: createTestLogger(),
+      embeddingProvider,
+      fileIds: [secondId],
+    }).finally(() => {
+      secondDone = true;
+    });
+
+    await vi.waitFor(() => expect(embedResolves).toHaveLength(2));
+    expect(isEnrichmentActive()).toBe(true);
+
+    embedResolves[0]();
+    await vi.waitFor(() => expect(firstDone).toBe(true));
+    expect(secondDone).toBe(false);
+    expect(isEnrichmentActive()).toBe(true);
+
+    embedResolves[1]();
+    await Promise.all([firstRun, secondRun]);
+    expect(isEnrichmentActive()).toBe(false);
   });
 
   it("explicit fileIds rerun DOES claim a file in `done` (manual override)", async () => {

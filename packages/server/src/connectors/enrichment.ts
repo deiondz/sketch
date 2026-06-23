@@ -49,9 +49,9 @@ const ENRICHMENT_BACKOFF_MS = [
   24 * 60 * 60 * 1000,
 ] as const;
 
-let enrichmentActive = false;
+let activeEnrichmentRuns = 0;
 export function isEnrichmentActive(): boolean {
-  return enrichmentActive;
+  return activeEnrichmentRuns > 0;
 }
 
 type DeterministicEntity = {
@@ -180,11 +180,11 @@ export interface EnrichmentResult {
  * Run enrichment for pending files, or specific files if fileIds is set.
  */
 export async function runEnrichment(deps: EnrichmentDeps): Promise<EnrichmentResult> {
-  enrichmentActive = true;
+  activeEnrichmentRuns++;
   try {
     return await runEnrichmentInner(deps);
   } finally {
-    enrichmentActive = false;
+    activeEnrichmentRuns--;
   }
 }
 

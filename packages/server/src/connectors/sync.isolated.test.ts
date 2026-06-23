@@ -26,6 +26,7 @@ const TEST_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
 // Stub the heavy enrichment/sync work to keep tests fast
 vi.mock("./enrichment", () => ({
   runEnrichment: vi.fn().mockResolvedValue({ filesProcessed: 0, filesSkipped: 0, filesFailed: 0, errors: [] }),
+  isEnrichmentActive: vi.fn(() => false),
   clearEnrichmentData: vi.fn(),
 }));
 
@@ -199,6 +200,34 @@ describe("recoverStaleEnrichments", () => {
       .selectFrom("indexed_files")
       .select("embedding_status")
       .where("id", "=", "file-fresh")
+      .executeTakeFirst();
+    expect(row?.embedding_status).toBe("processing");
+  });
+
+  it("does not recover processing files while enrichment is active", async () => {
+    db = await createTestDb();
+    const { isEnrichmentActive } = await import("./enrichment");
+    vi.mocked(isEnrichmentActive).mockReturnValueOnce(true);
+    await db
+      .insertInto("connector_configs")
+      .values({
+        id: "connector-recover",
+        connector_type: "google_drive",
+        auth_type: "oauth",
+        credentials: "{}",
+        created_by: "admin",
+      })
+      .execute();
+
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await insertFile(db, "file-active", { embeddingStatus: "processing", syncedAt: twoHoursAgo });
+
+    await recoverStaleEnrichments(db, logger);
+
+    const row = await db
+      .selectFrom("indexed_files")
+      .select("embedding_status")
+      .where("id", "=", "file-active")
       .executeTakeFirst();
     expect(row?.embedding_status).toBe("processing");
   });

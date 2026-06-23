@@ -24,6 +24,7 @@ import { isEmailSyncedItem, persistEnvelopeMetadata, recordSuppressedEmailRecord
 import {
   SCHEDULED_ENRICHMENT_MAX_FILES_PER_RUN,
   SCHEDULED_ENRICHMENT_TIME_BUDGET_MS,
+  isEnrichmentActive,
   runEnrichment,
 } from "./enrichment";
 import {
@@ -686,6 +687,11 @@ async function recoverStaleSyncs(
  * Threshold: 1 hour — enrichment runs should complete well within that.
  */
 export async function recoverStaleEnrichments(db: Kysely<DB>, logger: Logger): Promise<void> {
+  if (isEnrichmentActive()) {
+    logger.debug("Skipping stale enrichment recovery while enrichment is active");
+    return;
+  }
+
   const staleThreshold = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 
   const stale = await db
