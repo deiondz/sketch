@@ -109,6 +109,7 @@ import * as m106 from "./migrations/106-tasks-owner";
 import * as m107 from "./migrations/107-sub-entities";
 import * as m108 from "./migrations/108-tasks-assignee-name";
 import * as m109 from "./migrations/109-milestone-series-and-value-signature";
+import * as m110 from "./migrations/110-work-cycles";
 import type { DB } from "./schema";
 
 export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean }): Promise<void> {
@@ -222,6 +223,7 @@ export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean 
           "107-sub-entities": m107,
           "108-tasks-assignee-name": m108,
           "109-milestone-series-and-value-signature": m109,
+          "110-work-cycles": m110,
         };
       },
     },
