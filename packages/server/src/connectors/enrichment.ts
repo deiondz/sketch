@@ -31,8 +31,10 @@ import { buildParticipantBlock } from "./participant-block";
 import { smartEnrichFile } from "./smart-enrichment";
 import { extractDatesFromText } from "./tagging";
 
-/** Max files to enrich per run. Set high — enrichment is now deterministic (no LLM costs). */
+/** Max files to enrich for explicit/manual runs. */
 export const MAX_FILES_PER_RUN = 5000;
+export const SCHEDULED_ENRICHMENT_MAX_FILES_PER_RUN = 50;
+export const SCHEDULED_ENRICHMENT_TIME_BUDGET_MS = 5 * 60 * 1000;
 
 /** Minimum entity name length for substring matching (avoids false positives). */
 const MIN_ENTITY_NAME_LENGTH = 3;
@@ -161,6 +163,9 @@ export interface EnrichmentDeps {
    * the per-file "Enrich File" debug endpoint; never set in bulk runs.
    */
   debugDumpDir?: string;
+  maxFilesPerRun?: number;
+  timeBudgetMs?: number;
+  now?: () => number;
 }
 
 export interface EnrichmentResult {
@@ -168,6 +173,7 @@ export interface EnrichmentResult {
   filesSkipped: number;
   filesFailed: number;
   errors: Array<{ fileId: string; error: string }>;
+  stoppedReason?: "time_budget" | "file_limit" | "cancelled";
 }
 
 /**
@@ -184,6 +190,10 @@ export async function runEnrichment(deps: EnrichmentDeps): Promise<EnrichmentRes
 
 async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResult> {
   const { db, logger } = deps;
+  const nowMs = deps.now ?? Date.now;
+  const startedAtMs = nowMs();
+  const maxFilesPerRun = deps.maxFilesPerRun ?? MAX_FILES_PER_RUN;
+  const timeBudgetMs = deps.timeBudgetMs;
   const result: EnrichmentResult = {
     filesProcessed: 0,
     filesSkipped: 0,
@@ -280,7 +290,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
   const pendingFiles = await query
     .orderBy("source_created_at", "asc")
     .orderBy("id", "asc")
-    .limit(MAX_FILES_PER_RUN)
+    .limit(maxFilesPerRun)
     .execute();
 
   if (pendingFiles.length === 0) {
@@ -292,7 +302,23 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
   deps.onProgress?.({ phase: "enrich", completed: 0, total: pendingFiles.length });
 
   for (let idx = 0; idx < pendingFiles.length; idx++) {
-    if (deps.shouldCancel?.()) throw new Error("Re-enrich stopped");
+    if (deps.shouldCancel?.()) {
+      result.stoppedReason = "cancelled";
+      throw new Error("Re-enrich stopped");
+    }
+    if (timeBudgetMs !== undefined && nowMs() - startedAtMs >= timeBudgetMs) {
+      result.stoppedReason = "time_budget";
+      logger.info(
+        {
+          processed: result.filesProcessed,
+          skipped: result.filesSkipped,
+          failed: result.filesFailed,
+          budgetMs: timeBudgetMs,
+        },
+        "Enrichment run stopped at time budget",
+      );
+      break;
+    }
     const file = pendingFiles[idx];
     const fileStart = Date.now();
     try {
@@ -482,11 +508,16 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
     }
   }
 
+  if (!result.stoppedReason && pendingFiles.length >= maxFilesPerRun) {
+    result.stoppedReason = "file_limit";
+  }
+
   logger.info(
     {
       processed: result.filesProcessed,
       skipped: result.filesSkipped,
       failed: result.filesFailed,
+      stoppedReason: result.stoppedReason,
     },
     "Enrichment run complete",
   );

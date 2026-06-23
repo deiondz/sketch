@@ -297,6 +297,55 @@ describe("runEnrichment — claim semantics", () => {
     expect(await getStatus(fileId)).toBe("done");
   });
 
+  it("respects maxFilesPerRun and leaves the rest pending", async () => {
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    for (const id of ids) {
+      await seedFile(db, id, "some content here");
+      await setStatus(id, "pending");
+    }
+
+    const result = await runEnrichment({ db, logger: createTestLogger(), embeddingProvider: null, maxFilesPerRun: 2 });
+
+    const statuses = await db
+      .selectFrom("indexed_files")
+      .select(["id", "embedding_status"])
+      .where("id", "in", ids)
+      .execute();
+    const doneCount = statuses.filter((row) => row.embedding_status === "done").length;
+    const pendingCount = statuses.filter((row) => row.embedding_status === "pending").length;
+    expect(result.filesProcessed).toBe(2);
+    expect(result.stoppedReason).toBe("file_limit");
+    expect(doneCount).toBe(2);
+    expect(pendingCount).toBe(1);
+  });
+
+  it("stops before claiming another file when the time budget is exhausted", async () => {
+    const ids = [randomUUID(), randomUUID()];
+    for (const id of ids) {
+      await seedFile(db, id, "some content here");
+      await setStatus(id, "pending");
+    }
+    let now = 0;
+    const result = await runEnrichment({
+      db,
+      logger: createTestLogger(),
+      embeddingProvider: null,
+      maxFilesPerRun: 2,
+      timeBudgetMs: 2,
+      now: () => now++,
+    });
+
+    const statuses = await db
+      .selectFrom("indexed_files")
+      .select(["id", "embedding_status"])
+      .where("id", "in", ids)
+      .execute();
+    expect(result.filesProcessed).toBe(1);
+    expect(result.stoppedReason).toBe("time_budget");
+    expect(statuses.filter((row) => row.embedding_status === "done")).toHaveLength(1);
+    expect(statuses.filter((row) => row.embedding_status === "pending")).toHaveLength(1);
+  });
+
   it("explicit fileIds rerun DOES claim a file in `done` (manual override)", async () => {
     const fileId = randomUUID();
     await seedFile(db, fileId, "some content here");

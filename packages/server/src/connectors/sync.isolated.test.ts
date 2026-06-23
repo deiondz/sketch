@@ -595,6 +595,15 @@ describe("runAllSyncs (Fix A + Fix C)", () => {
     expect(row.sync_status).toBe("error");
     expect(row.error_message).toMatch(/auto-recovered/);
   });
+
+  it("does not run enrichment inline, so ingestion can return without waiting on backlog processing", async () => {
+    db = await createTestDb();
+    const { runEnrichment } = await import("./enrichment");
+
+    await runAllSyncs(db, logger);
+
+    expect(runEnrichment).not.toHaveBeenCalled();
+  });
 });
 
 describe("buildOrgContext (via startSyncScheduler enrichment)", () => {
