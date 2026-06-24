@@ -18,7 +18,7 @@ import { createTestPgDb, getSharedPgDb } from "../../test-utils";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
 
-const EXPECTED_MIGRATION_COUNT = 107;
+const EXPECTED_MIGRATION_COUNT = 109;
 
 describe("runMigrations on Postgres — full sequence", () => {
   let db!: Kysely<DB>;
@@ -133,13 +133,15 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[97]).toBe("102-entity-creation-suppressions");
     expect(names[98]).toBe("103-daily-briefs");
     expect(names[99]).toBe("104-daily-brief-item-metadata");
-    expect(names[100]).toBe("105-tasks");
-    expect(names[101]).toBe("106-tasks-owner");
-    expect(names[102]).toBe("107-sub-entities");
-    expect(names[103]).toBe("108-tasks-assignee-name");
-    expect(names[104]).toBe("109-milestone-series-and-value-signature");
-    expect(names[105]).toBe("110-work-cycles");
-    expect(names[106]).toBe("111-work-cycles-connector");
+    expect(names[100]).toBe("105-normalize-indexed-file-source-timestamps");
+    expect(names[101]).toBe("106-agents");
+    expect(names[102]).toBe("107-tasks");
+    expect(names[103]).toBe("108-tasks-owner");
+    expect(names[104]).toBe("109-sub-entities");
+    expect(names[105]).toBe("110-tasks-assignee-name");
+    expect(names[106]).toBe("111-milestone-series-and-value-signature");
+    expect(names[107]).toBe("112-work-cycles");
+    expect(names[108]).toBe("113-work-cycles-connector");
   });
 
   it("creates the task assignee_name column", async () => {
@@ -707,13 +709,21 @@ describe("runMigrations on Postgres — full sequence", () => {
     }
   });
 
-  it("creates daily brief tables", async () => {
-    for (const table of ["daily_briefs", "daily_brief_items", "daily_brief_configs"]) {
+  it("creates generic agent tables and retires the daily brief tables", async () => {
+    for (const table of ["agent_outputs", "agent_output_items", "agent_user_configs"]) {
       const result = await sql<{ table_name: string }>`
         SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_name = ${sql.lit(table)}
       `.execute(db);
       expect(result.rows).toHaveLength(1);
+    }
+
+    for (const table of ["daily_briefs", "daily_brief_items", "daily_brief_configs"]) {
+      const result = await sql<{ table_name: string }>`
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = ${sql.lit(table)}
+      `.execute(db);
+      expect(result.rows).toHaveLength(0);
     }
   });
 

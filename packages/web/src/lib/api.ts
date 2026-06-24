@@ -13,6 +13,7 @@ import type {
   LlmProvider,
   McpServerRecord,
   PageInfo,
+  WebChatIntegrationConnectionData,
 } from "@sketch/shared";
 
 export type WorkspaceScope = "personal" | "org";
@@ -967,11 +968,113 @@ export interface DailyBriefResponse {
   running: boolean;
   briefDate: string;
   timezone: string;
+  /** Section keys currently enabled in the user's config. Disabled sections are hidden on Home. */
+  enabledSections?: string[];
+}
+
+export interface AgentSummary {
+  key: string;
+  title: string;
+  tagline: string;
+  description: string;
+  category: string;
+  version: string;
+  enabled: boolean;
+  scheduleHour: number;
+  scheduleMinute: number;
+}
+
+export interface AgentSectionConfig {
+  key: string;
+  title: string;
+  enabled: boolean;
+}
+
+export interface AgentConfig {
+  agentKey: string;
+  title: string;
+  tagline: string;
+  description: string;
+  enabled: boolean;
+  scheduleHour: number;
+  scheduleMinute: number;
+  timezone: string | null;
+  maxItemsPerSection: number;
+  itemsPerSectionRange: { min: number; max: number };
+  focus: string | null;
+  sections: AgentSectionConfig[];
+}
+
+/** Generic output item for any prebuilt agent. `sectionKey` is whatever the agent defines. */
+export interface AgentOutputItem {
+  id: string;
+  sectionKey: string;
+  title: string;
+  summary: string;
+  priority: "high" | "medium" | "low";
+  label: string;
+  displayRef: string | null;
+  actionType: string | null;
+  actionLabel: string | null;
+  actionPrompt: string | null;
+  sourceUrl: string | null;
+  knowledgeRefs: DailyBriefKnowledgeRefs;
+  sortOrder: number;
+}
+
+export interface AgentOutput {
+  id: string;
+  agentKey: string;
+  userId: string;
+  outputDate: string;
+  timezone: string;
+  status: string;
+  generatedAt: string | null;
+  masthead: {
+    title: string;
+    summary: string;
+    generatedFor?: string;
+  } | null;
+  sections: Record<string, AgentOutputItem[]>;
+}
+
+export interface AgentDetailResponse {
+  agent: AgentConfig;
+  output: AgentOutput | null;
+  running: boolean;
+  outputDate: string;
+  timezone: string;
+}
+
+export interface AgentConfigPatch {
+  enabled?: boolean;
+  scheduleHour?: number;
+  scheduleMinute?: number;
+  maxItemsPerSection?: number;
+  sections?: Record<string, boolean>;
+  focus?: string | null;
 }
 
 export type WebChatMessagePart =
   | { type: "text"; text: string }
-  | { type: "data-progress"; id: string; data: { lines: string[] } }
+  | {
+      type: "data-progress";
+      id: string;
+      data: {
+        lines?: string[];
+        items?: Array<{
+          id?: string;
+          kind: string;
+          label: string;
+          detail?: string;
+          toolName?: string;
+          icon?: {
+            type: "tool" | "skill" | "canvas" | "generic";
+            name?: string;
+          };
+        }>;
+      };
+    }
   | {
       type: "data-file";
       id: string;
@@ -981,6 +1084,11 @@ export type WebChatMessagePart =
         mediaType: string;
         sizeBytes?: number;
       };
+    }
+  | {
+      type: "data-integration-connection";
+      id: string;
+      data: WebChatIntegrationConnectionData;
     };
 
 export interface WebChatStoredMessage {
@@ -1011,6 +1119,12 @@ export interface WebChatUploadedAttachment {
   sizeBytes: number;
 }
 
+export type WebChatToolProgress = "off" | "friendly" | "technical";
+
+export interface WebChatProgressSettings {
+  toolProgress: WebChatToolProgress;
+}
+
 export const api = {
   dailyBriefs: {
     latest(opts?: { date?: string }) {
@@ -1029,7 +1143,36 @@ export const api = {
       });
     },
   },
+  agents: {
+    list() {
+      return request<{ agents: AgentSummary[] }>("/api/agents");
+    },
+    get(agentKey: string) {
+      return request<AgentDetailResponse>(`/api/agents/${agentKey}`);
+    },
+    updateConfig(agentKey: string, patch: AgentConfigPatch) {
+      return request<{ agent: AgentConfig }>(`/api/agents/${agentKey}/config`, {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+    },
+    run(agentKey: string) {
+      return request<{ generation: { id: string; status: string; outputDate: string } | null }>(
+        `/api/agents/${agentKey}/runs`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+    },
+  },
   webChat: {
+    progressSettings() {
+      return request<WebChatProgressSettings>("/api/web-chat/progress-settings");
+    },
+    updateProgressSettings(toolProgress: WebChatToolProgress) {
+      return request<WebChatProgressSettings>("/api/web-chat/progress-settings", {
+        method: "PATCH",
+        body: JSON.stringify({ toolProgress }),
+      });
+    },
     messages(conversationId = "default") {
       return request<WebChatMessagesResponse>(
         `/api/web-chat/messages?conversationId=${encodeURIComponent(conversationId)}`,
@@ -1042,6 +1185,12 @@ export const api = {
       return request<{ success: boolean }>(`/api/web-chat/conversations/${encodeURIComponent(conversationId)}`, {
         method: "DELETE",
       });
+    },
+    interrupt(conversationId: string) {
+      return request<{ success: boolean; interrupted: boolean }>(
+        `/api/web-chat/conversations/${encodeURIComponent(conversationId)}/interruptions`,
+        { method: "POST" },
+      );
     },
     transcribe(audioBlob: Blob, filename = "recording.webm") {
       const form = new FormData();

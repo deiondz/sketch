@@ -104,13 +104,15 @@ import * as m101 from "./migrations/101-entity-project-member-overrides";
 import * as m102 from "./migrations/102-entity-creation-suppressions";
 import * as m103 from "./migrations/103-daily-briefs";
 import * as m104 from "./migrations/104-daily-brief-item-metadata";
-import * as m105 from "./migrations/105-tasks";
-import * as m106 from "./migrations/106-tasks-owner";
-import * as m107 from "./migrations/107-sub-entities";
-import * as m108 from "./migrations/108-tasks-assignee-name";
-import * as m109 from "./migrations/109-milestone-series-and-value-signature";
-import * as m110 from "./migrations/110-work-cycles";
-import * as m111 from "./migrations/111-work-cycles-connector";
+import * as m105 from "./migrations/105-normalize-indexed-file-source-timestamps";
+import * as m106 from "./migrations/106-agents";
+import * as m107 from "./migrations/107-tasks";
+import * as m108 from "./migrations/108-tasks-owner";
+import * as m109 from "./migrations/109-sub-entities";
+import * as m110 from "./migrations/110-tasks-assignee-name";
+import * as m111 from "./migrations/111-milestone-series-and-value-signature";
+import * as m112 from "./migrations/112-work-cycles";
+import * as m113 from "./migrations/113-work-cycles-connector";
 import type { DB } from "./schema";
 
 export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean }): Promise<void> {
@@ -219,13 +221,15 @@ export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean 
           "102-entity-creation-suppressions": m102,
           "103-daily-briefs": m103,
           "104-daily-brief-item-metadata": m104,
-          "105-tasks": m105,
-          "106-tasks-owner": m106,
-          "107-sub-entities": m107,
-          "108-tasks-assignee-name": m108,
-          "109-milestone-series-and-value-signature": m109,
-          "110-work-cycles": m110,
-          "111-work-cycles-connector": m111,
+          "105-normalize-indexed-file-source-timestamps": m105,
+          "106-agents": m106,
+          "107-tasks": m107,
+          "108-tasks-owner": m108,
+          "109-sub-entities": m109,
+          "110-tasks-assignee-name": m110,
+          "111-milestone-series-and-value-signature": m111,
+          "112-work-cycles": m112,
+          "113-work-cycles-connector": m113,
         };
       },
     },

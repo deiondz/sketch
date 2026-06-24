@@ -3,9 +3,9 @@ import { type Kysely, type Selectable, sql } from "kysely";
 import { normalizeName } from "../../connectors/name-normalize";
 import { fileAccessFilterSql } from "../../connectors/search";
 import type { DB, TasksTable } from "../schema";
+import type { AgentKnowledgeRefs, AgentOutputItemInput } from "./agent-outputs";
 import type { FileViewer } from "./connectors";
 import { fileVisibilityPredicate } from "./connectors";
-import type { DailyBriefItemInput, DailyBriefKnowledgeRefs, DailyBriefTodoLabel } from "./daily-briefs";
 import { whereLiveEntity } from "./entities";
 
 export const TEST_ACCOUNT_ENTITY_ID = "24d4ef8a-47eb-4510-a951-7d9bae036786";
@@ -41,8 +41,8 @@ export interface TaskListOptions {
 
 export interface PromoteBriefTaskInput {
   userId: string;
-  todo: DailyBriefItemInput;
-  knowledgeRefs: DailyBriefKnowledgeRefs;
+  todo: AgentOutputItemInput;
+  knowledgeRefs: AgentKnowledgeRefs;
 }
 
 export type PromoteBriefTaskResult =
@@ -356,7 +356,7 @@ async function upsertBriefTask(
     userId: string;
     parentEntityId: string | null;
     parentKey: string;
-    todo: DailyBriefItemInput;
+    todo: AgentOutputItemInput;
     normalizedTitle: string;
   },
 ): Promise<{ taskId: string; created: boolean }> {
@@ -370,7 +370,7 @@ async function upsertBriefTask(
     .where("source", "=", "brief")
     .where("source_task_id", "=", sourceTaskId)
     .executeTakeFirst();
-  const status = briefStatusFromLabel(input.todo.label as DailyBriefTodoLabel);
+  const status = briefStatusFromLabel(input.todo.label);
   const statusChanged = existing ? existing.status !== status : true;
   const completedAt =
     status === "done" ? (existing?.status === "done" && existing.completed_at ? existing.completed_at : now) : null;
@@ -435,7 +435,7 @@ async function resolveBriefTaskParent(db: Kysely<DB>, entityIds: string[]) {
   return id ? { id } : null;
 }
 
-async function promoteBriefTaskEvidence(db: Kysely<DB>, taskId: string, refs: DailyBriefKnowledgeRefs): Promise<void> {
+async function promoteBriefTaskEvidence(db: Kysely<DB>, taskId: string, refs: AgentKnowledgeRefs): Promise<void> {
   const edges = [
     ...refs.fileIds.map((refId) => ({ kind: "file", refId })),
     ...refs.entityIds.map((refId) => ({ kind: "entity", refId })),

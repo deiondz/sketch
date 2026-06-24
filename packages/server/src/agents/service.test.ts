@@ -1,19 +1,20 @@
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RunAgentParams, RunAgentResult } from "../agent/runner";
-import { type DailyBriefItemInput, createDailyBriefRepository } from "../db/repositories/daily-briefs";
+import { type AgentOutputItemInput, createAgentOutputRepository } from "../db/repositories/agent-outputs";
 import { createSettingsRepository } from "../db/repositories/settings";
 import { createTaskRepository } from "../db/repositories/tasks";
 import { createUserRepository } from "../db/repositories/users";
 import type { DB } from "../db/schema";
 import type { QueueManager } from "../queue";
 import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
-import { DailyBriefService } from "./service";
+import { DAILY_BRIEF_AGENT_KEY, DAILY_BRIEF_AGENT_VERSION } from "./definitions/daily-brief";
+import { AgentRunService } from "./service";
 
-const BRIEF_DATE = "2026-06-15";
-const NEXT_BRIEF_DATE = "2026-06-16";
+const OUTPUT_DATE = "2026-06-15";
+const PREVIOUS_DATE = "2026-06-14";
 
-describe("DailyBriefService durable brief tasks", () => {
+describe("Daily Brief durable-task hooks", () => {
   let db: Kysely<DB>;
 
   beforeEach(async () => {
@@ -24,74 +25,69 @@ describe("DailyBriefService durable brief tasks", () => {
     await db.destroy();
   });
 
-  it("suppresses done durable tasks and scrubs completed prior todos only with the flag on", async () => {
+  it("with the flag on, surfaces open durable tasks, scrubs completed prior todos, and promotes emitted todos", async () => {
     const users = createUserRepository(db);
     const user = await users.create({ name: "Daily Brief User", email: "brief-owner@example.com" });
     await seedIndexedFile(db, "brief-file-1", user.id);
-    await seedCompletedBrief(db, user.id, BRIEF_DATE);
-    await seedCompletedBrief(db, user.id, "2026-06-14");
+    await seedCompletedOutput(db, user.id, OUTPUT_DATE);
+    await seedCompletedOutput(db, user.id, PREVIOUS_DATE);
+
     const taskRepo = createTaskRepository(db);
     await taskRepo.promoteBriefTask({
       userId: user.id,
-      todo: dailyBriefItem({ title: "Open durable task", label: "todo" }),
+      todo: briefItem({ title: "Open durable task", label: "todo" }),
       knowledgeRefs: { entityIds: [], fileIds: ["brief-file-1"] },
     });
     await taskRepo.promoteBriefTask({
       userId: user.id,
-      todo: dailyBriefItem({ title: "Done durable task", label: "done" }),
+      todo: briefItem({ title: "Done durable task", label: "done" }),
       knowledgeRefs: { entityIds: [], fileIds: ["brief-file-1"] },
     });
 
-    const openDurableTasks = await taskRepo.loadOpenDurableTasksForBrief({
-      userId: user.id,
-      userEmails: ["brief-owner@example.com"],
-    });
-    await seedCompletedBrief(db, user.id, NEXT_BRIEF_DATE);
-    const flagOn = await runBriefAndCaptureContext(db, user.id, true, NEXT_BRIEF_DATE);
-    const taskCountBeforeFlagOff = await countTasks(db);
-    const flagOff = await runBriefAndCaptureContext(db, user.id, false, BRIEF_DATE, [
-      dailyBriefItem({
-        title: "Flag-off emitted todo",
-        knowledgeRefs: { entityIds: [], fileIds: ["brief-file-1"] },
-      }),
+    const before = await countTasks(db);
+    const run = await runAndCapture(db, user.id, true, OUTPUT_DATE, [
+      briefItem({ title: "Brand new follow-up", knowledgeRefs: { entityIds: [], fileIds: ["brief-file-1"] } }),
     ]);
-    const taskCountAfterFlagOff = await countTasks(db);
+    const after = await countTasks(db);
 
-    expect(openDurableTasks.map((task) => task.title)).toEqual(["Open durable task"]);
-    expect(flagOff.context).not.toHaveProperty("openDurableTasks");
-    expect(flagOff.context.sameDayPreviousBrief.items.map((item: { title: string }) => item.title)).toEqual([
-      "Completed prior todo",
-      "Open prior todo",
+    expect((run.context.openDurableTasks as Array<{ title: string }>).map((task) => task.title)).toEqual([
+      "Open durable task",
     ]);
-    expect(flagOff.context.previousDayBrief.items.map((item: { title: string }) => item.title)).toEqual([
-      "Completed prior todo",
-      "Open prior todo",
+    expect(priorTitles(run.context.sameDayPreviousOutput)).toEqual(["Open prior todo"]);
+    expect(priorTitles(run.context.previousDayOutput)).toEqual(["Open prior todo"]);
+    expect(run.instructions).toContain("openDurableTasks");
+    expect(after).toBeGreaterThan(before);
+  });
+
+  it("with the flag off, omits durable tasks, leaves prior todos intact, and promotes nothing", async () => {
+    const users = createUserRepository(db);
+    const user = await users.create({ name: "Daily Brief User", email: "brief-owner-2@example.com" });
+    await seedIndexedFile(db, "brief-file-2", user.id);
+    await seedCompletedOutput(db, user.id, OUTPUT_DATE);
+
+    const before = await countTasks(db);
+    const run = await runAndCapture(db, user.id, false, OUTPUT_DATE, [
+      briefItem({ title: "Flag-off emitted todo", knowledgeRefs: { entityIds: [], fileIds: ["brief-file-2"] } }),
     ]);
-    expect(flagOff.instructions).not.toContain("These tasks already exist with the shown status");
-    expect(taskCountAfterFlagOff).toBe(taskCountBeforeFlagOff);
-    expect(flagOn.context.openDurableTasks.map((task: { title: string }) => task.title)).toEqual(["Open durable task"]);
-    expect(flagOn.context.sameDayPreviousBrief.items.map((item: { title: string }) => item.title)).toEqual([
-      "Open prior todo",
-    ]);
-    expect(flagOn.context.previousDayBrief.items.map((item: { title: string }) => item.title)).toEqual([
-      "Open prior todo",
-    ]);
-    expect(flagOn.instructions).toContain(
-      "These tasks already exist with the shown status — render them as-is and only create todos for genuinely new work; do not duplicate an existing task.",
-    );
+    const after = await countTasks(db);
+
+    expect(run.context).not.toHaveProperty("openDurableTasks");
+    expect(priorTitles(run.context.sameDayPreviousOutput)).toEqual(["Completed prior todo", "Open prior todo"]);
+    expect(run.instructions).not.toContain("openDurableTasks");
+    expect(after).toBe(before);
   });
 });
 
-async function runBriefAndCaptureContext(
+async function runAndCapture(
   db: Kysely<DB>,
   userId: string,
   experimentalFlag: boolean,
-  briefDate: string,
-  items: DailyBriefItemInput[] = [],
-) {
-  const tasks: Array<() => Promise<void>> = [];
+  outputDate: string,
+  items: AgentOutputItemInput[],
+): Promise<{ context: Record<string, unknown>; instructions: string }> {
+  const queued: Array<() => Promise<void>> = [];
   const capturedParams: RunAgentParams[] = [];
-  const service = new DailyBriefService({
+  const service = new AgentRunService({
     db,
     config: createTestConfig({ EXPERIMENTAL_FLAG: experimentalFlag }),
     logger: createTestLogger(),
@@ -99,39 +95,38 @@ async function runBriefAndCaptureContext(
     settings: createSettingsRepository(db),
     runAgent: async (params) => {
       capturedParams.push(params);
-      if (!params.dailyBriefWriter) throw new Error("dailyBriefWriter missing");
-      await params.dailyBriefWriter.write({
-        briefDate,
+      if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
+      await params.agentOutputWriter.write({
+        outputDate,
         timezone: "UTC",
         masthead: { title: "Daily Brief", summary: "Summary" },
-        rawPayload: {
-          briefDate,
-          timezone: "UTC",
-          masthead: { title: "Daily Brief", summary: "Summary" },
-          todos: [],
-          customerUpdates: [],
-          activeProjects: [],
-        },
+        rawPayload: { outputDate, timezone: "UTC", masthead: { title: "Daily Brief", summary: "Summary" }, items: [] },
         items,
       });
       return runResult();
     },
-    queueManager: createPausedQueueManager(tasks),
+    queueManager: createPausedQueueManager(queued),
   });
 
   const row = await service.requestGenerationForUser({
+    agentKey: DAILY_BRIEF_AGENT_KEY,
     userId,
-    briefDate,
+    outputDate,
     triggerType: "manual",
   });
-  if (!row) throw new Error("Expected a running brief");
-  await tasks.at(-1)?.();
+  if (!row) throw new Error("Expected a running output");
+  await queued.at(-1)?.();
   const params = capturedParams[0];
   if (!params) throw new Error("runAgent was not called");
   return {
     context: parseRuntimeContext(params.userMessage),
     instructions: params.agentInstructions ?? "",
   };
+}
+
+function priorTitles(output: unknown): string[] {
+  const items = (output as { items?: Array<{ title: string }> } | null)?.items ?? [];
+  return items.map((item) => item.title);
 }
 
 async function countTasks(db: Kysely<DB>): Promise<number> {
@@ -152,16 +147,23 @@ function createPausedQueueManager(tasks: Array<() => Promise<void>>): QueueManag
   } as unknown as QueueManager;
 }
 
-async function seedCompletedBrief(db: Kysely<DB>, userId: string, briefDate: string): Promise<void> {
-  const repo = createDailyBriefRepository(db);
-  const running = await repo.createRunning({ userId, briefDate, timezone: "UTC", triggerType: "manual" });
-  await repo.completeBrief({
-    briefId: running.row.id,
+async function seedCompletedOutput(db: Kysely<DB>, userId: string, outputDate: string): Promise<void> {
+  const repo = createAgentOutputRepository(db);
+  const running = await repo.createRunning({
+    agentKey: DAILY_BRIEF_AGENT_KEY,
+    agentVersion: DAILY_BRIEF_AGENT_VERSION,
+    userId,
+    outputDate,
+    timezone: "UTC",
+    triggerType: "manual",
+  });
+  await repo.completeOutput({
+    outputId: running.row.id,
     masthead: { title: "Daily Brief", summary: "Summary" },
     rawPayload: {},
     items: [
-      dailyBriefItem({ title: "Completed prior todo", label: "done", sortOrder: 0 }),
-      dailyBriefItem({ title: "Open prior todo", label: "todo", sortOrder: 1 }),
+      briefItem({ title: "Completed prior todo", label: "done", sortOrder: 0 }),
+      briefItem({ title: "Open prior todo", label: "todo", sortOrder: 1 }),
     ],
   });
 }
@@ -202,7 +204,7 @@ async function seedIndexedFile(db: Kysely<DB>, id: string, userId: string): Prom
     .execute();
 }
 
-function dailyBriefItem(overrides: Partial<DailyBriefItemInput> = {}): DailyBriefItemInput {
+function briefItem(overrides: Partial<AgentOutputItemInput> = {}): AgentOutputItemInput {
   return {
     sectionKey: "todos",
     title: "Brief todo",
@@ -215,7 +217,7 @@ function dailyBriefItem(overrides: Partial<DailyBriefItemInput> = {}): DailyBrie
   };
 }
 
-function parseRuntimeContext(userMessage: string) {
+function parseRuntimeContext(userMessage: string): Record<string, unknown> {
   const marker = "Runtime context:\n";
   const index = userMessage.lastIndexOf(marker);
   if (index === -1) throw new Error("Runtime context marker not found");
