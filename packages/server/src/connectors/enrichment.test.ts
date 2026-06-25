@@ -398,6 +398,77 @@ describe("runEnrichment — claim semantics", () => {
     expect(isEnrichmentActive()).toBe(false);
   });
 
+  it("skips stale completion when the file is synced during enrichment", async () => {
+    const fileId = randomUUID();
+    await seedFile(db, fileId, "old body mentioning Acme before the sync update");
+    await setStatus(fileId, "pending");
+
+    let releaseEmbedding!: () => void;
+    let resolveEmbeddingStarted!: () => void;
+    const embeddingStarted = new Promise<void>((resolve) => {
+      resolveEmbeddingStarted = resolve;
+    });
+    const embeddingProvider: EmbeddingProvider = {
+      name: "blocking-test",
+      dimensions: 1,
+      supportsImages: false,
+      embedTexts: async (texts) => {
+        resolveEmbeddingStarted();
+        await new Promise<void>((resolve) => {
+          releaseEmbedding = resolve;
+        });
+        return texts.map(() => [1]);
+      },
+    };
+
+    const run = runEnrichment({
+      db,
+      logger: createTestLogger(),
+      embeddingProvider,
+      fileIds: [fileId],
+    });
+
+    await embeddingStarted;
+    const newerSyncedAt = new Date(Date.now() + 1000).toISOString();
+    await db
+      .updateTable("indexed_files")
+      .set({
+        content: "new body from the later sync",
+        content_hash: "new-hash",
+        synced_at: newerSyncedAt,
+        embedding_status: "pending",
+        summary_status: "pending",
+        summary: null,
+      })
+      .where("id", "=", fileId)
+      .execute();
+    await clearEnrichmentData(db, fileId);
+
+    releaseEmbedding();
+    const result = await run;
+
+    const file = await db
+      .selectFrom("indexed_files")
+      .select(["embedding_status", "summary_status", "synced_at", "content"])
+      .where("id", "=", fileId)
+      .executeTakeFirstOrThrow();
+    const chunkCount = await db
+      .selectFrom("document_chunks")
+      .select(sql<number>`count(*)`.as("n"))
+      .where("indexed_file_id", "=", fileId)
+      .executeTakeFirstOrThrow();
+
+    expect(result.filesProcessed).toBe(0);
+    expect(result.filesSkipped).toBe(1);
+    expect(file).toEqual({
+      embedding_status: "pending",
+      summary_status: "pending",
+      synced_at: newerSyncedAt,
+      content: "new body from the later sync",
+    });
+    expect(Number(chunkCount.n)).toBe(0);
+  });
+
   it("explicit fileIds rerun DOES claim a file in `done` (manual override)", async () => {
     const fileId = randomUUID();
     await seedFile(db, fileId, "some content here");

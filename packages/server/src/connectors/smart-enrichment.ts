@@ -143,6 +143,7 @@ interface SmartEnrichmentDeps {
    * "Enrich File" debug path; never set in bulk sync/reset/reenrich runs.
    */
   debugDumpDir?: string;
+  ensureFresh?: () => Promise<void>;
 }
 
 interface FileContext {
@@ -157,6 +158,12 @@ interface FileContext {
   connectorConfigId: string;
   sourceCreatedAt: string | null;
   sourceUpdatedAt: string | null;
+  syncedAt?: string;
+}
+
+function noRowsUpdated(result: { numUpdatedRows?: bigint | number }): boolean {
+  const count = result.numUpdatedRows ?? 0;
+  return typeof count === "bigint" ? count === BigInt(0) : count === 0;
 }
 
 // ── Entity Extraction ────────────────────────────────────────────────────
@@ -699,7 +706,9 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
     "smartEnrichFile: stage done",
   );
 
+  await deps.ensureFresh?.();
   await reconcileLlmExtractionFacts(deps, file, extraction);
+  await deps.ensureFresh?.();
 
   const { matched, unmatched } = await matchEntities(db, extraction.mentions);
   const allMatched = matched.map((m) => m.entity);
@@ -756,13 +765,23 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
     "smartEnrichFile: stage done",
   );
 
-  await db.updateTable("indexed_files").set({ summary, summary_status: "done" }).where("id", "=", file.id).execute();
+  await deps.ensureFresh?.();
+  let summaryUpdate = db
+    .updateTable("indexed_files")
+    .set({ summary, summary_status: "done" })
+    .where("id", "=", file.id);
+  if (file.syncedAt) summaryUpdate = summaryUpdate.where("synced_at", "=", file.syncedAt);
+  const summaryUpdateResult = await summaryUpdate.executeTakeFirst();
+  if (file.syncedAt && noRowsUpdated(summaryUpdateResult)) {
+    if (deps.ensureFresh) await deps.ensureFresh();
+    throw new Error(`Stale smart enrichment result for file ${file.id}`);
+  }
 
-  // Embed summary into file_embeddings
   if (embeddingProvider && summary) {
     try {
       const [embedding] = await embeddingProvider.embedTexts([summary]);
       if (embedding) {
+        await deps.ensureFresh?.();
         const isPostgres = isPg(db);
         if (isPostgres) {
           await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
@@ -806,6 +825,7 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
 
     metadata.learned_facts = [...existingFacts, ...newFacts];
 
+    await deps.ensureFresh?.();
     await entityRepo.updateEntity(entityId, { metadata: JSON.stringify(metadata) });
 
     logger.debug({ entityId, newFactCount: facts.length }, "Updated entity definition");
@@ -876,6 +896,7 @@ async function reconcileLlmExtractionFacts(
       },
     };
     emittedMentionKeys.push(buildIndexedFileFactKey(input));
+    await deps.ensureFresh?.();
     await factRepo.upsertFact(input);
     await yieldToEventLoop();
   }
@@ -890,10 +911,12 @@ async function reconcileLlmExtractionFacts(
     });
     if (!input) continue;
     emittedRelationKeys.push(buildIndexedFileFactKey(input));
+    await deps.ensureFresh?.();
     await factRepo.upsertFact(input);
     await yieldToEventLoop();
   }
 
+  await deps.ensureFresh?.();
   const mentionReconcile = await factRepo.reconcileStaleFacts(
     { kind: "file", indexedFileId: file.id, source: "llm_extraction", factType: "llm_extracted" },
     new Set(emittedMentionKeys),
@@ -908,6 +931,7 @@ async function reconcileLlmExtractionFacts(
   ]);
   await cleanupEmptyRelationships(db);
 
+  await deps.ensureFresh?.();
   await db
     .deleteFrom("entity_mentions")
     .where("indexed_file_id", "=", file.id)
@@ -915,6 +939,7 @@ async function reconcileLlmExtractionFacts(
     .where("confidence", "!=", "EXTRACTED")
     .execute();
 
+  await deps.ensureFresh?.();
   await materializeUnmaterializedFacts(db, deps.logger);
 }
 

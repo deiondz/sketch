@@ -54,6 +54,13 @@ export function isEnrichmentActive(): boolean {
   return activeEnrichmentRuns > 0;
 }
 
+class StaleEnrichmentError extends Error {
+  constructor(readonly fileId: string) {
+    super(`Stale enrichment result for file ${fileId}`);
+    this.name = "StaleEnrichmentError";
+  }
+}
+
 type DeterministicEntity = {
   id: string;
   name: string;
@@ -85,30 +92,76 @@ function nextRetryAt(attempts: number): string {
   return new Date(Date.now() + ENRICHMENT_BACKOFF_MS[index]).toISOString();
 }
 
-async function markSummaryFailure(db: Kysely<DB>, fileId: string, currentAttempts: number): Promise<void> {
+function noRowsUpdated(result: { numUpdatedRows?: bigint | number }): boolean {
+  const count = result.numUpdatedRows ?? 0;
+  return typeof count === "bigint" ? count === BigInt(0) : count === 0;
+}
+
+function assertFreshUpdate(result: { numUpdatedRows?: bigint | number }, fileId: string): void {
+  if (noRowsUpdated(result)) throw new StaleEnrichmentError(fileId);
+}
+
+async function ensureFileFresh(db: Kysely<DB>, fileId: string, syncedAt: string): Promise<void> {
+  const row = await db.selectFrom("indexed_files").select("synced_at").where("id", "=", fileId).executeTakeFirst();
+  if (row?.synced_at !== syncedAt) throw new StaleEnrichmentError(fileId);
+}
+
+async function withFreshFileWriteLock<T>(
+  db: Kysely<DB>,
+  fileId: string,
+  syncedAt: string,
+  write: (trx: Kysely<DB>) => Promise<T>,
+): Promise<T> {
+  return db.transaction().execute(async (trx) => {
+    const lockResult = await trx
+      .updateTable("indexed_files")
+      .set({ embedding_status: sql<string>`embedding_status` })
+      .where("id", "=", fileId)
+      .where("synced_at", "=", syncedAt)
+      .executeTakeFirst();
+    assertFreshUpdate(lockResult, fileId);
+    return write(trx);
+  });
+}
+
+async function markSummaryFailure(
+  db: Kysely<DB>,
+  fileId: string,
+  currentAttempts: number,
+  syncedAt?: string,
+): Promise<void> {
   const attempts = currentAttempts + 1;
-  await db
+  let query = db
     .updateTable("indexed_files")
     .set({ summary_status: "failed", summary_attempts: attempts, summary_next_retry_at: nextRetryAt(attempts) })
-    .where("id", "=", fileId)
-    .execute();
+    .where("id", "=", fileId);
+  if (syncedAt) query = query.where("synced_at", "=", syncedAt);
+  await query.execute();
 }
 
-async function resetSummaryRetry(db: Kysely<DB>, fileId: string): Promise<void> {
-  await db
+async function resetSummaryRetry(db: Kysely<DB>, fileId: string, syncedAt?: string): Promise<void> {
+  let query = db
     .updateTable("indexed_files")
     .set({ summary_attempts: 0, summary_next_retry_at: null })
-    .where("id", "=", fileId)
-    .execute();
+    .where("id", "=", fileId);
+  if (syncedAt) query = query.where("synced_at", "=", syncedAt);
+  const result = await query.executeTakeFirst();
+  if (syncedAt) assertFreshUpdate(result, fileId);
 }
 
-async function markEmbeddingFailure(db: Kysely<DB>, fileId: string, currentAttempts: number): Promise<void> {
+async function markEmbeddingFailure(
+  db: Kysely<DB>,
+  fileId: string,
+  currentAttempts: number,
+  syncedAt?: string,
+): Promise<void> {
   const attempts = currentAttempts + 1;
-  await db
+  let query = db
     .updateTable("indexed_files")
     .set({ embedding_status: "failed", embedding_attempts: attempts, embedding_next_retry_at: nextRetryAt(attempts) })
-    .where("id", "=", fileId)
-    .execute();
+    .where("id", "=", fileId);
+  if (syncedAt) query = query.where("synced_at", "=", syncedAt);
+  await query.execute();
 }
 
 export async function loadBaselineKnownEntities(db: Kysely<DB>): Promise<KnownEntityForPrompt[]> {
@@ -368,6 +421,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                   knownEntities,
                   participantBlock,
                   debugDumpDir: deps.debugDumpDir,
+                  ensureFresh: () => ensureFileFresh(db, file.id, file.synced_at),
                 },
                 {
                   id: file.id,
@@ -381,8 +435,10 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                   connectorConfigId: file.connector_config_id,
                   sourceCreatedAt: file.source_created_at,
                   sourceUpdatedAt: file.source_updated_at,
+                  syncedAt: file.synced_at,
                 },
               );
+              await ensureFileFresh(db, file.id, file.synced_at);
               const floor = await applyEngagementFloor(
                 { db, logger },
                 {
@@ -392,11 +448,13 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                   contentHash: file.content_hash,
                 },
               );
+              await ensureFileFresh(db, file.id, file.synced_at);
               if (floor.emitted > 0) {
                 await materializeUnmaterializedFacts(db, logger);
               }
-              await resetSummaryRetry(db, file.id);
+              await resetSummaryRetry(db, file.id, file.synced_at);
             } catch (err) {
+              if (err instanceof StaleEnrichmentError) throw err;
               logger.warn(
                 {
                   err,
@@ -410,23 +468,27 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                 },
                 "Summary-only enrichment failed",
               );
-              await markSummaryFailure(db, file.id, Number(file.summary_attempts ?? 0));
+              await markSummaryFailure(db, file.id, Number(file.summary_attempts ?? 0), file.synced_at);
               result.filesFailed++;
               continue;
             }
           } else {
-            await db
+            const skippedResult = await db
               .updateTable("indexed_files")
               .set({ summary_status: "skipped", summary_attempts: 0, summary_next_retry_at: null })
               .where("id", "=", file.id)
-              .execute();
+              .where("synced_at", "=", file.synced_at)
+              .executeTakeFirst();
+            assertFreshUpdate(skippedResult, file.id);
           }
         } else {
-          await db
+          const skippedResult = await db
             .updateTable("indexed_files")
             .set({ summary_status: "skipped", summary_attempts: 0, summary_next_retry_at: null })
             .where("id", "=", file.id)
-            .execute();
+            .where("synced_at", "=", file.synced_at)
+            .executeTakeFirst();
+          assertFreshUpdate(skippedResult, file.id);
         }
         result.filesProcessed++;
         if (isEmailMessage && file.thread_id) {
@@ -467,18 +529,24 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
       } else if (file.content) {
         await enrichTextDocument(file as typeof file & { content: string }, isStructured, deps, threadContext);
       } else {
-        // No content and not an image — skip
-        await db.updateTable("indexed_files").set({ embedding_status: "skipped" }).where("id", "=", file.id).execute();
+        const skippedResult = await db
+          .updateTable("indexed_files")
+          .set({ embedding_status: "skipped" })
+          .where("id", "=", file.id)
+          .where("synced_at", "=", file.synced_at)
+          .executeTakeFirst();
+        assertFreshUpdate(skippedResult, file.id);
         result.filesSkipped++;
         continue;
       }
 
-      // Mark as done
-      await db
+      const doneResult = await db
         .updateTable("indexed_files")
         .set({ embedding_status: "done", embedding_attempts: 0, embedding_next_retry_at: null })
         .where("id", "=", file.id)
-        .execute();
+        .where("synced_at", "=", file.synced_at)
+        .executeTakeFirst();
+      assertFreshUpdate(doneResult, file.id);
 
       result.filesProcessed++;
       if (isEmailMessage && file.thread_id) {
@@ -498,12 +566,17 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
         "Enriched file",
       );
     } catch (err) {
+      if (err instanceof StaleEnrichmentError) {
+        logger.info({ fileId: file.id, fileName: file.file_name }, "Skipped stale enrichment result");
+        result.filesSkipped++;
+        continue;
+      }
       const message = err instanceof Error ? err.message : String(err);
       logger.warn({ err, fileId: file.id, fileName: file.file_name }, "Enrichment failed for file");
       result.errors.push({ fileId: file.id, error: message });
       result.filesFailed++;
 
-      await markEmbeddingFailure(db, file.id, Number(file.embedding_attempts ?? 0));
+      await markEmbeddingFailure(db, file.id, Number(file.embedding_attempts ?? 0), file.synced_at);
     } finally {
       deps.onProgress?.({ phase: "enrich", completed: idx + 1, total: pendingFiles.length });
       await yieldToEventLoop();
@@ -555,6 +628,7 @@ async function enrichTextDocument(
     source_path: string | null;
     source_created_at: string | null;
     source_updated_at: string | null;
+    synced_at: string;
     file_type: string | null;
     summary_status: string;
     summary_attempts: number;
@@ -568,40 +642,41 @@ async function enrichTextDocument(
   // For structured data (CSV/sheets), only extract timeframes + link entities — no chunking, no embedding
   if (isStructured) {
     const timeframes = extractDatesFromText(file.content);
-    await clearFileTimeframes(db, file.id);
-    await storeTimeframes(db, file.id, timeframes);
+    await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+      await clearFileTimeframes(trx, file.id);
+      await storeTimeframes(trx, file.id, timeframes);
+    });
 
-    // Deterministic entity linking on structured content
-    await linkEntitiesDeterministic(db, file.id, file.content, []);
+    await linkEntitiesDeterministic(db, file.id, file.content, [], undefined, () =>
+      ensureFileFresh(db, file.id, file.synced_at),
+    );
 
     logger.debug({ fileId: file.id, fileName: file.file_name }, "Structured file enriched (no chunking/embedding)");
     return;
   }
 
-  // 1. Chunk the content
   const chunks = chunkText(file.content);
-
-  // 2. Store chunks (batch insert)
-  await clearFileChunks(db, file.id);
-  if (chunks.length > 0) {
-    await db
-      .insertInto("document_chunks")
-      .values(
-        chunks.map((chunk) => ({
-          id: randomUUID(),
-          indexed_file_id: file.id,
-          chunk_index: chunk.index,
-          content: chunk.content,
-          token_count: chunk.tokenCount,
-        })),
-      )
-      .execute();
-  }
-
-  // 3. Deterministic timeframes
   const timeframes = extractDatesFromText(file.content);
-  await clearFileTimeframes(db, file.id);
-  await storeTimeframes(db, file.id, timeframes);
+
+  await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+    await clearFileChunks(trx, file.id);
+    if (chunks.length > 0) {
+      await trx
+        .insertInto("document_chunks")
+        .values(
+          chunks.map((chunk) => ({
+            id: randomUUID(),
+            indexed_file_id: file.id,
+            chunk_index: chunk.index,
+            content: chunk.content,
+            token_count: chunk.tokenCount,
+          })),
+        )
+        .execute();
+    }
+    await clearFileTimeframes(trx, file.id);
+    await storeTimeframes(trx, file.id, timeframes);
+  });
 
   // 4. Entity linking — AI-powered when Gemini available, deterministic fallback
   // Skip LLM calls for tiny documents (<100 words) — not enough content to extract meaningful entities/summaries
@@ -639,6 +714,7 @@ async function enrichTextDocument(
           knownEntities,
           participantBlock,
           debugDumpDir: deps.debugDumpDir,
+          ensureFresh: () => ensureFileFresh(db, file.id, file.synced_at),
         },
         {
           id: file.id,
@@ -652,8 +728,10 @@ async function enrichTextDocument(
           connectorConfigId: file.connector_config_id,
           sourceCreatedAt: file.source_created_at,
           sourceUpdatedAt: file.source_updated_at,
+          syncedAt: file.synced_at,
         },
       );
+      await ensureFileFresh(db, file.id, file.synced_at);
       const floor = await applyEngagementFloor(
         { db, logger },
         {
@@ -663,21 +741,24 @@ async function enrichTextDocument(
           contentHash: file.content_hash,
         },
       );
+      await ensureFileFresh(db, file.id, file.synced_at);
       if (floor.emitted > 0) {
         await materializeUnmaterializedFacts(db, logger);
       }
-      await resetSummaryRetry(db, file.id);
+      await resetSummaryRetry(db, file.id, file.synced_at);
       usedSmartEnrichment = true;
     } catch (err) {
+      if (err instanceof StaleEnrichmentError) throw err;
       smartEnrichmentFailed = true;
       logger.warn({ err, fileId: file.id }, "Smart enrichment failed, falling back to deterministic");
     }
   }
 
   if (!summaryAlreadyResolved && !usedSmartEnrichment) {
-    await linkEntitiesDeterministic(db, file.id, file.content, chunks);
-    // 'failed' = retryable (Gemini error), 'skipped' = intentional (no key or content too short)
-    await db
+    await linkEntitiesDeterministic(db, file.id, file.content, chunks, undefined, () =>
+      ensureFileFresh(db, file.id, file.synced_at),
+    );
+    const summaryResult = await db
       .updateTable("indexed_files")
       .set(
         smartEnrichmentFailed
@@ -689,10 +770,11 @@ async function enrichTextDocument(
           : { summary_status: "skipped", summary_attempts: 0, summary_next_retry_at: null },
       )
       .where("id", "=", file.id)
-      .execute();
+      .where("synced_at", "=", file.synced_at)
+      .executeTakeFirst();
+    assertFreshUpdate(summaryResult, file.id);
   }
 
-  // 5. Embed chunks (best-effort — entity linking still succeeds if embedding fails)
   if (embeddingProvider && chunks.length > 0) {
     const texts = chunks.map((c) => c.content);
     let embeddings: number[][];
@@ -704,30 +786,33 @@ async function enrichTextDocument(
     }
 
     try {
-      const storedChunks = await db
-        .selectFrom("document_chunks")
-        .select(["id", "chunk_index"])
-        .where("indexed_file_id", "=", file.id)
-        .orderBy("chunk_index", "asc")
-        .execute();
+      const embedded = await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+        const storedChunks = await trx
+          .selectFrom("document_chunks")
+          .select(["id", "chunk_index"])
+          .where("indexed_file_id", "=", file.id)
+          .orderBy("chunk_index", "asc")
+          .execute();
 
-      const isPostgres = isPg(db);
+        const isPostgres = isPg(trx);
 
-      const pairs = storedChunks
-        .map((chunk, i) => ({ chunk, embedding: embeddings[i] }))
-        .filter((p): p is { chunk: (typeof storedChunks)[number]; embedding: number[] } => !!p.embedding);
+        const pairs = storedChunks
+          .map((chunk, i) => ({ chunk, embedding: embeddings[i] }))
+          .filter((p): p is { chunk: (typeof storedChunks)[number]; embedding: number[] } => !!p.embedding);
 
-      await Promise.all(
-        pairs.map(({ chunk, embedding }) =>
-          isPostgres
-            ? sql`INSERT INTO chunk_embeddings (chunk_id, embedding)
-                  VALUES (${chunk.id}, ${JSON.stringify(embedding)}::vector)
-                  ON CONFLICT (chunk_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(db)
-            : sql`INSERT OR REPLACE INTO chunk_embeddings (chunk_id, embedding)
-                  VALUES (${chunk.id}, ${JSON.stringify(embedding)})`.execute(db),
-        ),
-      );
-      logger.info({ fileId: file.id, chunks: pairs.length }, "Embeddings created");
+        await Promise.all(
+          pairs.map(({ chunk, embedding }) =>
+            isPostgres
+              ? sql`INSERT INTO chunk_embeddings (chunk_id, embedding)
+                    VALUES (${chunk.id}, ${JSON.stringify(embedding)}::vector)
+                    ON CONFLICT (chunk_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(trx)
+              : sql`INSERT OR REPLACE INTO chunk_embeddings (chunk_id, embedding)
+                    VALUES (${chunk.id}, ${JSON.stringify(embedding)})`.execute(trx),
+          ),
+        );
+        return pairs.length;
+      });
+      logger.info({ fileId: file.id, chunks: embedded }, "Embeddings created");
     } catch (err) {
       logger.warn({ err, fileId: file.id }, "Embedding storage failed, entity linking still saved");
     }
@@ -745,38 +830,51 @@ async function enrichImage(
     provider_file_id: string;
     connector_config_id: string;
     source_path: string | null;
+    synced_at: string;
   },
   deps: EnrichmentDeps,
 ): Promise<void> {
   const { db, embeddingProvider, downloadImage } = deps;
 
   if (!embeddingProvider?.supportsImages || !embeddingProvider.embedImage) {
-    await db.updateTable("indexed_files").set({ embedding_status: "skipped" }).where("id", "=", file.id).execute();
+    const skippedResult = await db
+      .updateTable("indexed_files")
+      .set({ embedding_status: "skipped" })
+      .where("id", "=", file.id)
+      .where("synced_at", "=", file.synced_at)
+      .executeTakeFirst();
+    assertFreshUpdate(skippedResult, file.id);
     return;
   }
 
   if (!downloadImage) {
-    await db.updateTable("indexed_files").set({ embedding_status: "skipped" }).where("id", "=", file.id).execute();
+    const skippedResult = await db
+      .updateTable("indexed_files")
+      .set({ embedding_status: "skipped" })
+      .where("id", "=", file.id)
+      .where("synced_at", "=", file.synced_at)
+      .executeTakeFirst();
+    assertFreshUpdate(skippedResult, file.id);
     return;
   }
 
-  // Download image temporarily
+  await ensureFileFresh(db, file.id, file.synced_at);
   const { buffer, mimeType } = await downloadImage(file.provider_file_id, file.connector_config_id);
 
-  // Embed
   const embedding = await embeddingProvider.embedImage(buffer, mimeType);
 
-  // Store embedding
-  const isPostgres = isPg(db);
-  if (isPostgres) {
-    await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
-      VALUES (${file.id}, ${JSON.stringify(embedding)}::vector)
-      ON CONFLICT (indexed_file_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(db);
-  } else {
-    await sql`INSERT OR REPLACE INTO file_embeddings (indexed_file_id, embedding) VALUES (${file.id}, ${JSON.stringify(embedding)})`.execute(
-      db,
-    );
-  }
+  await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+    const isPostgres = isPg(trx);
+    if (isPostgres) {
+      await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
+        VALUES (${file.id}, ${JSON.stringify(embedding)}::vector)
+        ON CONFLICT (indexed_file_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(trx);
+    } else {
+      await sql`INSERT OR REPLACE INTO file_embeddings (indexed_file_id, embedding) VALUES (${file.id}, ${JSON.stringify(embedding)})`.execute(
+        trx,
+      );
+    }
+  });
 
   // buffer is garbage collected — nothing stored on disk
 }
@@ -863,9 +961,11 @@ async function linkEntitiesDeterministic(
   content: string,
   chunks: Chunk[],
   allEntities?: DeterministicEntity[],
+  ensureFresh?: () => Promise<void>,
 ): Promise<void> {
   const entityRepo = createEntityRepository(db);
 
+  await ensureFresh?.();
   await db
     .deleteFrom("entity_mentions")
     .where("indexed_file_id", "=", fileId)
@@ -896,10 +996,10 @@ async function linkEntitiesDeterministic(
     });
 
     if (matchedName) {
-      // Find the best chunk for context snippet
       const nameLower = matchedName.toLowerCase();
       const chunkIndex = chunks.findIndex((c) => matchesAsWord(c.content.toLowerCase(), nameLower));
 
+      await ensureFresh?.();
       await entityRepo.createMention({
         entityId: entity.id,
         indexedFileId: fileId,
