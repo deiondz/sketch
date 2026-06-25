@@ -71,6 +71,7 @@ type FileContentVersion = {
   contentHash: string | null;
   contentCategory: string;
   content: string | null;
+  sourceUpdatedAt: string | null;
 };
 
 type ContentVersionGuardable<T> = {
@@ -79,6 +80,8 @@ type ContentVersionGuardable<T> = {
   where(column: "content_hash", op: "is", value: null): T;
   where(column: "content", op: "=", value: string): T;
   where(column: "content", op: "is", value: null): T;
+  where(column: "source_updated_at", op: "=", value: string): T;
+  where(column: "source_updated_at", op: "is", value: null): T;
 };
 
 function parseStringArray(raw: string | null): string[] {
@@ -119,21 +122,34 @@ function contentVersionOf(file: {
   content_hash: string | null;
   content_category: string;
   content: string | null;
+  source_updated_at: string | null;
 }): FileContentVersion {
-  return { contentHash: file.content_hash, contentCategory: file.content_category, content: file.content };
+  return {
+    contentHash: file.content_hash,
+    contentCategory: file.content_category,
+    content: file.content,
+    sourceUpdatedAt: file.source_updated_at,
+  };
 }
 
 function contentVersionMatches(row: FileContentVersion | undefined, version: FileContentVersion): boolean {
   if (!row) return false;
   if (row.contentCategory !== version.contentCategory) return false;
   if (row.contentHash !== version.contentHash) return false;
-  return version.contentHash !== null || row.content === version.content;
+  if (version.contentHash !== null) return true;
+  if (row.content !== version.content) return false;
+  return version.content !== null || row.sourceUpdatedAt === version.sourceUpdatedAt;
 }
 
 async function ensureFileFresh(db: Kysely<DB>, fileId: string, version: FileContentVersion): Promise<void> {
   const row = await db
     .selectFrom("indexed_files")
-    .select(["content_hash as contentHash", "content_category as contentCategory", "content"])
+    .select([
+      "content_hash as contentHash",
+      "content_category as contentCategory",
+      "content",
+      "source_updated_at as sourceUpdatedAt",
+    ])
     .where("id", "=", fileId)
     .executeTakeFirst();
   if (!contentVersionMatches(row, version)) throw new StaleEnrichmentError(fileId);
@@ -143,9 +159,11 @@ function applyContentVersionWhere<T extends ContentVersionGuardable<T>>(query: T
   let guarded = query.where("content_category", "=", version.contentCategory);
   if (version.contentHash === null) {
     guarded = guarded.where("content_hash", "is", null);
-    return version.content === null
-      ? guarded.where("content", "is", null)
-      : guarded.where("content", "=", version.content);
+    if (version.content !== null) return guarded.where("content", "=", version.content);
+    guarded = guarded.where("content", "is", null);
+    return version.sourceUpdatedAt === null
+      ? guarded.where("source_updated_at", "is", null)
+      : guarded.where("source_updated_at", "=", version.sourceUpdatedAt);
   }
   return guarded.where("content_hash", "=", version.contentHash);
 }
@@ -871,6 +889,7 @@ async function enrichImage(
     provider_file_id: string;
     connector_config_id: string;
     source_path: string | null;
+    source_updated_at: string | null;
     synced_at: string;
   },
   deps: EnrichmentDeps,

@@ -57,6 +57,43 @@ async function seedFile(db: Kysely<DB>, fileId: string, content: string): Promis
     .execute();
 }
 
+async function seedImageFile(db: Kysely<DB>, fileId: string, sourceUpdatedAt: string): Promise<void> {
+  await db
+    .insertInto("connector_configs")
+    .values({
+      id: "conn-1",
+      connector_type: "google_drive",
+      auth_type: "oauth",
+      credentials: "{}",
+      created_by: "admin",
+    })
+    .onConflict((oc) => oc.doNothing())
+    .execute();
+
+  await db
+    .insertInto("indexed_files")
+    .values({
+      id: fileId,
+      connector_config_id: "conn-1",
+      provider_file_id: fileId,
+      file_name: "image.png",
+      file_type: "image",
+      content_category: "document",
+      source: "google_drive",
+      source_path: "My Drive",
+      provider_url: null,
+      content: null,
+      content_hash: null,
+      mime_type: "image/png",
+      summary: null,
+      context_note: null,
+      access_scope_id: null,
+      source_updated_at: sourceUpdatedAt,
+      synced_at: new Date().toISOString(),
+    })
+    .execute();
+}
+
 describe("clearEnrichmentData — batch DELETE via subquery", () => {
   let db: Kysely<DB>;
 
@@ -525,6 +562,67 @@ describe("runEnrichment — claim semantics", () => {
       summary_status: "skipped",
       synced_at: newerSyncedAt,
     });
+  });
+
+  it("skips stale completion when a hashless image source timestamp changes during enrichment", async () => {
+    const fileId = randomUUID();
+    const originalSourceUpdatedAt = "2026-01-01T00:00:00.000Z";
+    const newerSourceUpdatedAt = "2026-01-02T00:00:00.000Z";
+    await seedImageFile(db, fileId, originalSourceUpdatedAt);
+    await setStatus(fileId, "pending");
+
+    let releaseEmbedding!: () => void;
+    let resolveEmbeddingStarted!: () => void;
+    const embeddingStarted = new Promise<void>((resolve) => {
+      resolveEmbeddingStarted = resolve;
+    });
+    const embeddingProvider: EmbeddingProvider = {
+      name: "blocking-image-test",
+      dimensions: 1,
+      supportsImages: true,
+      embedTexts: async () => {
+        throw new Error("text embedding should not be called for image test");
+      },
+      embedImage: async () => {
+        resolveEmbeddingStarted();
+        await new Promise<void>((resolve) => {
+          releaseEmbedding = resolve;
+        });
+        return [1];
+      },
+    };
+
+    const run = runEnrichment({
+      db,
+      logger: createTestLogger(),
+      embeddingProvider,
+      fileIds: [fileId],
+      downloadImage: async () => ({ buffer: Buffer.from("image"), mimeType: "image/png" }),
+    });
+
+    await embeddingStarted;
+    await db
+      .updateTable("indexed_files")
+      .set({
+        source_updated_at: newerSourceUpdatedAt,
+        synced_at: new Date(Date.now() + 1000).toISOString(),
+        embedding_status: "pending",
+      })
+      .where("id", "=", fileId)
+      .execute();
+
+    releaseEmbedding();
+    const result = await run;
+
+    const file = await db
+      .selectFrom("indexed_files")
+      .select(["embedding_status", "source_updated_at"])
+      .where("id", "=", fileId)
+      .executeTakeFirstOrThrow();
+
+    expect(result.filesProcessed).toBe(0);
+    expect(result.filesSkipped).toBe(1);
+    expect(file).toEqual({ embedding_status: "pending", source_updated_at: newerSourceUpdatedAt });
   });
 
   it("explicit fileIds rerun DOES claim a file in `done` (manual override)", async () => {
