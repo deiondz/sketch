@@ -160,13 +160,73 @@ interface FileContext {
   sourceUpdatedAt: string | null;
 }
 
+type FileContentVersion = {
+  contentHash: string | null;
+  contentCategory: string;
+  content: string;
+  sourceUpdatedAt: string | null;
+};
+
+type ContentVersionGuardable<T> = {
+  where(column: "content_category", op: "=", value: string): T;
+  where(column: "content_hash", op: "=", value: string): T;
+  where(column: "content_hash", op: "is", value: null): T;
+  where(column: "content", op: "=", value: string): T;
+  where(column: "source_updated_at", op: "=", value: string): T;
+  where(column: "source_updated_at", op: "is", value: null): T;
+};
+
 function noRowsUpdated(result: { numUpdatedRows?: bigint | number }): boolean {
   const count = result.numUpdatedRows ?? 0;
   return typeof count === "bigint" ? count === BigInt(0) : count === 0;
 }
 
+function staleEnrichmentError(fileId: string): Error {
+  const err = new Error(`Stale smart enrichment result for file ${fileId}`);
+  err.name = "StaleEnrichmentError";
+  return err;
+}
+
+function assertFreshUpdate(result: { numUpdatedRows?: bigint | number }, fileId: string): void {
+  if (noRowsUpdated(result)) throw staleEnrichmentError(fileId);
+}
+
 function isStaleEnrichmentError(err: unknown): boolean {
   return err instanceof Error && err.name === "StaleEnrichmentError";
+}
+
+function contentVersionOf(file: FileContext): FileContentVersion {
+  return {
+    contentHash: file.contentHash,
+    contentCategory: file.contentCategory,
+    content: file.content,
+    sourceUpdatedAt: file.sourceUpdatedAt,
+  };
+}
+
+function applyContentVersionWhere<T extends ContentVersionGuardable<T>>(query: T, version: FileContentVersion): T {
+  const guarded = query.where("content_category", "=", version.contentCategory);
+  if (version.contentHash === null) {
+    return guarded.where("content_hash", "is", null).where("content", "=", version.content);
+  }
+  return guarded.where("content_hash", "=", version.contentHash);
+}
+
+async function withFreshFileWriteLock<T>(
+  db: Kysely<DB>,
+  fileId: string,
+  version: FileContentVersion,
+  write: (trx: Kysely<DB>) => Promise<T>,
+): Promise<T> {
+  return db.transaction().execute(async (trx) => {
+    const lockQuery = trx
+      .updateTable("indexed_files")
+      .set({ embedding_status: sql<string>`embedding_status` })
+      .where("id", "=", fileId);
+    const lockResult = await applyContentVersionWhere(lockQuery, version).executeTakeFirst();
+    assertFreshUpdate(lockResult, fileId);
+    return write(trx);
+  });
 }
 
 // ── Entity Extraction ────────────────────────────────────────────────────
@@ -671,6 +731,7 @@ ${truncatedContent}
 export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileContext): Promise<void> {
   const { db, logger, generator, embeddingProvider } = deps;
   const entityRepo = createEntityRepository(db);
+  const fileVersion = contentVersionOf(file);
 
   const fileMeta = {
     fileId: file.id,
@@ -769,38 +830,29 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
   );
 
   await deps.ensureFresh?.();
-  let summaryUpdate = db
-    .updateTable("indexed_files")
-    .set({ summary, summary_status: "done" })
-    .where("id", "=", file.id);
-  if (deps.ensureFresh) {
-    summaryUpdate = summaryUpdate.where("content_category", "=", file.contentCategory);
-    if (file.contentHash === null) {
-      summaryUpdate = summaryUpdate.where("content_hash", "is", null).where("content", "=", file.content);
-    } else {
-      summaryUpdate = summaryUpdate.where("content_hash", "=", file.contentHash);
-    }
-  }
+  const summaryUpdate = applyContentVersionWhere(
+    db.updateTable("indexed_files").set({ summary, summary_status: "done" }).where("id", "=", file.id),
+    fileVersion,
+  );
   const summaryUpdateResult = await summaryUpdate.executeTakeFirst();
-  if (deps.ensureFresh && noRowsUpdated(summaryUpdateResult)) {
-    await deps.ensureFresh();
-    throw new Error(`Stale smart enrichment result for file ${file.id}`);
-  }
+  assertFreshUpdate(summaryUpdateResult, file.id);
 
   if (embeddingProvider && summary) {
     try {
       const [embedding] = await embeddingProvider.embedTexts([summary]);
       if (embedding) {
         await deps.ensureFresh?.();
-        const isPostgres = isPg(db);
-        if (isPostgres) {
-          await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
-            VALUES (${file.id}, ${JSON.stringify(embedding)}::vector)
-            ON CONFLICT (indexed_file_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(db);
-        } else {
-          await sql`INSERT OR REPLACE INTO file_embeddings (indexed_file_id, embedding)
-            VALUES (${file.id}, ${JSON.stringify(embedding)})`.execute(db);
-        }
+        await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
+          const isPostgres = isPg(trx);
+          if (isPostgres) {
+            await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
+              VALUES (${file.id}, ${JSON.stringify(embedding)}::vector)
+              ON CONFLICT (indexed_file_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(trx);
+          } else {
+            await sql`INSERT OR REPLACE INTO file_embeddings (indexed_file_id, embedding)
+              VALUES (${file.id}, ${JSON.stringify(embedding)})`.execute(trx);
+          }
+        });
       }
     } catch (err) {
       if (isStaleEnrichmentError(err)) throw err;
@@ -814,9 +866,6 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
 
     const entity = await entityRepo.getEntity(entityId);
     if (!entity) continue;
-
-    const metadata = parseEntityMetadata(entity.metadata);
-    const existingFacts = metadata.learned_facts ?? [];
 
     const newFacts = facts
       .filter((f) => {
@@ -834,12 +883,18 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
       }));
     if (newFacts.length === 0) continue;
 
-    metadata.learned_facts = [...existingFacts, ...newFacts];
-
     await deps.ensureFresh?.();
-    await entityRepo.updateEntity(entityId, { metadata: JSON.stringify(metadata) });
+    const updated = await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
+      const txEntityRepo = createEntityRepository(trx);
+      const currentEntity = await txEntityRepo.getEntity(entityId);
+      if (!currentEntity) return false;
+      const currentMetadata = parseEntityMetadata(currentEntity.metadata);
+      currentMetadata.learned_facts = [...(currentMetadata.learned_facts ?? []), ...newFacts];
+      await txEntityRepo.updateEntity(entityId, { metadata: JSON.stringify(currentMetadata) });
+      return true;
+    });
 
-    logger.debug({ entityId, newFactCount: facts.length }, "Updated entity definition");
+    if (updated) logger.debug({ entityId, newFactCount: facts.length }, "Updated entity definition");
     await yieldToEventLoop();
   }
 }
