@@ -30,7 +30,7 @@ describe("startSyncScheduler overlap guard", () => {
     }
   });
 
-  it("delays scheduled sync while enrichment is active", async () => {
+  it("runs scheduled sync while enrichment is active", async () => {
     vi.useFakeTimers();
     db = await createTestDb();
 
@@ -92,13 +92,11 @@ describe("startSyncScheduler overlap guard", () => {
     try {
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
-      expect(mockConnectorSync).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(mockConnectorSync).toHaveBeenCalledTimes(1));
 
       releaseEmbedding?.();
       await vi.advanceTimersByTimeAsync(0);
       await activeRun;
-      await vi.advanceTimersByTimeAsync(5000);
-      await vi.waitFor(() => expect(mockConnectorSync).toHaveBeenCalledTimes(1));
     } finally {
       await handle.stop();
     }

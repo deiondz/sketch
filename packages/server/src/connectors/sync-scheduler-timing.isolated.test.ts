@@ -49,7 +49,7 @@ describe("startSyncScheduler enrichment timing", () => {
     }
   });
 
-  it("re-arms the sync timer before awaiting scheduled enrichment", async () => {
+  it("keeps sync ticks running while scheduled enrichment is in flight", async () => {
     vi.useFakeTimers();
     db = await createTestDb();
 
@@ -95,13 +95,12 @@ describe("startSyncScheduler enrichment timing", () => {
       await vi.waitFor(() => expect(mocks.runEnrichment).toHaveBeenCalledTimes(1));
 
       await vi.advanceTimersByTimeAsync(intervalMs);
-      expect(mocks.connectorSync).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(mocks.connectorSync).toHaveBeenCalledTimes(2));
+      expect(mocks.runEnrichment).toHaveBeenCalledTimes(1);
 
       mocks.enrichment.release?.();
       await vi.advanceTimersByTimeAsync(0);
       await vi.waitFor(() => expect(mocks.enrichment.active).toBe(false));
-      await vi.advanceTimersByTimeAsync(5000);
-      await vi.waitFor(() => expect(mocks.connectorSync).toHaveBeenCalledTimes(2));
     } finally {
       await handle.stop();
     }

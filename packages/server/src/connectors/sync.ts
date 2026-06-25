@@ -506,7 +506,6 @@ const SYNC_CONCURRENCY = 4;
 const STALE_SYNCING_THRESHOLD_MS = 60 * 60 * 1000;
 const DEFAULT_SYNC_INTERVAL_MS = 30 * 60 * 1000;
 const FEATURE_ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const SCHEDULER_BUSY_RETRY_MS = 5_000;
 let lastFeatureArchiveSweepAt = 0;
 
 async function resolveConnectorCredentialsForSync(params: {
@@ -751,11 +750,6 @@ export function startSyncScheduler(
     const nextMs = delayMs ?? (await getIntervalMsFromSettings(db, intervalMs));
     timer = setTimeout(async () => {
       if (aborted) return;
-      if (scheduledEnrichmentInFlight || isEnrichmentActive()) {
-        logger.warn("Delaying scheduled sync because enrichment is active");
-        scheduleNext(SCHEDULER_BUSY_RETRY_MS);
-        return;
-      }
       let shouldRunEnrichment = false;
       try {
         await runAllSyncs(db, logger, deps);
@@ -765,6 +759,10 @@ export function startSyncScheduler(
       }
       scheduleNext();
       if (shouldRunEnrichment && !aborted) {
+        if (scheduledEnrichmentInFlight || isEnrichmentActive()) {
+          logger.warn("Skipping scheduled enrichment because enrichment is active");
+          return;
+        }
         scheduledEnrichmentInFlight = true;
         try {
           await runScheduledEnrichment(db, logger, deps);
