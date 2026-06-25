@@ -424,6 +424,65 @@ describe("smartEnrichFile — LLM extraction facts", () => {
     expect(facts.map((f) => f.subject_name).sort()).toEqual(["Acme Corp", "Apollo", "Sarah Chen"]);
   });
 
+  it("tombstones LLM facts written before a stale reconcile abort", async () => {
+    const fileId = randomUUID();
+    const content = "Sarah Chen owns the launch plan.";
+    await seedFile(db, fileId, { content });
+    const stale = new Error("file changed");
+    stale.name = "StaleEnrichmentError";
+    let freshnessChecks = 0;
+    const generator = {
+      generate: async () => {
+        throw new Error("summary should not be generated");
+      },
+      generateJSON: async <T>(_prompt: string, opts?: { label?: string }) => {
+        if (opts?.label?.startsWith("extractEntities")) {
+          return {
+            mentions: [{ mention: "Sarah Chen", type: "person", variations: ["Sarah"], confidence: 0.95 }],
+          } as T;
+        }
+        return {} as T;
+      },
+    } as GeminiGenerator;
+
+    await expect(
+      smartEnrichFile(
+        {
+          db,
+          logger: createTestLogger(),
+          generator,
+          embeddingProvider: null,
+          ensureFresh: async () => {
+            freshnessChecks += 1;
+            if (freshnessChecks === 3) throw stale;
+          },
+        },
+        {
+          id: fileId,
+          fileName: `${fileId}.txt`,
+          content,
+          contentCategory: "document",
+          source: "google_drive",
+          sourcePath: "/",
+          contentHash: null,
+          connectorConfigId: "conn-smart",
+          sourceCreatedAt: null,
+          sourceUpdatedAt: null,
+        },
+      ),
+    ).rejects.toThrow("file changed");
+
+    const facts = await db
+      .selectFrom("indexed_file_facts")
+      .select(["fact_type", "deleted_at"])
+      .where("indexed_file_id", "=", fileId)
+      .where("source", "=", "llm_extraction")
+      .execute();
+    expect(facts).toHaveLength(1);
+    expect(facts[0]).toMatchObject({ fact_type: "llm_extracted" });
+    expect(facts[0].deleted_at).not.toBeNull();
+  });
+
   it("rethrows stale freshness errors from summary embedding before writing learned facts", async () => {
     const fileId = randomUUID();
     const content = "Sarah Chen owns the launch plan.";

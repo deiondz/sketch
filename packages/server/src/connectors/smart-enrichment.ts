@@ -859,99 +859,138 @@ async function reconcileLlmExtractionFacts(
   const contentHash = file.contentHash ?? `missing-content-hash:${file.id}`;
   const emittedMentionKeys: string[] = [];
   const emittedRelationKeys: string[] = [];
+  const writtenFactKeys: string[] = [];
 
-  for (const mention of extraction.mentions) {
-    if (!PROPOSABLE_ENTITY_TYPES.has(mention.type as ProposeEntityType)) {
-      deps.logger.info(
-        { fileId: file.id, displayName: mention.mention, entityType: mention.type },
-        "Dropped LLM mention with unsupported type",
-      );
-      continue;
-    }
-    if (mention.mention.length < MIN_ENTITY_NAME_LENGTH) continue;
-    const validation = validateLlmMention({
-      displayName: mention.mention,
-      entityType: mention.type,
-      aliases: mention.variations,
-      fileContent: file.content,
-      resolutionContext: file.threadContext,
-      source: "llm_extraction",
-    });
-    if (!validation.ok) {
-      deps.logger.info(
-        { fileId: file.id, displayName: mention.mention, reason: validation.reason },
-        "Dropped invalid LLM mention",
-      );
-      continue;
-    }
-    const input: UpsertIndexedFileFactInput = {
-      indexedFileId: file.id,
-      connectorConfigId: file.connectorConfigId,
-      createdByUserId: owner?.created_by ?? null,
-      contentHash,
-      source: "llm_extraction",
-      factType: "llm_extracted",
-      relation: "mentioned",
-      subjectName: mention.mention,
-      subjectSource: "llm_extraction",
-      subjectSourceId: `${file.id}:${contentHash}:${LLM_EXTRACTION_PROMPT_VERSION}:${mention.mention}`,
-      contextSnippet: null,
-      raw: {
+  try {
+    for (const mention of extraction.mentions) {
+      if (!PROPOSABLE_ENTITY_TYPES.has(mention.type as ProposeEntityType)) {
+        deps.logger.info(
+          { fileId: file.id, displayName: mention.mention, entityType: mention.type },
+          "Dropped LLM mention with unsupported type",
+        );
+        continue;
+      }
+      if (mention.mention.length < MIN_ENTITY_NAME_LENGTH) continue;
+      const validation = validateLlmMention({
+        displayName: mention.mention,
+        entityType: mention.type,
+        aliases: mention.variations,
+        fileContent: file.content,
+        resolutionContext: file.threadContext,
+        source: "llm_extraction",
+      });
+      if (!validation.ok) {
+        deps.logger.info(
+          { fileId: file.id, displayName: mention.mention, reason: validation.reason },
+          "Dropped invalid LLM mention",
+        );
+        continue;
+      }
+      const input: UpsertIndexedFileFactInput = {
+        indexedFileId: file.id,
+        connectorConfigId: file.connectorConfigId,
+        createdByUserId: owner?.created_by ?? null,
         contentHash,
-        promptVersion: LLM_EXTRACTION_PROMPT_VERSION,
-        model: "gemini",
-        mention: mention.mention,
-        type: mention.type,
-        variations: mention.variations,
-        confidence: typeof mention.confidence === "number" ? mention.confidence : 0.7,
-      },
-    };
-    emittedMentionKeys.push(buildIndexedFileFactKey(input));
+        source: "llm_extraction",
+        factType: "llm_extracted",
+        relation: "mentioned",
+        subjectName: mention.mention,
+        subjectSource: "llm_extraction",
+        subjectSourceId: `${file.id}:${contentHash}:${LLM_EXTRACTION_PROMPT_VERSION}:${mention.mention}`,
+        contextSnippet: null,
+        raw: {
+          contentHash,
+          promptVersion: LLM_EXTRACTION_PROMPT_VERSION,
+          model: "gemini",
+          mention: mention.mention,
+          type: mention.type,
+          variations: mention.variations,
+          confidence: typeof mention.confidence === "number" ? mention.confidence : 0.7,
+        },
+      };
+      const factKey = buildIndexedFileFactKey(input);
+      emittedMentionKeys.push(factKey);
+      await deps.ensureFresh?.();
+      await factRepo.upsertFact(input);
+      writtenFactKeys.push(factKey);
+      await yieldToEventLoop();
+    }
+
+    for (const relation of extraction.relations) {
+      const input = buildRelationFactInput({
+        file,
+        ownerUserId: owner?.created_by ?? null,
+        contentHash,
+        relation,
+        mentions: extraction.mentions,
+      });
+      if (!input) continue;
+      const factKey = buildIndexedFileFactKey(input);
+      emittedRelationKeys.push(factKey);
+      await deps.ensureFresh?.();
+      await factRepo.upsertFact(input);
+      writtenFactKeys.push(factKey);
+      await yieldToEventLoop();
+    }
+
     await deps.ensureFresh?.();
-    await factRepo.upsertFact(input);
-    await yieldToEventLoop();
-  }
+    const mentionReconcile = await factRepo.reconcileStaleFacts(
+      { kind: "file", indexedFileId: file.id, source: "llm_extraction", factType: "llm_extracted" },
+      new Set(emittedMentionKeys),
+    );
+    const relationReconcile = await factRepo.reconcileStaleFacts(
+      { kind: "file", indexedFileId: file.id, source: "llm_extraction", factType: "llm_relation" },
+      new Set(emittedRelationKeys),
+    );
+    await cleanupRelationshipEvidenceForFacts(db, [
+      ...mentionReconcile.tombstonedFactIds,
+      ...relationReconcile.tombstonedFactIds,
+    ]);
+    await cleanupEmptyRelationships(db);
 
-  for (const relation of extraction.relations) {
-    const input = buildRelationFactInput({
-      file,
-      ownerUserId: owner?.created_by ?? null,
-      contentHash,
-      relation,
-      mentions: extraction.mentions,
-    });
-    if (!input) continue;
-    emittedRelationKeys.push(buildIndexedFileFactKey(input));
     await deps.ensureFresh?.();
-    await factRepo.upsertFact(input);
-    await yieldToEventLoop();
+    await db
+      .deleteFrom("entity_mentions")
+      .where("indexed_file_id", "=", file.id)
+      .where("source", "=", "llm_extraction")
+      .where("confidence", "!=", "EXTRACTED")
+      .execute();
+
+    await deps.ensureFresh?.();
+    await materializeUnmaterializedFacts(db, deps.logger);
+  } catch (err) {
+    if (isStaleEnrichmentError(err)) {
+      await tombstoneWrittenLlmFacts(deps, writtenFactKeys);
+    }
+    throw err;
   }
+}
 
-  await deps.ensureFresh?.();
-  const mentionReconcile = await factRepo.reconcileStaleFacts(
-    { kind: "file", indexedFileId: file.id, source: "llm_extraction", factType: "llm_extracted" },
-    new Set(emittedMentionKeys),
-  );
-  const relationReconcile = await factRepo.reconcileStaleFacts(
-    { kind: "file", indexedFileId: file.id, source: "llm_extraction", factType: "llm_relation" },
-    new Set(emittedRelationKeys),
-  );
-  await cleanupRelationshipEvidenceForFacts(db, [
-    ...mentionReconcile.tombstonedFactIds,
-    ...relationReconcile.tombstonedFactIds,
-  ]);
-  await cleanupEmptyRelationships(db);
-
-  await deps.ensureFresh?.();
-  await db
-    .deleteFrom("entity_mentions")
-    .where("indexed_file_id", "=", file.id)
-    .where("source", "=", "llm_extraction")
-    .where("confidence", "!=", "EXTRACTED")
+async function tombstoneWrittenLlmFacts(deps: SmartEnrichmentDeps, factKeys: string[]): Promise<void> {
+  const keys = [...new Set(factKeys)];
+  if (keys.length === 0) return;
+  const now = new Date().toISOString();
+  const facts = await deps.db
+    .selectFrom("indexed_file_facts")
+    .select("id")
+    .where("fact_key", "in", keys)
+    .where("deleted_at", "is", null)
     .execute();
-
-  await deps.ensureFresh?.();
-  await materializeUnmaterializedFacts(db, deps.logger);
+  if (facts.length === 0) return;
+  await deps.db
+    .updateTable("indexed_file_facts")
+    .set({ deleted_at: now, materialized_at: null, updated_at: now })
+    .where(
+      "id",
+      "in",
+      facts.map((fact) => fact.id),
+    )
+    .execute();
+  await cleanupRelationshipEvidenceForFacts(
+    deps.db,
+    facts.map((fact) => fact.id),
+  );
+  await cleanupEmptyRelationships(deps.db);
 }
 
 function buildRelationFactInput(input: {
