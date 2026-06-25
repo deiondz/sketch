@@ -490,10 +490,20 @@ export class AgentRunService {
     });
 
     try {
-      const [settings, sameDayPrevious, previousDay] = await Promise.all([
+      const now = new Date();
+      const [settings, sameDayPrevious, previousDay, definitionContext] = await Promise.all([
         this.deps.settings.get(),
         this.getLatestForUser(def.key, user.id, output.output_date),
         this.getLatestForUser(def.key, user.id, addDays(output.output_date, -1)),
+        def.buildRuntimeContext
+          ? def.buildRuntimeContext({
+              db: this.deps.db,
+              user,
+              outputDate: output.output_date,
+              timezone: output.timezone,
+              now,
+            })
+          : Promise.resolve({}),
       ]);
       void settings;
       const runtimeContext = {
@@ -508,6 +518,7 @@ export class AgentRunService {
         focus: config.focus,
         sameDayPreviousOutput: this.formatOutputForContext(sameDayPrevious.output),
         previousDayOutput: this.formatOutputForContext(previousDay.output),
+        ...definitionContext,
       };
       const userMessage = buildSketchContext({
         messages: [],
