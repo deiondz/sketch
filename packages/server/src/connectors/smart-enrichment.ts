@@ -836,73 +836,80 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
     "smartEnrichFile: stage done",
   );
 
-  await deps.ensureFresh?.();
-  const summaryUpdate = applyContentVersionWhere(
-    db.updateTable("indexed_files").set({ summary, summary_status: "done" }).where("id", "=", file.id),
-    fileVersion,
-  );
-  const summaryUpdateResult = await summaryUpdate.executeTakeFirst();
-  assertFreshUpdate(summaryUpdateResult, file.id);
-
-  if (embeddingProvider && summary) {
-    try {
-      const [embedding] = await embeddingProvider.embedTexts([summary]);
-      if (embedding) {
-        await deps.ensureFresh?.();
-        await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
-          const isPostgres = isPg(trx);
-          if (isPostgres) {
-            await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
-              VALUES (${file.id}, ${JSON.stringify(embedding)}::vector)
-              ON CONFLICT (indexed_file_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(trx);
-          } else {
-            await sql`INSERT OR REPLACE INTO file_embeddings (indexed_file_id, embedding)
-              VALUES (${file.id}, ${JSON.stringify(embedding)})`.execute(trx);
-          }
-        });
-      }
-    } catch (err) {
-      if (isStaleEnrichmentError(err)) throw err;
-      logger.warn({ err, fileId: file.id }, "Failed to embed summary");
-    }
-  }
-
-  // Update entity definitions with new facts
-  for (const [entityId, facts] of factsMap) {
-    if (facts.length === 0) continue;
-
-    const entity = await entityRepo.getEntity(entityId);
-    if (!entity) continue;
-
-    const newFacts = facts
-      .filter((f) => {
-        const validation = validateLearnedFact(f.fact);
-        if (!validation.ok) {
-          logger.info({ fileId: file.id, entityId, reason: validation.reason }, "Dropped invalid learned fact");
-          return false;
-        }
-        return true;
-      })
-      .map((f) => ({
-        fact: f.fact,
-        source_file_id: file.id,
-        learned_at: new Date().toISOString().split("T")[0],
-      }));
-    if (newFacts.length === 0) continue;
-
+  try {
     await deps.ensureFresh?.();
-    const updated = await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
-      const txEntityRepo = createEntityRepository(trx);
-      const currentEntity = await txEntityRepo.getEntity(entityId);
-      if (!currentEntity) return false;
-      const currentMetadata = parseEntityMetadata(currentEntity.metadata);
-      currentMetadata.learned_facts = [...(currentMetadata.learned_facts ?? []), ...newFacts];
-      await txEntityRepo.updateEntity(entityId, { metadata: JSON.stringify(currentMetadata) });
-      return true;
-    });
+    const summaryUpdate = applyContentVersionWhere(
+      db.updateTable("indexed_files").set({ summary, summary_status: "done" }).where("id", "=", file.id),
+      fileVersion,
+    );
+    const summaryUpdateResult = await summaryUpdate.executeTakeFirst();
+    assertFreshUpdate(summaryUpdateResult, file.id);
 
-    if (updated) logger.debug({ entityId, newFactCount: facts.length }, "Updated entity definition");
-    await yieldToEventLoop();
+    if (embeddingProvider && summary) {
+      try {
+        const [embedding] = await embeddingProvider.embedTexts([summary]);
+        if (embedding) {
+          await deps.ensureFresh?.();
+          await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
+            const isPostgres = isPg(trx);
+            if (isPostgres) {
+              await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)
+                VALUES (${file.id}, ${JSON.stringify(embedding)}::vector)
+                ON CONFLICT (indexed_file_id) DO UPDATE SET embedding = EXCLUDED.embedding`.execute(trx);
+            } else {
+              await sql`INSERT OR REPLACE INTO file_embeddings (indexed_file_id, embedding)
+                VALUES (${file.id}, ${JSON.stringify(embedding)})`.execute(trx);
+            }
+          });
+        }
+      } catch (err) {
+        if (isStaleEnrichmentError(err)) throw err;
+        logger.warn({ err, fileId: file.id }, "Failed to embed summary");
+      }
+    }
+
+    // Update entity definitions with new facts
+    for (const [entityId, facts] of factsMap) {
+      if (facts.length === 0) continue;
+
+      const entity = await entityRepo.getEntity(entityId);
+      if (!entity) continue;
+
+      const newFacts = facts
+        .filter((f) => {
+          const validation = validateLearnedFact(f.fact);
+          if (!validation.ok) {
+            logger.info({ fileId: file.id, entityId, reason: validation.reason }, "Dropped invalid learned fact");
+            return false;
+          }
+          return true;
+        })
+        .map((f) => ({
+          fact: f.fact,
+          source_file_id: file.id,
+          learned_at: new Date().toISOString().split("T")[0],
+        }));
+      if (newFacts.length === 0) continue;
+
+      await deps.ensureFresh?.();
+      const updated = await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
+        const txEntityRepo = createEntityRepository(trx);
+        const currentEntity = await txEntityRepo.getEntity(entityId);
+        if (!currentEntity) return false;
+        const currentMetadata = parseEntityMetadata(currentEntity.metadata);
+        currentMetadata.learned_facts = [...(currentMetadata.learned_facts ?? []), ...newFacts];
+        await txEntityRepo.updateEntity(entityId, { metadata: JSON.stringify(currentMetadata) });
+        return true;
+      });
+
+      if (updated) logger.debug({ entityId, newFactCount: facts.length }, "Updated entity definition");
+      await yieldToEventLoop();
+    }
+  } catch (err) {
+    if (isStaleEnrichmentError(err)) {
+      await tombstoneWrittenLlmFacts(deps, writtenLlmFactKeys);
+    }
+    throw err;
   }
 }
 

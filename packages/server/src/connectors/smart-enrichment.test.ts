@@ -554,6 +554,98 @@ describe("smartEnrichFile — LLM extraction facts", () => {
     expect(mentions).toHaveLength(0);
   });
 
+  it("tombstones materialized LLM facts written before a late summary freshness abort", async () => {
+    const firstFileId = randomUUID();
+    const staleFileId = randomUUID();
+    const content = "Sarah Chen owns the launch plan.";
+    await seedFile(db, firstFileId, { content, contentHash: "hash-first" });
+    await seedFile(db, staleFileId, { content, contentHash: "hash-stale" });
+    const stale = new Error("file changed");
+    stale.name = "StaleEnrichmentError";
+    let freshnessChecks = 0;
+    let staleFactWasMaterialized = false;
+    let staleMentionWasCreated = false;
+    const generator = {
+      generate: async () => "Sarah Chen owns the launch plan.",
+      generateJSON: async <T>(_prompt: string, opts?: { label?: string }) => {
+        if (opts?.label?.startsWith("extractEntities")) {
+          return {
+            mentions: [{ mention: "Sarah Chen", type: "person", variations: ["Sarah"], confidence: 0.95 }],
+          } as T;
+        }
+        return {} as T;
+      },
+    } as GeminiGenerator;
+    const fileBody = (id: string, hash: string) => ({
+      id,
+      fileName: `${id}.txt`,
+      content,
+      contentCategory: "document",
+      source: "google_drive",
+      sourcePath: "/",
+      contentHash: hash,
+      connectorConfigId: "conn-smart",
+      sourceCreatedAt: null,
+      sourceUpdatedAt: null,
+    });
+
+    await smartEnrichFile(
+      { db, logger: createTestLogger(), generator, embeddingProvider: null },
+      fileBody(firstFileId, "hash-first"),
+    );
+
+    await expect(
+      smartEnrichFile(
+        {
+          db,
+          logger: createTestLogger(),
+          generator,
+          embeddingProvider: null,
+          ensureFresh: async () => {
+            freshnessChecks += 1;
+            if (freshnessChecks === 7) {
+              const fact = await db
+                .selectFrom("indexed_file_facts")
+                .select("materialized_at")
+                .where("indexed_file_id", "=", staleFileId)
+                .where("source", "=", "llm_extraction")
+                .executeTakeFirst();
+              const mentions = await db
+                .selectFrom("entity_mentions")
+                .select("id")
+                .where("indexed_file_id", "=", staleFileId)
+                .where("source", "=", "llm_extraction")
+                .execute();
+              staleFactWasMaterialized = fact?.materialized_at != null;
+              staleMentionWasCreated = mentions.length > 0;
+              throw stale;
+            }
+          },
+        },
+        fileBody(staleFileId, "hash-stale"),
+      ),
+    ).rejects.toThrow("file changed");
+
+    const facts = await db
+      .selectFrom("indexed_file_facts")
+      .select(["fact_type", "deleted_at", "materialized_at"])
+      .where("indexed_file_id", "=", staleFileId)
+      .where("source", "=", "llm_extraction")
+      .execute();
+    const mentions = await db
+      .selectFrom("entity_mentions")
+      .select("id")
+      .where("indexed_file_id", "=", staleFileId)
+      .where("source", "=", "llm_extraction")
+      .execute();
+    expect(staleFactWasMaterialized).toBe(true);
+    expect(staleMentionWasCreated).toBe(true);
+    expect(facts).toHaveLength(1);
+    expect(facts[0]).toMatchObject({ fact_type: "llm_extracted", materialized_at: null });
+    expect(facts[0].deleted_at).not.toBeNull();
+    expect(mentions).toHaveLength(0);
+  });
+
   it("rethrows stale freshness errors from summary embedding before writing learned facts", async () => {
     const fileId = randomUUID();
     const content = "Sarah Chen owns the launch plan.";
