@@ -118,6 +118,15 @@ function assertFreshUpdate(result: { numUpdatedRows?: bigint | number }, fileId:
   if (noRowsUpdated(result)) throw new StaleEnrichmentError(fileId);
 }
 
+async function resetProcessingClaim(db: Kysely<DB>, fileId: string): Promise<void> {
+  await db
+    .updateTable("indexed_files")
+    .set({ embedding_status: "pending" })
+    .where("id", "=", fileId)
+    .where("embedding_status", "=", "processing")
+    .execute();
+}
+
 function contentVersionOf(file: {
   content_hash: string | null;
   content_category: string;
@@ -624,6 +633,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
       );
     } catch (err) {
       if (err instanceof StaleEnrichmentError) {
+        await resetProcessingClaim(db, file.id);
         logger.info({ fileId: file.id, fileName: file.file_name }, "Skipped stale enrichment result");
         result.filesSkipped++;
         continue;

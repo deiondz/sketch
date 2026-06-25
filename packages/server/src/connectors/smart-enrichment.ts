@@ -771,8 +771,15 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
   );
 
   await deps.ensureFresh?.();
-  await reconcileLlmExtractionFacts(deps, file, extraction);
-  await deps.ensureFresh?.();
+  const writtenLlmFactKeys = await reconcileLlmExtractionFacts(deps, file, extraction);
+  try {
+    await deps.ensureFresh?.();
+  } catch (err) {
+    if (isStaleEnrichmentError(err)) {
+      await tombstoneWrittenLlmFacts(deps, writtenLlmFactKeys);
+    }
+    throw err;
+  }
 
   const { matched, unmatched } = await matchEntities(db, extraction.mentions);
   const allMatched = matched.map((m) => m.entity);
@@ -903,7 +910,7 @@ async function reconcileLlmExtractionFacts(
   deps: SmartEnrichmentDeps,
   file: FileContext,
   extraction: EntityExtractionResult,
-): Promise<void> {
+): Promise<string[]> {
   const { db } = deps;
   const factRepo = createIndexedFileFactRepository(db);
   const owner = await db
@@ -1013,6 +1020,7 @@ async function reconcileLlmExtractionFacts(
 
     await deps.ensureFresh?.();
     await materializeUnmaterializedFacts(db, deps.logger);
+    return writtenFactKeys;
   } catch (err) {
     if (isStaleEnrichmentError(err)) {
       await tombstoneWrittenLlmFacts(deps, writtenFactKeys);
@@ -1027,7 +1035,7 @@ async function tombstoneWrittenLlmFacts(deps: SmartEnrichmentDeps, factKeys: str
   const now = new Date().toISOString();
   const facts = await deps.db
     .selectFrom("indexed_file_facts")
-    .select("id")
+    .select(["id", "indexed_file_id"])
     .where("fact_key", "in", keys)
     .where("deleted_at", "is", null)
     .execute();
@@ -1046,6 +1054,13 @@ async function tombstoneWrittenLlmFacts(deps: SmartEnrichmentDeps, factKeys: str
     facts.map((fact) => fact.id),
   );
   await cleanupEmptyRelationships(deps.db);
+  const fileIds = [...new Set(facts.map((fact) => fact.indexed_file_id))];
+  await deps.db
+    .deleteFrom("entity_mentions")
+    .where("indexed_file_id", "in", fileIds)
+    .where("source", "=", "llm_extraction")
+    .where("confidence", "!=", "EXTRACTED")
+    .execute();
 }
 
 function buildRelationFactInput(input: {

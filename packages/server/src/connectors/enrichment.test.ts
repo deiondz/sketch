@@ -606,7 +606,6 @@ describe("runEnrichment — claim semantics", () => {
       .set({
         source_updated_at: newerSourceUpdatedAt,
         synced_at: new Date(Date.now() + 1000).toISOString(),
-        embedding_status: "pending",
       })
       .where("id", "=", fileId)
       .execute();
