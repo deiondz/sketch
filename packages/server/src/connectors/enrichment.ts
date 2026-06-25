@@ -67,6 +67,20 @@ type DeterministicEntity = {
   aliases: string | null;
 };
 
+type FileContentVersion = {
+  contentHash: string | null;
+  contentCategory: string;
+  content: string | null;
+};
+
+type ContentVersionGuardable<T> = {
+  where(column: "content_category", op: "=", value: string): T;
+  where(column: "content_hash", op: "=", value: string): T;
+  where(column: "content_hash", op: "is", value: null): T;
+  where(column: "content", op: "=", value: string): T;
+  where(column: "content", op: "is", value: null): T;
+};
+
 function parseStringArray(raw: string | null): string[] {
   if (!raw) return [];
   try {
@@ -101,24 +115,53 @@ function assertFreshUpdate(result: { numUpdatedRows?: bigint | number }, fileId:
   if (noRowsUpdated(result)) throw new StaleEnrichmentError(fileId);
 }
 
-async function ensureFileFresh(db: Kysely<DB>, fileId: string, syncedAt: string): Promise<void> {
-  const row = await db.selectFrom("indexed_files").select("synced_at").where("id", "=", fileId).executeTakeFirst();
-  if (row?.synced_at !== syncedAt) throw new StaleEnrichmentError(fileId);
+function contentVersionOf(file: {
+  content_hash: string | null;
+  content_category: string;
+  content: string | null;
+}): FileContentVersion {
+  return { contentHash: file.content_hash, contentCategory: file.content_category, content: file.content };
+}
+
+function contentVersionMatches(row: FileContentVersion | undefined, version: FileContentVersion): boolean {
+  if (!row) return false;
+  if (row.contentCategory !== version.contentCategory) return false;
+  if (row.contentHash !== version.contentHash) return false;
+  return version.contentHash !== null || row.content === version.content;
+}
+
+async function ensureFileFresh(db: Kysely<DB>, fileId: string, version: FileContentVersion): Promise<void> {
+  const row = await db
+    .selectFrom("indexed_files")
+    .select(["content_hash as contentHash", "content_category as contentCategory", "content"])
+    .where("id", "=", fileId)
+    .executeTakeFirst();
+  if (!contentVersionMatches(row, version)) throw new StaleEnrichmentError(fileId);
+}
+
+function applyContentVersionWhere<T extends ContentVersionGuardable<T>>(query: T, version: FileContentVersion): T {
+  let guarded = query.where("content_category", "=", version.contentCategory);
+  if (version.contentHash === null) {
+    guarded = guarded.where("content_hash", "is", null);
+    return version.content === null
+      ? guarded.where("content", "is", null)
+      : guarded.where("content", "=", version.content);
+  }
+  return guarded.where("content_hash", "=", version.contentHash);
 }
 
 async function withFreshFileWriteLock<T>(
   db: Kysely<DB>,
   fileId: string,
-  syncedAt: string,
+  version: FileContentVersion,
   write: (trx: Kysely<DB>) => Promise<T>,
 ): Promise<T> {
   return db.transaction().execute(async (trx) => {
-    const lockResult = await trx
+    const lockQuery = trx
       .updateTable("indexed_files")
       .set({ embedding_status: sql<string>`embedding_status` })
-      .where("id", "=", fileId)
-      .where("synced_at", "=", syncedAt)
-      .executeTakeFirst();
+      .where("id", "=", fileId);
+    const lockResult = await applyContentVersionWhere(lockQuery, version).executeTakeFirst();
     assertFreshUpdate(lockResult, fileId);
     return write(trx);
   });
@@ -128,39 +171,39 @@ async function markSummaryFailure(
   db: Kysely<DB>,
   fileId: string,
   currentAttempts: number,
-  syncedAt?: string,
+  version?: FileContentVersion,
 ): Promise<void> {
   const attempts = currentAttempts + 1;
   let query = db
     .updateTable("indexed_files")
     .set({ summary_status: "failed", summary_attempts: attempts, summary_next_retry_at: nextRetryAt(attempts) })
     .where("id", "=", fileId);
-  if (syncedAt) query = query.where("synced_at", "=", syncedAt);
+  if (version) query = applyContentVersionWhere(query, version);
   await query.execute();
 }
 
-async function resetSummaryRetry(db: Kysely<DB>, fileId: string, syncedAt?: string): Promise<void> {
+async function resetSummaryRetry(db: Kysely<DB>, fileId: string, version?: FileContentVersion): Promise<void> {
   let query = db
     .updateTable("indexed_files")
     .set({ summary_attempts: 0, summary_next_retry_at: null })
     .where("id", "=", fileId);
-  if (syncedAt) query = query.where("synced_at", "=", syncedAt);
+  if (version) query = applyContentVersionWhere(query, version);
   const result = await query.executeTakeFirst();
-  if (syncedAt) assertFreshUpdate(result, fileId);
+  if (version) assertFreshUpdate(result, fileId);
 }
 
 async function markEmbeddingFailure(
   db: Kysely<DB>,
   fileId: string,
   currentAttempts: number,
-  syncedAt?: string,
+  version?: FileContentVersion,
 ): Promise<void> {
   const attempts = currentAttempts + 1;
   let query = db
     .updateTable("indexed_files")
     .set({ embedding_status: "failed", embedding_attempts: attempts, embedding_next_retry_at: nextRetryAt(attempts) })
     .where("id", "=", fileId);
-  if (syncedAt) query = query.where("synced_at", "=", syncedAt);
+  if (version) query = applyContentVersionWhere(query, version);
   await query.execute();
 }
 
@@ -374,6 +417,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
       break;
     }
     const file = pendingFiles[idx];
+    const fileVersion = contentVersionOf(file);
     const fileStart = Date.now();
     try {
       const isImage = file.mime_type?.startsWith("image/") || file.file_type === "image";
@@ -421,7 +465,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                   knownEntities,
                   participantBlock,
                   debugDumpDir: deps.debugDumpDir,
-                  ensureFresh: () => ensureFileFresh(db, file.id, file.synced_at),
+                  ensureFresh: () => ensureFileFresh(db, file.id, fileVersion),
                 },
                 {
                   id: file.id,
@@ -435,10 +479,9 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                   connectorConfigId: file.connector_config_id,
                   sourceCreatedAt: file.source_created_at,
                   sourceUpdatedAt: file.source_updated_at,
-                  syncedAt: file.synced_at,
                 },
               );
-              await ensureFileFresh(db, file.id, file.synced_at);
+              await ensureFileFresh(db, file.id, fileVersion);
               const floor = await applyEngagementFloor(
                 { db, logger },
                 {
@@ -448,11 +491,11 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                   contentHash: file.content_hash,
                 },
               );
-              await ensureFileFresh(db, file.id, file.synced_at);
+              await ensureFileFresh(db, file.id, fileVersion);
               if (floor.emitted > 0) {
                 await materializeUnmaterializedFacts(db, logger);
               }
-              await resetSummaryRetry(db, file.id, file.synced_at);
+              await resetSummaryRetry(db, file.id, fileVersion);
             } catch (err) {
               if (err instanceof StaleEnrichmentError) throw err;
               logger.warn(
@@ -468,26 +511,24 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
                 },
                 "Summary-only enrichment failed",
               );
-              await markSummaryFailure(db, file.id, Number(file.summary_attempts ?? 0), file.synced_at);
+              await markSummaryFailure(db, file.id, Number(file.summary_attempts ?? 0), fileVersion);
               result.filesFailed++;
               continue;
             }
           } else {
-            const skippedResult = await db
+            const skippedQuery = db
               .updateTable("indexed_files")
               .set({ summary_status: "skipped", summary_attempts: 0, summary_next_retry_at: null })
-              .where("id", "=", file.id)
-              .where("synced_at", "=", file.synced_at)
-              .executeTakeFirst();
+              .where("id", "=", file.id);
+            const skippedResult = await applyContentVersionWhere(skippedQuery, fileVersion).executeTakeFirst();
             assertFreshUpdate(skippedResult, file.id);
           }
         } else {
-          const skippedResult = await db
+          const skippedQuery = db
             .updateTable("indexed_files")
             .set({ summary_status: "skipped", summary_attempts: 0, summary_next_retry_at: null })
-            .where("id", "=", file.id)
-            .where("synced_at", "=", file.synced_at)
-            .executeTakeFirst();
+            .where("id", "=", file.id);
+          const skippedResult = await applyContentVersionWhere(skippedQuery, fileVersion).executeTakeFirst();
           assertFreshUpdate(skippedResult, file.id);
         }
         result.filesProcessed++;
@@ -529,23 +570,21 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
       } else if (file.content) {
         await enrichTextDocument(file as typeof file & { content: string }, isStructured, deps, threadContext);
       } else {
-        const skippedResult = await db
+        const skippedQuery = db
           .updateTable("indexed_files")
           .set({ embedding_status: "skipped" })
-          .where("id", "=", file.id)
-          .where("synced_at", "=", file.synced_at)
-          .executeTakeFirst();
+          .where("id", "=", file.id);
+        const skippedResult = await applyContentVersionWhere(skippedQuery, fileVersion).executeTakeFirst();
         assertFreshUpdate(skippedResult, file.id);
         result.filesSkipped++;
         continue;
       }
 
-      const doneResult = await db
+      const doneQuery = db
         .updateTable("indexed_files")
         .set({ embedding_status: "done", embedding_attempts: 0, embedding_next_retry_at: null })
-        .where("id", "=", file.id)
-        .where("synced_at", "=", file.synced_at)
-        .executeTakeFirst();
+        .where("id", "=", file.id);
+      const doneResult = await applyContentVersionWhere(doneQuery, fileVersion).executeTakeFirst();
       assertFreshUpdate(doneResult, file.id);
 
       result.filesProcessed++;
@@ -576,7 +615,7 @@ async function runEnrichmentInner(deps: EnrichmentDeps): Promise<EnrichmentResul
       result.errors.push({ fileId: file.id, error: message });
       result.filesFailed++;
 
-      await markEmbeddingFailure(db, file.id, Number(file.embedding_attempts ?? 0), file.synced_at);
+      await markEmbeddingFailure(db, file.id, Number(file.embedding_attempts ?? 0), fileVersion);
     } finally {
       deps.onProgress?.({ phase: "enrich", completed: idx + 1, total: pendingFiles.length });
       await yieldToEventLoop();
@@ -638,17 +677,18 @@ async function enrichTextDocument(
   threadContext: string | null = null,
 ): Promise<void> {
   const { db, logger, embeddingProvider } = deps;
+  const fileVersion = contentVersionOf(file);
 
   // For structured data (CSV/sheets), only extract timeframes + link entities — no chunking, no embedding
   if (isStructured) {
     const timeframes = extractDatesFromText(file.content);
-    await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+    await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
       await clearFileTimeframes(trx, file.id);
       await storeTimeframes(trx, file.id, timeframes);
     });
 
     await linkEntitiesDeterministic(db, file.id, file.content, [], undefined, () =>
-      ensureFileFresh(db, file.id, file.synced_at),
+      ensureFileFresh(db, file.id, fileVersion),
     );
 
     logger.debug({ fileId: file.id, fileName: file.file_name }, "Structured file enriched (no chunking/embedding)");
@@ -658,7 +698,7 @@ async function enrichTextDocument(
   const chunks = chunkText(file.content);
   const timeframes = extractDatesFromText(file.content);
 
-  await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+  await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
     await clearFileChunks(trx, file.id);
     if (chunks.length > 0) {
       await trx
@@ -714,7 +754,7 @@ async function enrichTextDocument(
           knownEntities,
           participantBlock,
           debugDumpDir: deps.debugDumpDir,
-          ensureFresh: () => ensureFileFresh(db, file.id, file.synced_at),
+          ensureFresh: () => ensureFileFresh(db, file.id, fileVersion),
         },
         {
           id: file.id,
@@ -728,10 +768,9 @@ async function enrichTextDocument(
           connectorConfigId: file.connector_config_id,
           sourceCreatedAt: file.source_created_at,
           sourceUpdatedAt: file.source_updated_at,
-          syncedAt: file.synced_at,
         },
       );
-      await ensureFileFresh(db, file.id, file.synced_at);
+      await ensureFileFresh(db, file.id, fileVersion);
       const floor = await applyEngagementFloor(
         { db, logger },
         {
@@ -741,11 +780,11 @@ async function enrichTextDocument(
           contentHash: file.content_hash,
         },
       );
-      await ensureFileFresh(db, file.id, file.synced_at);
+      await ensureFileFresh(db, file.id, fileVersion);
       if (floor.emitted > 0) {
         await materializeUnmaterializedFacts(db, logger);
       }
-      await resetSummaryRetry(db, file.id, file.synced_at);
+      await resetSummaryRetry(db, file.id, fileVersion);
       usedSmartEnrichment = true;
     } catch (err) {
       if (err instanceof StaleEnrichmentError) throw err;
@@ -756,9 +795,9 @@ async function enrichTextDocument(
 
   if (!summaryAlreadyResolved && !usedSmartEnrichment) {
     await linkEntitiesDeterministic(db, file.id, file.content, chunks, undefined, () =>
-      ensureFileFresh(db, file.id, file.synced_at),
+      ensureFileFresh(db, file.id, fileVersion),
     );
-    const summaryResult = await db
+    const summaryQuery = db
       .updateTable("indexed_files")
       .set(
         smartEnrichmentFailed
@@ -769,9 +808,8 @@ async function enrichTextDocument(
             }
           : { summary_status: "skipped", summary_attempts: 0, summary_next_retry_at: null },
       )
-      .where("id", "=", file.id)
-      .where("synced_at", "=", file.synced_at)
-      .executeTakeFirst();
+      .where("id", "=", file.id);
+    const summaryResult = await applyContentVersionWhere(summaryQuery, fileVersion).executeTakeFirst();
     assertFreshUpdate(summaryResult, file.id);
   }
 
@@ -786,7 +824,7 @@ async function enrichTextDocument(
     }
 
     try {
-      const embedded = await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+      const embedded = await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
         const storedChunks = await trx
           .selectFrom("document_chunks")
           .select(["id", "chunk_index"])
@@ -826,6 +864,9 @@ async function enrichImage(
   file: {
     id: string;
     file_name: string;
+    content: string | null;
+    content_category: string;
+    content_hash: string | null;
     mime_type: string | null;
     provider_file_id: string;
     connector_config_id: string;
@@ -835,35 +876,28 @@ async function enrichImage(
   deps: EnrichmentDeps,
 ): Promise<void> {
   const { db, embeddingProvider, downloadImage } = deps;
+  const fileVersion = contentVersionOf(file);
 
   if (!embeddingProvider?.supportsImages || !embeddingProvider.embedImage) {
-    const skippedResult = await db
-      .updateTable("indexed_files")
-      .set({ embedding_status: "skipped" })
-      .where("id", "=", file.id)
-      .where("synced_at", "=", file.synced_at)
-      .executeTakeFirst();
+    const skippedQuery = db.updateTable("indexed_files").set({ embedding_status: "skipped" }).where("id", "=", file.id);
+    const skippedResult = await applyContentVersionWhere(skippedQuery, fileVersion).executeTakeFirst();
     assertFreshUpdate(skippedResult, file.id);
     return;
   }
 
   if (!downloadImage) {
-    const skippedResult = await db
-      .updateTable("indexed_files")
-      .set({ embedding_status: "skipped" })
-      .where("id", "=", file.id)
-      .where("synced_at", "=", file.synced_at)
-      .executeTakeFirst();
+    const skippedQuery = db.updateTable("indexed_files").set({ embedding_status: "skipped" }).where("id", "=", file.id);
+    const skippedResult = await applyContentVersionWhere(skippedQuery, fileVersion).executeTakeFirst();
     assertFreshUpdate(skippedResult, file.id);
     return;
   }
 
-  await ensureFileFresh(db, file.id, file.synced_at);
+  await ensureFileFresh(db, file.id, fileVersion);
   const { buffer, mimeType } = await downloadImage(file.provider_file_id, file.connector_config_id);
 
   const embedding = await embeddingProvider.embedImage(buffer, mimeType);
 
-  await withFreshFileWriteLock(db, file.id, file.synced_at, async (trx) => {
+  await withFreshFileWriteLock(db, file.id, fileVersion, async (trx) => {
     const isPostgres = isPg(trx);
     if (isPostgres) {
       await sql`INSERT INTO file_embeddings (indexed_file_id, embedding)

@@ -158,7 +158,6 @@ interface FileContext {
   connectorConfigId: string;
   sourceCreatedAt: string | null;
   sourceUpdatedAt: string | null;
-  syncedAt?: string;
 }
 
 function noRowsUpdated(result: { numUpdatedRows?: bigint | number }): boolean {
@@ -770,10 +769,17 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
     .updateTable("indexed_files")
     .set({ summary, summary_status: "done" })
     .where("id", "=", file.id);
-  if (file.syncedAt) summaryUpdate = summaryUpdate.where("synced_at", "=", file.syncedAt);
+  if (deps.ensureFresh) {
+    summaryUpdate = summaryUpdate.where("content_category", "=", file.contentCategory);
+    if (file.contentHash === null) {
+      summaryUpdate = summaryUpdate.where("content_hash", "is", null).where("content", "=", file.content);
+    } else {
+      summaryUpdate = summaryUpdate.where("content_hash", "=", file.contentHash);
+    }
+  }
   const summaryUpdateResult = await summaryUpdate.executeTakeFirst();
-  if (file.syncedAt && noRowsUpdated(summaryUpdateResult)) {
-    if (deps.ensureFresh) await deps.ensureFresh();
+  if (deps.ensureFresh && noRowsUpdated(summaryUpdateResult)) {
+    await deps.ensureFresh();
     throw new Error(`Stale smart enrichment result for file ${file.id}`);
   }
 

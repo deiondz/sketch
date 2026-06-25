@@ -469,6 +469,64 @@ describe("runEnrichment — claim semantics", () => {
     expect(Number(chunkCount.n)).toBe(0);
   });
 
+  it("completes when an unchanged sync only bumps synced_at during enrichment", async () => {
+    const fileId = randomUUID();
+    await seedFile(db, fileId, "unchanged body mentioning Acme during a later sync");
+    await setStatus(fileId, "pending");
+
+    let releaseEmbedding!: () => void;
+    let resolveEmbeddingStarted!: () => void;
+    const embeddingStarted = new Promise<void>((resolve) => {
+      resolveEmbeddingStarted = resolve;
+    });
+    const embeddingProvider: EmbeddingProvider = {
+      name: "blocking-test",
+      dimensions: 1,
+      supportsImages: false,
+      embedTexts: async (texts) => {
+        resolveEmbeddingStarted();
+        await new Promise<void>((resolve) => {
+          releaseEmbedding = resolve;
+        });
+        return texts.map(() => [1]);
+      },
+    };
+
+    const run = runEnrichment({
+      db,
+      logger: createTestLogger(),
+      embeddingProvider,
+      fileIds: [fileId],
+    });
+
+    await embeddingStarted;
+    const newerSyncedAt = new Date(Date.now() + 1000).toISOString();
+    await db
+      .updateTable("indexed_files")
+      .set({
+        synced_at: newerSyncedAt,
+      })
+      .where("id", "=", fileId)
+      .execute();
+
+    releaseEmbedding();
+    const result = await run;
+
+    const file = await db
+      .selectFrom("indexed_files")
+      .select(["embedding_status", "summary_status", "synced_at"])
+      .where("id", "=", fileId)
+      .executeTakeFirstOrThrow();
+
+    expect(result.filesProcessed).toBe(1);
+    expect(result.filesSkipped).toBe(0);
+    expect(file).toEqual({
+      embedding_status: "done",
+      summary_status: "skipped",
+      synced_at: newerSyncedAt,
+    });
+  });
+
   it("explicit fileIds rerun DOES claim a file in `done` (manual override)", async () => {
     const fileId = randomUUID();
     await seedFile(db, fileId, "some content here");
