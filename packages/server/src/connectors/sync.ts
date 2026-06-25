@@ -729,6 +729,7 @@ export function startSyncScheduler(
 ): SyncSchedulerHandle {
   let aborted = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let scheduledEnrichmentInFlight = false;
 
   // Recover any connectors stuck in "syncing" from a previous crash
   recoverStaleSyncs(db, logger, 0, deps?.appConfig?.ENCRYPTION_KEY).catch((err) => {
@@ -750,20 +751,29 @@ export function startSyncScheduler(
     const nextMs = delayMs ?? (await getIntervalMsFromSettings(db, intervalMs));
     timer = setTimeout(async () => {
       if (aborted) return;
-      if (isEnrichmentActive()) {
+      if (scheduledEnrichmentInFlight || isEnrichmentActive()) {
         logger.warn("Delaying scheduled sync because enrichment is active");
         scheduleNext(SCHEDULER_BUSY_RETRY_MS);
         return;
       }
+      let shouldRunEnrichment = false;
       try {
         await runAllSyncs(db, logger, deps);
-        if (!aborted) {
-          await runScheduledEnrichment(db, logger, deps);
-        }
+        shouldRunEnrichment = true;
       } catch (err) {
         logger.error({ err }, "Sync scheduler tick failed");
       }
       scheduleNext();
+      if (shouldRunEnrichment && !aborted) {
+        scheduledEnrichmentInFlight = true;
+        try {
+          await runScheduledEnrichment(db, logger, deps);
+        } catch (err) {
+          logger.error({ err }, "Enrichment scheduler tick failed");
+        } finally {
+          scheduledEnrichmentInFlight = false;
+        }
+      }
     }, nextMs);
     logger.debug({ intervalMs: nextMs }, "Next sync scheduled");
   }
