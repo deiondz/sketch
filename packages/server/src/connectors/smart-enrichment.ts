@@ -165,6 +165,10 @@ function noRowsUpdated(result: { numUpdatedRows?: bigint | number }): boolean {
   return typeof count === "bigint" ? count === BigInt(0) : count === 0;
 }
 
+function isStaleEnrichmentError(err: unknown): boolean {
+  return err instanceof Error && err.name === "StaleEnrichmentError";
+}
+
 // ── Entity Extraction ────────────────────────────────────────────────────
 
 /**
@@ -799,6 +803,7 @@ export async function smartEnrichFile(deps: SmartEnrichmentDeps, file: FileConte
         }
       }
     } catch (err) {
+      if (isStaleEnrichmentError(err)) throw err;
       logger.warn({ err, fileId: file.id }, "Failed to embed summary");
     }
   }

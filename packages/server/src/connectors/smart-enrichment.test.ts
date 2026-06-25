@@ -17,7 +17,7 @@ import type { EmbeddingProvider } from "./embeddings/types";
 import type { GeminiGenerator } from "./gemini-generate";
 import { extractEntities, handleCandidates, smartEnrichFile } from "./smart-enrichment";
 
-async function seedFile(db: Kysely<DB>, fileId: string): Promise<void> {
+async function seedFile(db: Kysely<DB>, fileId: string, opts: { content?: string } = {}): Promise<void> {
   await db
     .insertInto("connector_configs")
     .values({
@@ -42,7 +42,7 @@ async function seedFile(db: Kysely<DB>, fileId: string): Promise<void> {
       source: "google_drive",
       source_path: "/",
       provider_url: null,
-      content: "hello",
+      content: opts.content ?? "hello",
       summary: null,
       context_note: null,
       access_scope_id: null,
@@ -422,6 +422,80 @@ describe("smartEnrichFile — LLM extraction facts", () => {
     expect(facts).toHaveLength(3);
     expect(facts.every((f) => f.deleted_at === null)).toBe(true);
     expect(facts.map((f) => f.subject_name).sort()).toEqual(["Acme Corp", "Apollo", "Sarah Chen"]);
+  });
+
+  it("rethrows stale freshness errors from summary embedding before writing learned facts", async () => {
+    const fileId = randomUUID();
+    const content = "Sarah Chen owns the launch plan.";
+    await seedFile(db, fileId, { content });
+    const entity = await createEntityRepository(db).upsertEntityFromTool({
+      name: "Sarah Chen",
+      sourceType: "person",
+      source: "google_drive",
+      sourceId: "person:sarah-chen",
+    });
+    const stale = new Error("file changed");
+    stale.name = "StaleEnrichmentError";
+    let freshnessChecks = 0;
+    let embeddedSummary = false;
+    const generator = {
+      generate: async () => "Sarah Chen owns the launch plan.",
+      generateJSON: async <T>(_prompt: string, opts?: { label?: string }) => {
+        if (opts?.label?.startsWith("extractEntities")) {
+          return {
+            mentions: [{ mention: "Sarah Chen", type: "person", variations: ["Sarah"], confidence: 0.95 }],
+          } as T;
+        }
+        if (opts?.label?.startsWith("extractEntityFacts")) {
+          return { [entity.id]: [{ fact: "Owns the launch plan" }] } as T;
+        }
+        return {} as T;
+      },
+    } as GeminiGenerator;
+    const embeddingProvider = {
+      name: "test",
+      dimensions: 3,
+      supportsImages: false,
+      embedTexts: async () => {
+        embeddedSummary = true;
+        return [[0.1, 0.2, 0.3]];
+      },
+    } satisfies EmbeddingProvider;
+
+    await expect(
+      smartEnrichFile(
+        {
+          db,
+          logger: createTestLogger(),
+          generator,
+          embeddingProvider,
+          ensureFresh: async () => {
+            freshnessChecks += 1;
+            if (embeddedSummary) throw stale;
+          },
+        },
+        {
+          id: fileId,
+          fileName: `${fileId}.txt`,
+          content,
+          contentCategory: "document",
+          source: "google_drive",
+          sourcePath: "/",
+          contentHash: null,
+          connectorConfigId: "conn-smart",
+          sourceCreatedAt: null,
+          sourceUpdatedAt: null,
+        },
+      ),
+    ).rejects.toThrow("file changed");
+
+    expect(freshnessChecks).toBeGreaterThan(0);
+    const refreshed = await db
+      .selectFrom("entities")
+      .select("metadata")
+      .where("id", "=", entity.id)
+      .executeTakeFirstOrThrow();
+    expect(JSON.parse(refreshed.metadata ?? "{}")).not.toHaveProperty("learned_facts");
   });
 
   it("persists and materializes engaged_with (person -> company) via v3 prompt", async () => {
