@@ -21,7 +21,9 @@ describe("resolveToolProgress", () => {
 
   it("supports caller-specific fallback values", () => {
     expect(resolveToolProgress(null, "off")).toBe("off");
+    expect(resolveToolProgress(undefined, "off")).toBe("off");
     expect(resolveToolProgress("technical", "off")).toBe("technical");
+    expect(resolveToolProgress("verbose", "off")).toBe("friendly");
   });
 });
 

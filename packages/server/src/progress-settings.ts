@@ -18,7 +18,9 @@ export function resolveToolProgress(
   value: string | null | undefined,
   fallback: ToolProgressCommand = "friendly",
 ): ToolProgressCommand {
-  return TOOL_PROGRESS_OPTIONS.includes(value as ToolProgressCommand) ? (value as ToolProgressCommand) : fallback;
+  if (TOOL_PROGRESS_OPTIONS.includes(value as ToolProgressCommand)) return value as ToolProgressCommand;
+  if (value == null) return fallback;
+  return "friendly";
 }
 
 export function resolveReasoningText(value: unknown, fallback = false): boolean {
