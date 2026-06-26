@@ -175,6 +175,7 @@ describe("buildDailyBriefCandidateContext", () => {
       timezone: "UTC",
       now: NOW,
       adminCanReadAllFiles: false,
+      contentUserEmails: ["agent@example.com"],
     });
 
     expect(context.entityWindowDays).toBe(DAILY_BRIEF_ENTITY_WINDOW_DAYS);
@@ -224,6 +225,7 @@ describe("buildDailyBriefCandidateContext", () => {
       timezone: "UTC",
       now: NOW,
       adminCanReadAllFiles: false,
+      contentUserEmails: ["agent@example.com"],
     });
 
     expect(context.recentEntities).toHaveLength(30);
@@ -248,6 +250,7 @@ describe("buildDailyBriefCandidateContext", () => {
       timezone: "UTC",
       now: NOW,
       adminCanReadAllFiles: false,
+      contentUserEmails: ["admin@example.com"],
     });
 
     const bypassContext = await buildDailyBriefCandidateContext({
@@ -257,10 +260,48 @@ describe("buildDailyBriefCandidateContext", () => {
       timezone: "UTC",
       now: NOW,
       adminCanReadAllFiles: true,
+      contentUserEmails: undefined,
     });
 
     expect(defaultContext.recentEntities).toEqual([]);
     expect(defaultContext.hotFallbackEntities).toEqual([]);
     expect(bypassContext.recentEntities.map((entity) => entity.id)).toEqual(["entity-private"]);
+  });
+
+  it("uses linked provider emails when filtering candidate visibility", async () => {
+    await seedEntity(db, { id: "entity-provider-email", name: "Provider Email Project", hotness: 1 });
+    await seedIndexedFile(db, {
+      id: "file-provider-email",
+      sourceUpdatedAt: "2026-06-24T12:00:00.000Z",
+      restrictedTo: "provider@example.com",
+    });
+    await seedMention(db, {
+      id: "mention-provider-email",
+      entityId: "entity-provider-email",
+      fileId: "file-provider-email",
+    });
+
+    const primaryOnlyContext = await buildDailyBriefCandidateContext({
+      db,
+      user,
+      outputDate: "2026-06-25",
+      timezone: "UTC",
+      now: NOW,
+      adminCanReadAllFiles: false,
+      contentUserEmails: ["agent@example.com"],
+    });
+
+    const linkedEmailContext = await buildDailyBriefCandidateContext({
+      db,
+      user,
+      outputDate: "2026-06-25",
+      timezone: "UTC",
+      now: NOW,
+      adminCanReadAllFiles: false,
+      contentUserEmails: ["agent@example.com", "provider@example.com"],
+    });
+
+    expect(primaryOnlyContext.recentEntities).toEqual([]);
+    expect(linkedEmailContext.recentEntities.map((entity) => entity.id)).toEqual(["entity-provider-email"]);
   });
 });

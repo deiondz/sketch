@@ -1,7 +1,7 @@
 import type { Kysely } from "kysely";
 import { sql } from "kysely";
+import { filterAccessibleFileIds } from "../../connectors/search";
 import type { AgentKnowledgeRefs, AgentOutputItemInput } from "../../db/repositories/agent-outputs";
-import { fileVisibilityPredicate } from "../../db/repositories/connectors";
 import { whereLiveEntity } from "../../db/repositories/entities";
 import type { DB } from "../../db/schema";
 import { parseTimestampMs } from "../../timestamps";
@@ -13,6 +13,7 @@ export const DAILY_BRIEF_ENTITY_WINDOW_DAYS = 7;
 export const DAILY_BRIEF_EVIDENCE_WINDOW_DAYS = 30;
 export const DAILY_BRIEF_RECENT_ENTITY_LIMIT = 30;
 export const DAILY_BRIEF_HOT_FALLBACK_LIMIT = 10;
+const FILE_ACCESS_FILTER_CHUNK_SIZE = 500;
 
 export const DAILY_BRIEF_SECTION_LABELS = {
   todos: ["todo", "in_progress", "blocked", "waiting", "done"],
@@ -135,19 +136,35 @@ function toCandidate(group: CandidateAccumulator, reason: DailyBriefCandidateRea
   };
 }
 
+async function filterVisibleCandidateFileIds(
+  db: Kysely<DB>,
+  fileIds: string[],
+  contentUserEmails: string[] | undefined,
+): Promise<Set<string>> {
+  const uniqueFileIds = [...new Set(fileIds)];
+  const visibleFileIds = new Set<string>();
+  for (let i = 0; i < uniqueFileIds.length; i += FILE_ACCESS_FILTER_CHUNK_SIZE) {
+    const chunk = uniqueFileIds.slice(i, i + FILE_ACCESS_FILTER_CHUNK_SIZE);
+    const visibleChunk = await filterAccessibleFileIds(db, chunk, contentUserEmails);
+    for (const fileId of visibleChunk) visibleFileIds.add(fileId);
+  }
+  return visibleFileIds;
+}
+
 export async function buildDailyBriefCandidateContext({
   db,
   user,
   now,
   adminCanReadAllFiles,
+  contentUserEmails,
 }: AgentRuntimeContextParams): Promise<DailyBriefCandidateContext> {
   const evidenceSinceMs = now.getTime() - DAILY_BRIEF_EVIDENCE_WINDOW_DAYS * DAY_MS;
   const entitySinceMs = now.getTime() - DAILY_BRIEF_ENTITY_WINDOW_DAYS * DAY_MS;
   const evidenceSince = new Date(evidenceSinceMs).toISOString();
   const entitySince = new Date(entitySinceMs).toISOString();
-  const viewer = { email: user.email, isAdmin: user.auth_role === "admin" && adminCanReadAllFiles };
+  const candidateUserEmails = user.auth_role === "admin" && adminCanReadAllFiles ? undefined : contentUserEmails;
 
-  let query = db
+  const query = db
     .selectFrom("entity_mentions")
     .innerJoin("indexed_files", "indexed_files.id", "entity_mentions.indexed_file_id")
     .innerJoin("entities", "entities.id", "entity_mentions.entity_id")
@@ -175,11 +192,15 @@ export async function buildDailyBriefCandidateContext({
       )`,
     );
 
-  if (!viewer.isAdmin) query = query.where(fileVisibilityPredicate(viewer));
-
   const rows = await query.execute();
+  const visibleFileIds = await filterVisibleCandidateFileIds(
+    db,
+    rows.map((row) => row.indexed_file_id),
+    candidateUserEmails,
+  );
   const byEntity = new Map<string, CandidateAccumulator>();
   for (const row of rows as CandidateMentionRow[]) {
+    if (!visibleFileIds.has(row.indexed_file_id)) continue;
     const rowActivityMs = activityMs(row);
     if (rowActivityMs === null || rowActivityMs < evidenceSinceMs) continue;
     const existing = byEntity.get(row.entity_id);

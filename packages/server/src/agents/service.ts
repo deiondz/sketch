@@ -492,6 +492,11 @@ export class AgentRunService {
     try {
       const now = new Date();
       const settings = await this.deps.settings.get();
+      const adminCanReadAllFiles = settings?.admin_can_read_all_files === 1;
+      const contentUserEmails =
+        user.auth_role === "admin" && adminCanReadAllFiles
+          ? undefined
+          : await this.deps.users.getAllEmailsForUser(user.id);
       const [sameDayPrevious, previousDay, definitionContext] = await Promise.all([
         this.getLatestForUser(def.key, user.id, output.output_date),
         this.getLatestForUser(def.key, user.id, addDays(output.output_date, -1)),
@@ -502,7 +507,8 @@ export class AgentRunService {
               outputDate: output.output_date,
               timezone: output.timezone,
               now,
-              adminCanReadAllFiles: settings?.admin_can_read_all_files === 1,
+              adminCanReadAllFiles,
+              contentUserEmails,
             })
           : Promise.resolve({}),
       ]);
