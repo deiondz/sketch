@@ -4,6 +4,7 @@ import { filterAccessibleFileIds } from "../../connectors/search";
 import type { AgentKnowledgeRefs, AgentOutputItemInput } from "../../db/repositories/agent-outputs";
 import { whereLiveEntity } from "../../db/repositories/entities";
 import type { DB } from "../../db/schema";
+import { parseOnceSchedule } from "../../scheduler/parse-once";
 import { parseTimestampMs } from "../../timestamps";
 import type { AgentApiItem, AgentDefinition, AgentRuntimeContextParams, AgentStoredItem } from "../types";
 
@@ -85,6 +86,7 @@ export type DailyBriefCandidateEntity = {
 export type DailyBriefCandidateContext = {
   entityWindowDays: number;
   evidenceWindowDays: number;
+  windowEnd: string;
   entitySince: string;
   evidenceSince: string;
   recentEntityLimit: number;
@@ -151,15 +153,25 @@ async function filterVisibleCandidateFileIds(
   return visibleFileIds;
 }
 
+function outputDateWindowEndMs(outputDate: string, timezone: string): number {
+  const parsed = parseOnceSchedule(`${outputDate}T23:59:59.999`, timezone);
+  const ms = parsed.getTime();
+  if (!Number.isFinite(ms)) throw new Error(`Invalid Daily Brief output date: ${outputDate}`);
+  return ms;
+}
+
 export async function buildDailyBriefCandidateContext({
   db,
-  user,
-  now,
+  outputDate,
+  timezone,
   adminCanReadAllFiles,
   contentUserEmails,
+  user,
 }: AgentRuntimeContextParams): Promise<DailyBriefCandidateContext> {
-  const evidenceSinceMs = now.getTime() - DAILY_BRIEF_EVIDENCE_WINDOW_DAYS * DAY_MS;
-  const entitySinceMs = now.getTime() - DAILY_BRIEF_ENTITY_WINDOW_DAYS * DAY_MS;
+  const windowEndMs = outputDateWindowEndMs(outputDate, timezone);
+  const evidenceSinceMs = windowEndMs - DAILY_BRIEF_EVIDENCE_WINDOW_DAYS * DAY_MS;
+  const entitySinceMs = windowEndMs - DAILY_BRIEF_ENTITY_WINDOW_DAYS * DAY_MS;
+  const windowEnd = new Date(windowEndMs).toISOString();
   const evidenceSince = new Date(evidenceSinceMs).toISOString();
   const entitySince = new Date(entitySinceMs).toISOString();
   const candidateUserEmails = user.auth_role === "admin" && adminCanReadAllFiles ? undefined : contentUserEmails;
@@ -202,7 +214,7 @@ export async function buildDailyBriefCandidateContext({
   for (const row of rows as CandidateMentionRow[]) {
     if (!visibleFileIds.has(row.indexed_file_id)) continue;
     const rowActivityMs = activityMs(row);
-    if (rowActivityMs === null || rowActivityMs < evidenceSinceMs) continue;
+    if (rowActivityMs === null || rowActivityMs < evidenceSinceMs || rowActivityMs > windowEndMs) continue;
     const existing = byEntity.get(row.entity_id);
     const group = existing ?? {
       id: row.entity_id,
@@ -241,6 +253,7 @@ export async function buildDailyBriefCandidateContext({
   return {
     entityWindowDays: DAILY_BRIEF_ENTITY_WINDOW_DAYS,
     evidenceWindowDays: DAILY_BRIEF_EVIDENCE_WINDOW_DAYS,
+    windowEnd,
     entitySince,
     evidenceSince,
     recentEntityLimit: DAILY_BRIEF_RECENT_ENTITY_LIMIT,
@@ -399,7 +412,7 @@ const DAILY_BRIEF_INSTRUCTIONS = [
   "- Output a complete new brief snapshot, not patches.",
   "- Return at most the per-section item cap given in the runtime context `maxItemsPerSection` field.",
   "- The runtime context includes `dailyBriefCandidateContext`. Start from `recentEntities` there; then consider `hotFallbackEntities` as a safety net for important entities just outside the recent window.",
-  "- `dailyBriefCandidateContext.entityWindowDays` is the entity activity window and `dailyBriefCandidateContext.evidenceWindowDays` is the evidence window. Use `dailyBriefCandidateContext.evidenceSince` for GetEntityContext `since` and Search `after` filters.",
+  "- `dailyBriefCandidateContext.entityWindowDays` is the entity activity window and `dailyBriefCandidateContext.evidenceWindowDays` is the evidence window. Use `dailyBriefCandidateContext.evidenceSince` for GetEntityContext `since`; for Search use `after: evidenceSince` and `before: windowEnd`.",
   "- Do not include stale historically-hot entities unless they appear in `dailyBriefCandidateContext` or fresh tool results inside the evidence window.",
   "- For each candidate entity you use, inspect recent context with GetEntityContext before finalizing the item unless a Search result already gives enough evidence.",
   "- Every item must include at least one real entityId or fileId in knowledgeRefs.",

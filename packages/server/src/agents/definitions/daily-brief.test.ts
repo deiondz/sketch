@@ -125,6 +125,7 @@ describe("dailyBriefDefinition.buildInstructions", () => {
     expect(instructions).toContain("`focus` field");
     expect(instructions).toContain("dailyBriefCandidateContext");
     expect(instructions).toContain("evidenceSince");
+    expect(instructions).toContain("windowEnd");
 
     expect(instructions).toContain("todos:");
     expect(instructions).toContain("customer_updates:");
@@ -180,8 +181,9 @@ describe("buildDailyBriefCandidateContext", () => {
 
     expect(context.entityWindowDays).toBe(DAILY_BRIEF_ENTITY_WINDOW_DAYS);
     expect(context.evidenceWindowDays).toBe(DAILY_BRIEF_EVIDENCE_WINDOW_DAYS);
-    expect(context.entitySince).toBe("2026-06-18T08:00:00.000Z");
-    expect(context.evidenceSince).toBe("2026-05-26T08:00:00.000Z");
+    expect(context.windowEnd).toBe("2026-06-25T23:59:59.999Z");
+    expect(context.entitySince).toBe("2026-06-18T23:59:59.999Z");
+    expect(context.evidenceSince).toBe("2026-05-26T23:59:59.999Z");
     expect(context.recentEntities.map((entity) => entity.id)).toEqual(["entity-recent"]);
     expect(context.hotFallbackEntities.map((entity) => entity.id)).toEqual(["entity-hot"]);
     expect(context.recentEntities[0]).toMatchObject({
@@ -303,5 +305,30 @@ describe("buildDailyBriefCandidateContext", () => {
 
     expect(primaryOnlyContext.recentEntities).toEqual([]);
     expect(linkedEmailContext.recentEntities.map((entity) => entity.id)).toEqual(["entity-provider-email"]);
+  });
+
+  it("anchors candidate windows to the requested output date instead of the current wall clock", async () => {
+    await seedEntity(db, { id: "entity-historical", name: "Historical Project", hotness: 1 });
+    await seedEntity(db, { id: "entity-future", name: "Future Project", hotness: 100 });
+    await seedIndexedFile(db, { id: "file-historical", sourceUpdatedAt: "2026-06-15T12:00:00.000Z" });
+    await seedIndexedFile(db, { id: "file-future", sourceUpdatedAt: "2026-06-24T12:00:00.000Z" });
+    await seedMention(db, { id: "mention-historical", entityId: "entity-historical", fileId: "file-historical" });
+    await seedMention(db, { id: "mention-future", entityId: "entity-future", fileId: "file-future" });
+
+    const context = await buildDailyBriefCandidateContext({
+      db,
+      user,
+      outputDate: "2026-06-15",
+      timezone: "Asia/Kolkata",
+      now: NOW,
+      adminCanReadAllFiles: false,
+      contentUserEmails: ["agent@example.com"],
+    });
+
+    expect(context.windowEnd).toBe("2026-06-15T18:29:59.999Z");
+    expect(context.entitySince).toBe("2026-06-08T18:29:59.999Z");
+    expect(context.evidenceSince).toBe("2026-05-16T18:29:59.999Z");
+    expect(context.recentEntities.map((entity) => entity.id)).toEqual(["entity-historical"]);
+    expect(context.hotFallbackEntities).toEqual([]);
   });
 });
