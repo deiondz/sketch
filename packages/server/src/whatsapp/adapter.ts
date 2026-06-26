@@ -142,6 +142,10 @@ function referencesQuotedMessage(text: string): boolean {
   return /\b(this|that|it|above|same|ye|yeh|yea|isse|isko|iska|iski|iske|iss)\b/i.test(text);
 }
 
+function needsQuotedMessageContext(text: string, currentAttachments: Attachment[]): boolean {
+  return referencesQuotedMessage(text) || (text.trim().length === 0 && currentAttachments.length === 0);
+}
+
 function hasQuotedMessageContent(quotedMessage: QuotedMessageContext | undefined): boolean {
   return Boolean(quotedMessage && (quotedMessage.text.trim().length > 0 || quotedMessage.attachments.length > 0));
 }
@@ -453,7 +457,11 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
         });
         if (!capture.inserted || !capture.captured) return;
         const quotedMessage = await resolveQuotedMessageContext(message, capture.conversation.id);
-        if (message.quotedMessage && !hasQuotedMessageContent(quotedMessage) && referencesQuotedMessage(message.text)) {
+        if (
+          message.quotedMessage &&
+          !hasQuotedMessageContent(quotedMessage) &&
+          needsQuotedMessageContext(message.text, capture.captured.attachments)
+        ) {
           const finalText = buildMissingQuotedContextMessage();
           const sent = await whatsapp.sendText(deliveryJid, finalText);
           await captureBotReply({
@@ -775,7 +783,11 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
       });
       if (!capture.inserted || !capture.captured) return;
       const quotedMessage = await resolveQuotedMessageContext(message, capture.conversation.id);
-      if (message.quotedMessage && !hasQuotedMessageContent(quotedMessage) && referencesQuotedMessage(message.text)) {
+      if (
+        message.quotedMessage &&
+        !hasQuotedMessageContent(quotedMessage) &&
+        needsQuotedMessageContext(message.text, capture.captured.attachments)
+      ) {
         const onFinalMessage = createWhatsAppMessageHandler(whatsapp, groupJid, message.rawMessage as WAMessage);
         const finalText = buildMissingQuotedContextMessage();
         const sent = await onFinalMessage(finalText);
