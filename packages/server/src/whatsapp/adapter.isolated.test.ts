@@ -1245,8 +1245,10 @@ describe("whatsapp/adapter", () => {
       expect(deps.repos.conversations.findMessageByProviderMessageId).toHaveBeenCalledWith(1, "parent-wa-id");
       const agentCall = vi.mocked(deps.runAgent).mock.calls[0][0];
       expect(agentCall.userMessage).toContain("<quoted_message>");
-      expect(agentCall.userMessage).toContain("sender: Bob (4444@s.whatsapp.net)");
-      expect(agentCall.userMessage).toContain("messageId=41");
+      expect(agentCall.userMessage).toContain("sender: Bob");
+      expect(agentCall.userMessage).not.toContain("sender: Bob (4444@s.whatsapp.net)");
+      expect(agentCall.userMessage).not.toContain("messageId=41");
+      expect(agentCall.userMessage).not.toContain("providerMessageId: parent-wa-id");
       expect(agentCall.userMessage).toContain("text: Checkout fails after payment");
       expect(agentCall.userMessage).not.toContain("fallback should not be used");
     });
@@ -1277,8 +1279,8 @@ describe("whatsapp/adapter", () => {
 
       const agentCall = vi.mocked(deps.runAgent).mock.calls[0][0];
       expect(agentCall.userMessage).toContain("<quoted_message>");
-      expect(agentCall.userMessage).toContain("sender: 4444@s.whatsapp.net (4444@s.whatsapp.net)");
-      expect(agentCall.userMessage).toContain("providerMessageId: parent-wa-id");
+      expect(agentCall.userMessage).not.toContain("sender: 4444@s.whatsapp.net");
+      expect(agentCall.userMessage).not.toContain("providerMessageId: parent-wa-id");
       expect(agentCall.userMessage).toContain("text: Quoted fallback issue text");
     });
 

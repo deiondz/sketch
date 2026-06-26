@@ -328,7 +328,6 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
 
     return {
       providerMessageId: quoted.providerMessageId,
-      senderName: quoted.participantJid ?? "Quoted WhatsApp message",
       senderJid: quoted.participantJid,
       text: quoted.text,
       attachments: [],

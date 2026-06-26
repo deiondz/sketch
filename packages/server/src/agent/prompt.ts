@@ -59,7 +59,7 @@ export interface ConversationBacklogContext {
 export interface QuotedMessageContext {
   id?: number;
   providerMessageId: string;
-  senderName: string;
+  senderName?: string | null;
   senderJid?: string | null;
   text: string;
   attachments: Attachment[];
@@ -158,17 +158,13 @@ function renderQuotedMessageLines(
 ): string[] {
   if (!quotedMessage) return [];
 
-  const senderJid = quotedMessage.senderJid ? ` (${quotedMessage.senderJid})` : "";
-  const messageLabel = quotedMessage.id
-    ? `messageId=${quotedMessage.id}`
-    : `providerMessageId=${quotedMessage.providerMessageId}`;
   const lines = [
-    'The current message is a WhatsApp reply to this message. Treat references like "this", "it", "above", or "ye" as referring to this quoted message.',
-    `sender: ${quotedMessage.senderName}${senderJid}`,
-    messageLabel,
-    `providerMessageId: ${quotedMessage.providerMessageId}`,
+    "The current message is a WhatsApp reply to this quoted message.",
     `text: ${quotedMessage.text || (quotedMessage.attachments.length > 0 ? "See attached files." : "")}`,
   ];
+  if (quotedMessage.senderName?.trim()) {
+    lines.splice(1, 0, `sender: ${quotedMessage.senderName}`);
+  }
   if (quotedMessage.attachments.length > 0) {
     lines.push(formatAttachmentsForPrompt(quotedMessage.attachments, attachmentOptions));
   }

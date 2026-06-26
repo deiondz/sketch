@@ -889,10 +889,11 @@ describe("buildSketchContext", () => {
       });
 
       expect(result).toContain("<quoted_message>");
-      expect(result).toContain("The current message is a WhatsApp reply to this message.");
-      expect(result).toContain("sender: Bob (111@s.whatsapp.net)");
-      expect(result).toContain("messageId=42");
-      expect(result).toContain("providerMessageId: wa-parent-1");
+      expect(result).toContain("The current message is a WhatsApp reply to this quoted message.");
+      expect(result).toContain("sender: Bob");
+      expect(result).not.toContain("111@s.whatsapp.net");
+      expect(result).not.toContain("messageId=42");
+      expect(result).not.toContain("providerMessageId: wa-parent-1");
       expect(result).toContain("text: Checkout keeps failing for paid members");
     });
 
