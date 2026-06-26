@@ -1205,7 +1205,14 @@ describe("whatsapp/adapter", () => {
         isBot: false,
         addressedToSketch: false,
         text: "Checkout fails after payment",
-        attachments: [],
+        attachments: [
+          {
+            originalName: "checkout.png",
+            mimeType: "image/png",
+            localPath: "/tmp/test-data/workspaces/wa-group-g1/attachments/checkout.png",
+            sizeBytes: 123,
+          },
+        ],
         providerThreadId: null,
         providerParentMessageId: null,
         isThreadReply: false,
@@ -1250,6 +1257,12 @@ describe("whatsapp/adapter", () => {
       expect(agentCall.userMessage).not.toContain("messageId=41");
       expect(agentCall.userMessage).not.toContain("providerMessageId: parent-wa-id");
       expect(agentCall.userMessage).toContain("text: Checkout fails after payment");
+      expect(agentCall.attachments).toEqual([
+        expect.objectContaining({
+          originalName: "checkout.png",
+          localPath: "/tmp/test-data/workspaces/wa-group-g1/attachments/checkout.png",
+        }),
+      ]);
       expect(agentCall.userMessage).not.toContain("fallback should not be used");
     });
 

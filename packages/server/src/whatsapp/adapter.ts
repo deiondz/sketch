@@ -541,6 +541,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
             visionAnalysisEnabled: visualAnalysisAllowed,
           };
           const userMessage = buildSketchContext(sketchContext);
+          const agentAttachments = [...attachments, ...(quotedMessage?.attachments ?? [])];
 
           const waTaskContext = {
             platform: "whatsapp" as const,
@@ -576,7 +577,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
             botName: settingsRow?.bot_name,
             visionConfig,
             blockedReadPaths: getImageAttachmentPathsFromSketchContext(sketchContext),
-            attachments: attachments.length > 0 ? attachments : undefined,
+            attachments: agentAttachments.length > 0 ? agentAttachments : undefined,
             integrationMcpServers: waIntegrationMcpServers,
             loadIntegrationProvider,
             contextType: "dm",
@@ -852,6 +853,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
           visionAnalysisEnabled: visualAnalysisAllowed,
         };
         const userMessage = buildSketchContext(sketchContext);
+        const agentAttachments = [...attachments, ...(quotedMessage?.attachments ?? [])];
 
         const onFinalMessage = createWhatsAppMessageHandler(whatsapp, groupJid, message.rawMessage as WAMessage);
         const progressSettings = resolveProgressDisplaySettings(existingGroup ?? {});
@@ -887,7 +889,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppBot, deps: WhatsAppAdapte
           botName: settingsRow?.bot_name,
           visionConfig,
           blockedReadPaths: getImageAttachmentPathsFromSketchContext(sketchContext),
-          attachments: attachments.length > 0 ? attachments : undefined,
+          attachments: agentAttachments.length > 0 ? agentAttachments : undefined,
           integrationMcpServers,
           loadIntegrationProvider,
           contextType: "channel_mention",
