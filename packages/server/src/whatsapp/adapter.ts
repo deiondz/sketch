@@ -143,7 +143,8 @@ function referencesQuotedMessage(text: string): boolean {
 }
 
 function needsQuotedMessageContext(text: string, currentAttachments: Attachment[]): boolean {
-  return referencesQuotedMessage(text) || (text.trim().length === 0 && currentAttachments.length === 0);
+  if (currentAttachments.length === 0) return true;
+  return referencesQuotedMessage(text);
 }
 
 function hasQuotedMessageContent(quotedMessage: QuotedMessageContext | undefined): boolean {
