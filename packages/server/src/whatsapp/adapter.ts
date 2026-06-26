@@ -142,9 +142,20 @@ function referencesQuotedMessage(text: string): boolean {
   return /\b(this|that|it|above|same|ye|yeh|yea|isse|isko|iska|iski|iske|iss)\b/i.test(text);
 }
 
+function isAmbiguousQuotedAction(text: string): boolean {
+  const normalized = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/u, "")
+    .replace(/\s+/gu, " ");
+  if (!normalized) return true;
+  if (/^(please\s+)?(summari[sz]e|explain|translate|reply|respond)$/u.test(normalized)) return true;
+  return /^(please\s+)?(create|make|file|open|log)(\s+(a|an))?\s+(ticket|task|issue|bug)$/u.test(normalized);
+}
+
 function needsQuotedMessageContext(text: string, currentAttachments: Attachment[]): boolean {
-  if (currentAttachments.length === 0) return true;
-  return referencesQuotedMessage(text);
+  if (referencesQuotedMessage(text)) return true;
+  return currentAttachments.length === 0 && isAmbiguousQuotedAction(text);
 }
 
 function hasQuotedMessageContent(quotedMessage: QuotedMessageContext | undefined): boolean {

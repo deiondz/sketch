@@ -1399,6 +1399,39 @@ describe("whatsapp/adapter", () => {
       expect(deps.repos.conversations.updateWatermark).toHaveBeenCalledWith(1, expect.any(Number));
     });
 
+    it("runs the agent when an unreadable quoted context reply is self-contained", async () => {
+      const deps = makeDeps();
+      const rawMessage = { key: { remoteJid: "group@g.us", id: "child-wa-id" } };
+      const { mock, getHandler } = createMockWhatsApp();
+      wireWhatsAppHandlers(mock as never, deps);
+      const handler = getHandler();
+
+      await handler({
+        type: "group",
+        text: "what's the weather?",
+        jid: "group@g.us",
+        messageId: "child-wa-id",
+        pushName: "Alice",
+        rawMessage,
+        isMentioned: true,
+        senderJid: "5555@s.whatsapp.net",
+        senderPhone: "+5555",
+        quotedMessage: {
+          providerMessageId: "missing-parent",
+          participantJid: "4444@s.whatsapp.net",
+          text: "",
+        },
+      });
+      await flush();
+
+      expect(mock.sendText).not.toHaveBeenCalledWith(
+        "group@g.us",
+        expect.stringContaining("I can see you're replying to a message"),
+        { quoted: rawMessage },
+      );
+      expect(deps.runAgent).toHaveBeenCalledOnce();
+    });
+
     it("passes MCP servers to agent for group mentions", async () => {
       const mcpServers = { canvas: { type: "http" as const, url: "https://mcp.test" } };
       const deps = makeDeps({
