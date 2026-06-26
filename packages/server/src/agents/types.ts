@@ -42,6 +42,7 @@ export interface AgentRuntimeContextParams {
   outputDate: string;
   timezone: string;
   now: Date;
+  adminCanReadAllFiles: boolean;
 }
 
 /**

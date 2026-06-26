@@ -11,10 +11,19 @@ import {
 
 const NOW = new Date("2026-06-25T08:00:00.000Z");
 
-async function seedUser(db: Kysely<DB>, id = "user-1"): Promise<Selectable<UsersTable>> {
+async function seedUser(
+  db: Kysely<DB>,
+  params: { id?: string; email?: string; authRole?: "member" | "admin" } = {},
+): Promise<Selectable<UsersTable>> {
+  const id = params.id ?? "user-1";
   await db
     .insertInto("users")
-    .values({ id, name: "Agent User", email: "agent@example.com", auth_role: "member" })
+    .values({
+      id,
+      name: "Agent User",
+      email: params.email ?? "agent@example.com",
+      auth_role: params.authRole ?? "member",
+    })
     .execute();
   return db.selectFrom("users").selectAll().where("id", "=", id).executeTakeFirstOrThrow();
 }
@@ -165,6 +174,7 @@ describe("buildDailyBriefCandidateContext", () => {
       outputDate: "2026-06-25",
       timezone: "UTC",
       now: NOW,
+      adminCanReadAllFiles: false,
     });
 
     expect(context.entityWindowDays).toBe(DAILY_BRIEF_ENTITY_WINDOW_DAYS);
@@ -213,10 +223,44 @@ describe("buildDailyBriefCandidateContext", () => {
       outputDate: "2026-06-25",
       timezone: "UTC",
       now: NOW,
+      adminCanReadAllFiles: false,
     });
 
     expect(context.recentEntities).toHaveLength(30);
     expect(context.hotFallbackEntities.map((entity) => entity.id)).toEqual(["entity-fallback"]);
     expect(context.hotFallbackEntities[0].evidenceCountLast7Days).toBe(0);
+  });
+
+  it("honors the admin content-read setting when building candidate context", async () => {
+    user = await seedUser(db, { id: "admin-user", email: "admin@example.com", authRole: "admin" });
+    await seedEntity(db, { id: "entity-private", name: "Private Project", hotness: 50 });
+    await seedIndexedFile(db, {
+      id: "file-private",
+      sourceUpdatedAt: "2026-06-24T12:00:00.000Z",
+      restrictedTo: "someone-else@example.com",
+    });
+    await seedMention(db, { id: "mention-private", entityId: "entity-private", fileId: "file-private" });
+
+    const defaultContext = await buildDailyBriefCandidateContext({
+      db,
+      user,
+      outputDate: "2026-06-25",
+      timezone: "UTC",
+      now: NOW,
+      adminCanReadAllFiles: false,
+    });
+
+    const bypassContext = await buildDailyBriefCandidateContext({
+      db,
+      user,
+      outputDate: "2026-06-25",
+      timezone: "UTC",
+      now: NOW,
+      adminCanReadAllFiles: true,
+    });
+
+    expect(defaultContext.recentEntities).toEqual([]);
+    expect(defaultContext.hotFallbackEntities).toEqual([]);
+    expect(bypassContext.recentEntities.map((entity) => entity.id)).toEqual(["entity-private"]);
   });
 });

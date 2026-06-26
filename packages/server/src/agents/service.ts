@@ -491,8 +491,8 @@ export class AgentRunService {
 
     try {
       const now = new Date();
-      const [settings, sameDayPrevious, previousDay, definitionContext] = await Promise.all([
-        this.deps.settings.get(),
+      const settings = await this.deps.settings.get();
+      const [sameDayPrevious, previousDay, definitionContext] = await Promise.all([
         this.getLatestForUser(def.key, user.id, output.output_date),
         this.getLatestForUser(def.key, user.id, addDays(output.output_date, -1)),
         def.buildRuntimeContext
@@ -502,10 +502,10 @@ export class AgentRunService {
               outputDate: output.output_date,
               timezone: output.timezone,
               now,
+              adminCanReadAllFiles: settings?.admin_can_read_all_files === 1,
             })
           : Promise.resolve({}),
       ]);
-      void settings;
       const runtimeContext = {
         agentKey: def.key,
         agentVersion: def.version,

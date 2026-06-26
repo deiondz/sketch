@@ -139,12 +139,13 @@ export async function buildDailyBriefCandidateContext({
   db,
   user,
   now,
+  adminCanReadAllFiles,
 }: AgentRuntimeContextParams): Promise<DailyBriefCandidateContext> {
   const evidenceSinceMs = now.getTime() - DAILY_BRIEF_EVIDENCE_WINDOW_DAYS * DAY_MS;
   const entitySinceMs = now.getTime() - DAILY_BRIEF_ENTITY_WINDOW_DAYS * DAY_MS;
   const evidenceSince = new Date(evidenceSinceMs).toISOString();
   const entitySince = new Date(entitySinceMs).toISOString();
-  const viewer = { email: user.email, isAdmin: user.auth_role === "admin" };
+  const viewer = { email: user.email, isAdmin: user.auth_role === "admin" && adminCanReadAllFiles };
 
   let query = db
     .selectFrom("entity_mentions")
