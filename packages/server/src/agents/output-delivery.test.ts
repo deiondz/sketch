@@ -5,10 +5,11 @@ import { createSettingsRepository } from "../db/repositories/settings";
 import type { DB } from "../db/schema";
 import type { SlackBot } from "../slack/bot";
 import { createTestDb, createTestLogger } from "../test-utils";
-import { WHATSAPP_TEXT_LIMIT } from "../whatsapp/chunking";
+import { WHATSAPP_TEXT_LIMIT, chunkText } from "../whatsapp/chunking";
 import type { WhatsAppRuntime } from "../whatsapp/runtime";
 import { dailyBriefDefinition } from "./definitions/daily-brief";
 import { createAgentOutputDeliveryService } from "./output-delivery";
+import { renderAgentOutputForDelivery } from "./output-renderer";
 
 function createMockWhatsApp(overrides: Partial<WhatsAppRuntime> = {}): WhatsAppRuntime {
   return {
@@ -394,6 +395,21 @@ describe("createAgentOutputDeliveryService", () => {
         Array.from({ length: 4 }, (_, index) => makeItem(section.key, index)),
       ]),
     );
+    const output = {
+      id: "output-delivery",
+      userId: "user-delivery",
+      agentKey: dailyBriefDefinition.key,
+      outputDate: "2026-06-26",
+      masthead: { title: "Daily Brief", summary: "Executive summary ".repeat(40) },
+      sections,
+    };
+    const rendered = renderAgentOutputForDelivery({
+      title: definition.title,
+      sections: definition.sections,
+      output,
+      platform: "whatsapp",
+    });
+    expect(chunkText(rendered, WHATSAPP_TEXT_LIMIT)).toHaveLength(3);
 
     await expect(
       service.deliver({
@@ -405,14 +421,7 @@ describe("createAgentOutputDeliveryService", () => {
           targetId: "dm:+15551234567",
           label: "Alice",
         },
-        output: {
-          id: "output-delivery",
-          userId: "user-delivery",
-          agentKey: dailyBriefDefinition.key,
-          outputDate: "2026-06-26",
-          masthead: { title: "Daily Brief", summary: "Executive summary ".repeat(40) },
-          sections,
-        },
+        output,
       }),
     ).rejects.toBe(cause);
 
