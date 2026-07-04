@@ -54,6 +54,7 @@ vi.mock("./sketch-tools", () => {
     AutomationArtifactCollector: MockAutomationArtifactCollector,
     IntegrationConnectionCollector: MockIntegrationConnectionCollector,
     UploadCollector: MockUploadCollector,
+    createSketchMcpToolDefinitions: vi.fn().mockReturnValue([]),
     createSketchMcpServer: vi.fn().mockReturnValue({}),
   };
 });
