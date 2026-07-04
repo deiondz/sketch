@@ -1,19 +1,29 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 import { describe, expect, it } from "vitest";
 import { runAgentRuntimeCore } from "./core";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
 import { createAgentRuntimeProvider } from "./provider";
 
-const envPath = [
-  resolve(process.cwd(), ".env"),
-  resolve(process.cwd(), "../.env"),
-  resolve(process.cwd(), "../../.env"),
-].find((path) => existsSync(path));
+function findEnvPath(): string | undefined {
+  let currentPath = process.cwd();
+  for (let depth = 0; depth < 8; depth += 1) {
+    const candidate = resolve(currentPath, ".env");
+    if (existsSync(candidate)) return candidate;
+
+    const parentPath = dirname(currentPath);
+    if (parentPath === currentPath) return undefined;
+    currentPath = parentPath;
+  }
+
+  return undefined;
+}
+
+const envPath = findEnvPath();
 
 if (envPath) {
-  loadDotenv({ path: envPath, override: false });
+  loadDotenv({ path: envPath, override: false, quiet: true });
 }
 
 const LIVE_BEDROCK_ENABLED = process.env.AGENT_RUNTIME_LIVE_BEDROCK === "1";
