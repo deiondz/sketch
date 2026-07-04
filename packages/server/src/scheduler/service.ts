@@ -43,6 +43,7 @@ import { createWorkflowDeliveryCapture } from "./delivery-capture";
 import { parseOnceSchedule } from "./parse-once";
 import { getScheduledTaskRowQueueKey } from "./queue-key";
 import type { ScheduledTask } from "./types";
+import { resolveAgentRuntimeProviderConfigFromSettings } from "../agent/runtime/provider";
 
 export interface TaskSchedulerDeps {
   db: Kysely<DB>;
@@ -204,6 +205,8 @@ export class TaskScheduler {
       sendMessage: sendMessage ?? undefined,
       recordWorkflowStep: this.deps.recordWorkflowStep,
       limitAgentExecution: this.deps.limitAgentExecution,
+      loadAgentRuntimeProviderConfig: async () =>
+        resolveAgentRuntimeProviderConfigFromSettings(await this.deps.settingsRepo.get()),
     });
 
     const now = new Date().toISOString();
@@ -513,6 +516,8 @@ export class TaskScheduler {
       sendDm: this.deps.sendDm,
       recordWorkflowStep: this.deps.recordWorkflowStep,
       limitAgentExecution: this.deps.limitAgentExecution,
+      loadAgentRuntimeProviderConfig: async () =>
+        resolveAgentRuntimeProviderConfigFromSettings(await this.deps.settingsRepo.get()),
       stepId,
       input: options.input,
       useLatestUpstreamOutput: options.useLatestUpstreamOutput,
