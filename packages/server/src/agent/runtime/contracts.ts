@@ -347,6 +347,17 @@ export interface AgentRuntimeCompactionSummaryMarker {
   trigger: "auto" | "manual";
 }
 
+export type AgentRuntimeCompactionSummaryPayload =
+  | {
+      behavior: "summary";
+      summary: string;
+    }
+  | {
+      behavior: "empty_summary_pi_quirk";
+      summary: "";
+      testCoverage: "required";
+    };
+
 export interface AgentRuntimeToolCallResultPairBoundary {
   toolUseId: string;
   toolCallSeq: number;
@@ -371,10 +382,26 @@ export interface AgentRuntimePersistedCompactionRow {
   role: Extract<AgentRuntimeMessageRole, "system" | "user">;
   content: {
     marker: AgentRuntimeCompactionSummaryMarker;
-    summary: string;
+    summary: AgentRuntimeCompactionSummaryPayload;
   };
   replacedPrefixStartSeq: number;
   replacedPrefixEndSeq: number;
   keepRecentTail: AgentRuntimeKeepRecentTailBoundary;
   created_at: string;
+}
+
+export type AgentRuntimeCacheBreakpointTarget = "system_prompt" | "last_message";
+
+export interface AgentRuntimeCacheBreakpointReanchorDirective {
+  behavior: "reanchor_after_compaction";
+  targets: readonly AgentRuntimeCacheBreakpointTarget[];
+  anchorAfterSeq: number;
+  reason: "summary_replaces_truncated_prefix";
+}
+
+export interface AgentRuntimeCompactionResult {
+  trigger: Extract<AgentRuntimeCompactionTrigger, { behavior: "compact" }>;
+  persistedSummaryRow: AgentRuntimePersistedCompactionRow;
+  cacheBreakpointReanchor: AgentRuntimeCacheBreakpointReanchorDirective;
+  keepRecentTail: AgentRuntimeKeepRecentTailBoundary;
 }
