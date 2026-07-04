@@ -559,6 +559,13 @@ describe("createCanUseTool", () => {
       expect(result.behavior).toBe("allow");
     });
 
+    it("allows literal relative workspace commands", async () => {
+      const catResult = await canUseTool("Bash", { command: "cat notes.txt" });
+      const lsResult = await canUseTool("Bash", { command: "ls ./sub" });
+      expect(catResult.behavior).toBe("allow");
+      expect(lsResult.behavior).toBe("allow");
+    });
+
     it("allows command referencing ~/.claude path", async () => {
       const result = await canUseTool("Bash", { command: `cat ${claudeDir}/skills/canvas/SKILL.md` });
       expect(result.behavior).toBe("allow");
@@ -598,8 +605,25 @@ describe("createCanUseTool", () => {
       expect(result.message).toContain("must operate within your workspace");
     });
 
+    it.each([
+      "cat $HOME/.ssh/id_rsa",
+      "cat $(printf /etc/passwd)",
+      "cat ${HOME}/x",
+      "cat ~/secret",
+      "cat `printf /etc`",
+    ])("denies Bash commands that construct paths through shell expansion: %s", async (command) => {
+      const result = await canUseTool("Bash", { command });
+      expectDeny(result);
+      expect(result.message).toContain("must use literal paths within the workspace");
+    });
+
     it("allows command referencing the absolute workspace path", async () => {
       const result = await canUseTool("Bash", { command: `cat ${workspace}/file.txt` });
+      expect(result.behavior).toBe("allow");
+    });
+
+    it("allows Canvas CLI as the first executable after shell-expansion checks", async () => {
+      const result = await canUseTool("Bash", { command: "$CANVAS_CLI search foo" });
       expect(result.behavior).toBe("allow");
     });
 
@@ -619,14 +643,19 @@ describe("createCanUseTool", () => {
       expect(result.behavior).toBe("allow");
     });
 
-    it.each(["echo CANVAS_CLI; cat /etc/passwd", 'CANVAS_NOTE="$CANVAS_CLI" echo CANVAS_CLI; cat /etc/passwd'])(
-      "denies commands that only mention Canvas CLI after the first executable: %s",
-      async (command) => {
-        const result = await canUseTool("Bash", { command });
-        expectDeny(result);
-        expect(result.message).toContain("must operate within your workspace");
-      },
-    );
+    it("denies commands that only mention Canvas CLI after the first executable", async () => {
+      const result = await canUseTool("Bash", { command: "echo CANVAS_CLI; cat /etc/passwd" });
+      expectDeny(result);
+      expect(result.message).toContain("must operate within your workspace");
+    });
+
+    it("denies non-carveout Canvas CLI variable expansion before literal path scanning", async () => {
+      const result = await canUseTool("Bash", {
+        command: 'CANVAS_NOTE="$CANVAS_CLI" echo CANVAS_CLI; cat /etc/passwd',
+      });
+      expectDeny(result);
+      expect(result.message).toContain("must use literal paths within the workspace");
+    });
   });
 
   describe("edge cases", () => {

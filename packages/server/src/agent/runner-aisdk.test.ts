@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LanguageModel, simulateReadableStream } from "ai";
@@ -9,6 +9,7 @@ import { createAgentMessagesRepository } from "../db/repositories/agent-messages
 import { createSettingsRepository } from "../db/repositories/settings";
 import type { DB } from "../db/schema";
 import { createApp } from "../http";
+import type { IntegrationProvider } from "../integrations/types";
 import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
 import { type RunAgentParams, runAgent } from "./runner";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./runtime/pricing";
@@ -105,6 +106,77 @@ function readThenTextModel(filePath: string, text = "done"): MockLanguageModelV4
   });
 }
 
+function bashThenTextModel(command: string, text = "done"): MockLanguageModelV4 {
+  return new MockLanguageModelV4({
+    provider: "mock-anthropic",
+    modelId: "claude-sonnet-4-6",
+    doStream: [
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "tool-bash",
+              toolName: "Bash",
+              input: JSON.stringify({ command }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: undefined },
+              usage: usage(20, 1),
+            },
+          ],
+        }),
+      },
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "text-1" },
+            { type: "text-delta", id: "text-1", delta: text },
+            { type: "text-end", id: "text-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: undefined },
+              usage: usage(10, 2),
+            },
+          ],
+        }),
+      },
+    ],
+  });
+}
+
+function bashThenProviderErrorModel(command: string): MockLanguageModelV4 {
+  return new MockLanguageModelV4({
+    provider: "mock-anthropic",
+    modelId: "claude-sonnet-4-6",
+    doStream: [
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "tool-bash",
+              toolName: "Bash",
+              input: JSON.stringify({ command }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: undefined },
+              usage: usage(20, 1),
+            },
+          ],
+        }),
+      },
+      {
+        stream: simulateReadableStream({
+          chunks: [{ type: "error", error: new Error("provider failed after brokered bash") }],
+        }),
+      },
+    ],
+  });
+}
+
 function mockProvider(model: LanguageModel): AgentRuntimeProvider {
   return {
     provider: "anthropic",
@@ -133,6 +205,52 @@ function capturingProvider(model: LanguageModel, capture: { systemPrompt?: strin
 
 function calledToolNames(model: MockLanguageModelV4): string[] {
   return (model.doStreamCalls[0]?.tools ?? []).map((tool) => String(tool.name)).sort();
+}
+
+async function writeFakeBrokerCli(cliPath: string): Promise<void> {
+  await writeFile(
+    cliPath,
+    `
+const { writeFileSync } = require("node:fs");
+
+const [, , mode, launcherPath, outputFile, agentValue] = process.argv;
+writeFileSync(
+  outputFile,
+  JSON.stringify({
+    mode,
+    launcherPath,
+    agentValue,
+    brokerSecret: process.env.BROKER_TOKEN || "",
+  }),
+);
+process.stdout.write("brokered ok\\n");
+`,
+  );
+}
+
+function brokerCapableProvider(cliPath: string): IntegrationProvider {
+  return {
+    type: "canvas",
+    listConnections: vi.fn().mockResolvedValue([]),
+    listApps: vi.fn().mockResolvedValue({ apps: [], pageInfo: { endCursor: null, hasMore: false } }),
+    initiateConnection: vi.fn().mockResolvedValue({ redirectUrl: "" }),
+    removeConnection: vi.fn().mockResolvedValue(undefined),
+    isBrokerCapable: () => true,
+    getBrokerSpec: vi.fn(() => ({
+      cliPath,
+      credentialEnv: { BROKER_TOKEN: "broker-secret" },
+      launcherEnvName: "CANVAS_CLI",
+    })),
+  };
+}
+
+async function readBrokerCliOutput(outputPath: string): Promise<{
+  mode: string;
+  launcherPath: string;
+  agentValue: string;
+  brokerSecret: string;
+}> {
+  return JSON.parse(await readFile(outputPath, "utf8"));
 }
 
 describe("runAgent AI SDK runtime path", () => {
@@ -647,6 +765,64 @@ describe("runAgent AI SDK runtime path", () => {
     expect(result.pendingIntegrationConnections).toMatchObject([
       { appId: "github", appName: "GitHub", state: "connect" },
     ]);
+  });
+
+  it("passes brokered integration env vars into AI SDK Bash and cleans up after success", async () => {
+    const cliPath = join(workspace, "fake-canvas-cli.cjs");
+    const outputPath = join(workspace, "broker-success.json");
+    await writeFakeBrokerCli(cliPath);
+    const provider = brokerCapableProvider(cliPath);
+    const loadIntegrationProvider = vi.fn().mockResolvedValue(provider);
+    const command = `$CANVAS_CLI env-check "$CANVAS_CLI" "${outputPath}" "$AGENT_ONLY"`;
+
+    const result = await runAgent(
+      makeRunParams(bashThenTextModel(command, "brokered done"), {
+        userEmail: "alice@example.com",
+        loadIntegrationProvider,
+        agentEnv: { AGENT_ONLY: "agent-value" },
+      }),
+    );
+    const brokerOutput = await readBrokerCliOutput(outputPath);
+
+    expect(result.trace.progressEvents).toContainEqual({
+      kind: "tool_use",
+      toolName: "Bash",
+      input: { command },
+    });
+    expect(loadIntegrationProvider).toHaveBeenCalled();
+    expect(provider.getBrokerSpec).toHaveBeenCalledWith({ userEmail: "alice@example.com", claudeConfigDir: workspace });
+    expect(brokerOutput).toMatchObject({
+      mode: "env-check",
+      agentValue: "agent-value",
+      brokerSecret: "broker-secret",
+    });
+    await expect(access(brokerOutput.launcherPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("cleans up brokered integration access when the AI SDK run throws", async () => {
+    const cliPath = join(workspace, "fake-canvas-cli-error.cjs");
+    const outputPath = join(workspace, "broker-error.json");
+    await writeFakeBrokerCli(cliPath);
+    const provider = brokerCapableProvider(cliPath);
+    const command = `$CANVAS_CLI env-check "$CANVAS_CLI" "${outputPath}" "$AGENT_ONLY"`;
+
+    await expect(
+      runAgent(
+        makeRunParams(bashThenProviderErrorModel(command), {
+          userEmail: "alice@example.com",
+          loadIntegrationProvider: vi.fn().mockResolvedValue(provider),
+          agentEnv: { AGENT_ONLY: "agent-value" },
+        }),
+      ),
+    ).rejects.toThrow("Agent runtime provider failed");
+
+    const brokerOutput = await readBrokerCliOutput(outputPath);
+    expect(brokerOutput).toMatchObject({
+      mode: "env-check",
+      agentValue: "agent-value",
+      brokerSecret: "broker-secret",
+    });
+    await expect(access(brokerOutput.launcherPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("uses VisualAnalysis for image handling in the AI SDK runtime when configured", async () => {

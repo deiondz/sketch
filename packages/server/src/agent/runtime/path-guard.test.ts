@@ -183,6 +183,43 @@ describe("agent runtime path guard", () => {
     });
   });
 
+  it("denies Bash commands that construct paths through shell expansion", async () => {
+    await expect(scanRuntimeBashCommand({ command: "cat $HOME/.ssh/id_rsa", scope })).resolves.toMatchObject({
+      behavior: "deny",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat $(printf /etc/passwd)", scope })).resolves.toMatchObject({
+      behavior: "deny",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat ${HOME}/x", scope })).resolves.toMatchObject({
+      behavior: "deny",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat ~/secret", scope })).resolves.toMatchObject({
+      behavior: "deny",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat `printf /etc`", scope })).resolves.toMatchObject({
+      behavior: "deny",
+    });
+  });
+
+  it("allows literal workspace Bash commands after shell-expansion checks", async () => {
+    const subdir = join(workspace, "sub");
+    await mkdir(subdir);
+    await writeFile(join(workspace, "notes.txt"), "notes");
+    await writeFile(join(subdir, "inside.txt"), "inside");
+
+    await expect(scanRuntimeBashCommand({ command: "cat notes.txt", scope })).resolves.toMatchObject({
+      behavior: "allow",
+    });
+    await expect(scanRuntimeBashCommand({ command: "ls ./sub", scope })).resolves.toMatchObject({
+      behavior: "allow",
+    });
+    await expect(
+      scanRuntimeBashCommand({ command: `cat ${join(workspace, "notes.txt")}`, scope }),
+    ).resolves.toMatchObject({
+      behavior: "allow",
+    });
+  });
+
   it("blocks Bash commands that reference relative paths outside allowed roots", async () => {
     const outsideDir = join(root, "outside");
     await mkdir(outsideDir);
@@ -235,6 +272,13 @@ describe("agent runtime path guard", () => {
   it("keeps genuine Canvas CLI invocations outside the generic absolute-path scan", async () => {
     await expect(
       scanRuntimeBashCommand({
+        command: "$CANVAS_CLI search foo",
+        scope,
+        canvasCliEnvVar: "CANVAS_CLI",
+      }),
+    ).resolves.toMatchObject({ behavior: "allow" });
+    await expect(
+      scanRuntimeBashCommand({
         command:
           'CANVAS_LOG=debug "$CANVAS_CLI" direct-execute-action --configured-props \'{"text":"quoted \\"value\\"; pipe | ok","path":"/etc/passwd"}\' --output json',
         scope,
@@ -243,19 +287,29 @@ describe("agent runtime path guard", () => {
     ).resolves.toMatchObject({ behavior: "allow" });
   });
 
-  it.each(["echo CANVAS_CLI; cat /etc/passwd", 'CANVAS_NOTE="$CANVAS_CLI" echo CANVAS_CLI; cat /etc/passwd'])(
-    "scans commands that only mention Canvas CLI after the first executable: %s",
-    async (command) => {
-      await expect(
-        scanRuntimeBashCommand({
-          command,
-          scope,
-          canvasCliEnvVar: "CANVAS_CLI",
-        }),
-      ).resolves.toMatchObject({
-        behavior: "deny",
-        blockedPath: "/etc/passwd",
-      });
-    },
-  );
+  it("scans commands that only mention Canvas CLI after the first executable", async () => {
+    await expect(
+      scanRuntimeBashCommand({
+        command: "echo CANVAS_CLI; cat /etc/passwd",
+        scope,
+        canvasCliEnvVar: "CANVAS_CLI",
+      }),
+    ).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "/etc/passwd",
+    });
+  });
+
+  it("denies non-carveout Canvas CLI variable expansion before literal path scanning", async () => {
+    await expect(
+      scanRuntimeBashCommand({
+        command: 'CANVAS_NOTE="$CANVAS_CLI" echo CANVAS_CLI; cat /etc/passwd',
+        scope,
+        canvasCliEnvVar: "CANVAS_CLI",
+      }),
+    ).resolves.toMatchObject({
+      behavior: "deny",
+      message: expect.stringContaining("must use literal paths within the workspace"),
+    });
+  });
 });

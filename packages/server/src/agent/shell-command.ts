@@ -6,6 +6,10 @@ export interface ShellExecutableToken {
 const SHELL_WHITESPACE = /\s/;
 const SHELL_OPERATOR_CHARS = new Set([";", "&", "|", "<", ">", "(", ")"]);
 const SHELL_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_VARIABLE_NAME_PATTERN = /[A-Za-z_]/;
+
+export const SHELL_PATH_EXPANSION_DENY_MESSAGE =
+  "Access denied: Bash commands must use literal paths within the workspace; shell expansion like $(), backticks, $VAR, or ~ is not permitted here.";
 
 function readShellWord(command: string, start: number): ShellExecutableToken & { end: number } {
   let index = start;
@@ -105,4 +109,65 @@ export function isCanvasCliFirstExecutableToken(command: string, envVarName = "C
     token.raw === `"$${envVarName}"` ||
     token.raw === `"\${${envVarName}}"`
   );
+}
+
+/**
+ * Best-effort lexical containment for Bash path checks pending an OS-level
+ * sandbox. The path guards only reason about literal paths, so shell syntax
+ * that can construct a path at runtime is denied before the command reaches
+ * `/bin/sh -lc`.
+ */
+export function containsShellPathExpansion(command: string): boolean {
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let atWordStart = true;
+
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index];
+    const next = command[index + 1];
+
+    if (char === "\\" && !inSingleQuote) {
+      index += 1;
+      atWordStart = false;
+      continue;
+    }
+
+    if (char === "'" && !inDoubleQuote) {
+      inSingleQuote = !inSingleQuote;
+      atWordStart = false;
+      continue;
+    }
+
+    if (char === '"' && !inSingleQuote) {
+      inDoubleQuote = !inDoubleQuote;
+      atWordStart = false;
+      continue;
+    }
+
+    if (inSingleQuote) {
+      atWordStart = false;
+      continue;
+    }
+
+    if (char === "`") return true;
+    if ((char === "<" || char === ">") && next === "(") return true;
+
+    if (char === "$") {
+      if (next === "(" || next === "{") return true;
+      if (next && SHELL_VARIABLE_NAME_PATTERN.test(next)) return true;
+    }
+
+    if (char === "~" && atWordStart && (next === undefined || next === "/" || SHELL_WHITESPACE.test(next))) {
+      return true;
+    }
+
+    if (SHELL_WHITESPACE.test(char) || SHELL_OPERATOR_CHARS.has(char)) {
+      atWordStart = true;
+      continue;
+    }
+
+    atWordStart = false;
+  }
+
+  return false;
 }

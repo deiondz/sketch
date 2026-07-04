@@ -1,6 +1,10 @@
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isCanvasCliFirstExecutableToken } from "../shell-command";
+import {
+  SHELL_PATH_EXPANSION_DENY_MESSAGE,
+  containsShellPathExpansion,
+  isCanvasCliFirstExecutableToken,
+} from "../shell-command";
 import type {
   AgentRuntimeAllowedRoot,
   AgentRuntimeContainmentAllowReason,
@@ -369,6 +373,14 @@ export async function scanRuntimeBashCommand(params: {
 
   if (params.canvasCliEnvVar && isCanvasCliFirstExecutableToken(params.command, params.canvasCliEnvVar)) {
     return { behavior: "allow" };
+  }
+
+  if (containsShellPathExpansion(params.command)) {
+    return {
+      behavior: "deny",
+      blockedPath: params.command,
+      message: SHELL_PATH_EXPANSION_DENY_MESSAGE,
+    };
   }
 
   for (const absolutePath of extractAbsolutePaths(params.command)) {

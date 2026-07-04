@@ -13,7 +13,11 @@ import { dirname, extname, isAbsolute, join, matchesGlob, relative, resolve } fr
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
 import type { Logger } from "../logger";
-import { isCanvasCliFirstExecutableToken } from "./shell-command";
+import {
+  SHELL_PATH_EXPANSION_DENY_MESSAGE,
+  containsShellPathExpansion,
+  isCanvasCliFirstExecutableToken,
+} from "./shell-command";
 
 export const PERMITTED_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Skill"];
 
@@ -277,6 +281,14 @@ export function createCanUseTool(
 
       if (isCanvasCliFirstExecutableToken(command)) {
         return { behavior: "allow", updatedInput: input };
+      }
+
+      if (containsShellPathExpansion(command)) {
+        logger.warn({ toolName, command, absWorkspace }, "Blocked bash command with shell path expansion");
+        return {
+          behavior: "deny",
+          message: SHELL_PATH_EXPANSION_DENY_MESSAGE,
+        };
       }
 
       const hasAbsolutePath = /(?:^|\s)\/(?!dev\/null|tmp\/)/.test(command);

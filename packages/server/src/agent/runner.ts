@@ -799,217 +799,248 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     orgClaudeDir: params.claudeConfigDir,
     blockedReadPaths: blockedReadPaths.size > 0 ? Array.from(blockedReadPaths) : undefined,
   });
-  const workspaceTools = createAgentRuntimeWorkspaceTools({
-    scope,
-    env: params.agentEnv,
-    toolNames: resolveAgentRuntimeWorkspaceToolNames(params.agentAllowedTools),
-  });
-  const customToolEffects = createAgentRuntimeCustomToolEffects();
-  const customToolsProvider =
-    params.agentRuntimeExtensions?.customTools ??
-    createDefaultAgentRuntimeCustomToolProvider({
-      effects: customToolEffects,
-      transcriptionEnabled: Boolean(transcriptionConfig),
-      visionAnalysisEnabled: visualAnalysisAllowed,
-      visionConfig,
+
+  let integrationAccess: IntegrationAccessResult = { envVars: {}, runtimePaths: [], cleanup: async () => {} };
+  if (params.loadIntegrationProvider && params.claudeConfigDir) {
+    integrationAccess = await startIntegrationAccess({
+      userEmail: params.userEmail ?? null,
+      claudeConfigDir: params.claudeConfigDir,
+      workspaceDir,
+      loadIntegrationProvider: params.loadIntegrationProvider,
+      logger,
     });
-  const customTools = await customToolsProvider.createTools(params);
-  const mcpToolsProvider = params.agentRuntimeExtensions?.mcpTools ?? createDefaultAgentRuntimeMcpToolProvider();
-  const mcpTools = await mcpToolsProvider.createTools(params);
-  const skillsProvider = params.agentRuntimeExtensions?.skills ?? createDefaultAgentRuntimeSkillsProvider();
-  const skillTools = await skillsProvider.createSkillTool(params);
-  const tools = { ...workspaceTools, ...customTools, ...mcpTools, ...skillTools };
-  const baseSessionStore = createDbAgentRuntimeSessionStore(params.db);
-  const sessionStore = {
-    ...baseSessionStore,
-    load: async (id: string) => {
-      try {
-        return await baseSessionStore.load(id);
-      } catch (err) {
-        logger.warn({ err, sessionId: id }, "AI SDK runtime session load failed; starting with fresh history");
-        return [];
-      }
-    },
-  };
-  const currentUserMessage = { role: "user" as const, content: promptContent };
-  const compactionProvider =
-    params.agentRuntimeExtensions?.compaction ??
-    (persistTranscript
-      ? createDefaultAgentRuntimeCompactionProvider({
-          provider,
-          sessionStore,
-          systemPrompt: systemAppend,
-          currentUserMessage,
-          tools,
-          abortSignal: params.abortController?.signal,
-        })
-      : undefined);
-
-  const toolCalls: ToolCallRecord[] = [];
-  const progressEvents: ProgressEvent[] = [];
-  let trailingText = "";
-  let notifiedSessionId = "";
-
-  const notifySessionId = async (nextSessionId: string) => {
-    if (!nextSessionId || nextSessionId === notifiedSessionId) return;
-    notifiedSessionId = nextSessionId;
-    try {
-      await params.onSessionId?.(nextSessionId);
-    } catch (err) {
-      logger.warn({ err }, "Failed to deliver session id notification");
-    }
-  };
-
-  const flushIntermediateText = async () => {
-    if (!trailingText.trim()) return;
-    const event: IntermediateTextProgressEvent = { kind: "intermediate_text", text: trailingText };
-    progressEvents.push(event);
-    trailingText = "";
-    try {
-      await params.onProgressEvent(event);
-    } catch (err) {
-      logger.warn({ err }, "Failed to deliver agent progress event");
-    }
-  };
-
-  const runtimeResult = await (async () => {
-    try {
-      return await runAgentRuntimeCore({
-        provider,
-        prompt: promptContent,
-        systemPrompt: systemAppend,
-        tools,
-        maxTurns: params.maxTurns ?? 100,
-        persistSession: persistTranscript,
-        sessionId,
-        sessionStore,
-        compaction: compactionProvider,
-        abortSignal: params.abortController?.signal,
-        logger,
-        events: {
-          onSessionId: async (nextSessionId) => {
-            sessionId = nextSessionId;
-            await notifySessionId(nextSessionId);
-          },
-          onTextDelta: async (delta) => {
-            trailingText += delta;
-            if (params.onTextDelta) {
-              try {
-                await params.onTextDelta(delta);
-              } catch (err) {
-                logger.warn({ err }, "Failed to deliver assistant text delta");
-              }
-            }
-          },
-          onToolStart: async (event) => {
-            customToolEffects.onToolStart(event);
-            await flushIntermediateText();
-            const startedAt = Date.now();
-            const toolCall: ToolCallRecord = {
-              toolName: event.name,
-              skillName: event.name === "Skill" && typeof event.input.skill === "string" ? event.input.skill : null,
-              startedAt,
-              endedAt: 0,
-            };
-            toolCalls.push(toolCall);
-            const progressEvent: ToolUseProgressEvent = { kind: "tool_use", toolName: event.name, input: event.input };
-            progressEvents.push(progressEvent);
-            try {
-              await params.onProgressEvent(progressEvent);
-            } catch (err) {
-              logger.warn({ err }, "Failed to deliver agent progress event");
-            }
-          },
-          onToolEnd: async (event) => {
-            customToolEffects.onToolEnd(event);
-            for (let index = toolCalls.length - 1; index >= 0; index -= 1) {
-              const toolCall = toolCalls[index];
-              if (toolCall.toolName !== event.name || toolCall.endedAt !== 0) continue;
-              toolCall.endedAt = Date.now();
-              toolCall.success = event.error === undefined;
-              if (event.error) toolCall.errorMessage = event.error.message;
-              break;
-            }
-          },
-        },
-      });
-    } finally {
-      try {
-        await mcpToolsProvider.close?.();
-      } catch (err) {
-        logger.warn({ err }, "Failed to close integration MCP tools");
-      }
-    }
-  })();
-
-  for (const toolCall of toolCalls) {
-    if (toolCall.endedAt === 0) toolCall.endedAt = Date.now();
+    logger.info(
+      {
+        integrationEnvKeys: Object.keys(integrationAccess.envVars),
+        runtimePaths: integrationAccess.runtimePaths,
+      },
+      "Integration access resolved",
+    );
+    logger.debug({ userEmail: params.userEmail }, "Integration access resolved (user context)");
   }
 
-  const finalText = trailingText.trim() ? trailingText : null;
   try {
-    await customToolEffects.collectIntegrationCards(params);
-  } catch (err) {
-    logger.warn({ err }, "Failed to resolve integration cards from agent progress");
-  }
-  const drainedToolEffects = customToolEffects.drain(params);
-  const auxLlmCalls = [...(params.seedAuxCalls ?? []), ...drainedToolEffects.auxLlmCalls];
-  const auxCostUsd = sumAuxCost(auxLlmCalls);
-  const firstModel = Object.keys(runtimeResult.usage.byModel)[0] ?? provider.modelId;
+    const workspaceTools = createAgentRuntimeWorkspaceTools({
+      scope,
+      env: {
+        ...integrationAccess.envVars,
+        ...params.agentEnv,
+      },
+      toolNames: resolveAgentRuntimeWorkspaceToolNames(params.agentAllowedTools),
+    });
+    const customToolEffects = createAgentRuntimeCustomToolEffects();
+    const customToolsProvider =
+      params.agentRuntimeExtensions?.customTools ??
+      createDefaultAgentRuntimeCustomToolProvider({
+        effects: customToolEffects,
+        transcriptionEnabled: Boolean(transcriptionConfig),
+        visionAnalysisEnabled: visualAnalysisAllowed,
+        visionConfig,
+      });
+    const customTools = await customToolsProvider.createTools(params);
+    const mcpToolsProvider = params.agentRuntimeExtensions?.mcpTools ?? createDefaultAgentRuntimeMcpToolProvider();
+    const mcpTools = await mcpToolsProvider.createTools(params);
+    const skillsProvider = params.agentRuntimeExtensions?.skills ?? createDefaultAgentRuntimeSkillsProvider();
+    const skillTools = await skillsProvider.createSkillTool(params);
+    const tools = { ...workspaceTools, ...customTools, ...mcpTools, ...skillTools };
+    const baseSessionStore = createDbAgentRuntimeSessionStore(params.db);
+    const sessionStore = {
+      ...baseSessionStore,
+      load: async (id: string) => {
+        try {
+          return await baseSessionStore.load(id);
+        } catch (err) {
+          logger.warn({ err, sessionId: id }, "AI SDK runtime session load failed; starting with fresh history");
+          return [];
+        }
+      },
+    };
+    const currentUserMessage = { role: "user" as const, content: promptContent };
+    const compactionProvider =
+      params.agentRuntimeExtensions?.compaction ??
+      (persistTranscript
+        ? createDefaultAgentRuntimeCompactionProvider({
+            provider,
+            sessionStore,
+            systemPrompt: systemAppend,
+            currentUserMessage,
+            tools,
+            abortSignal: params.abortController?.signal,
+          })
+        : undefined);
 
-  logger.info(
-    {
-      userId: userName,
+    const toolCalls: ToolCallRecord[] = [];
+    const progressEvents: ProgressEvent[] = [];
+    let trailingText = "";
+    let notifiedSessionId = "";
+
+    const notifySessionId = async (nextSessionId: string) => {
+      if (!nextSessionId || nextSessionId === notifiedSessionId) return;
+      notifiedSessionId = nextSessionId;
+      try {
+        await params.onSessionId?.(nextSessionId);
+      } catch (err) {
+        logger.warn({ err }, "Failed to deliver session id notification");
+      }
+    };
+
+    const flushIntermediateText = async () => {
+      if (!trailingText.trim()) return;
+      const event: IntermediateTextProgressEvent = { kind: "intermediate_text", text: trailingText };
+      progressEvents.push(event);
+      trailingText = "";
+      try {
+        await params.onProgressEvent(event);
+      } catch (err) {
+        logger.warn({ err }, "Failed to deliver agent progress event");
+      }
+    };
+
+    const runtimeResult = await (async () => {
+      try {
+        return await runAgentRuntimeCore({
+          provider,
+          prompt: promptContent,
+          systemPrompt: systemAppend,
+          tools,
+          maxTurns: params.maxTurns ?? 100,
+          persistSession: persistTranscript,
+          sessionId,
+          sessionStore,
+          compaction: compactionProvider,
+          abortSignal: params.abortController?.signal,
+          logger,
+          events: {
+            onSessionId: async (nextSessionId) => {
+              sessionId = nextSessionId;
+              await notifySessionId(nextSessionId);
+            },
+            onTextDelta: async (delta) => {
+              trailingText += delta;
+              if (params.onTextDelta) {
+                try {
+                  await params.onTextDelta(delta);
+                } catch (err) {
+                  logger.warn({ err }, "Failed to deliver assistant text delta");
+                }
+              }
+            },
+            onToolStart: async (event) => {
+              customToolEffects.onToolStart(event);
+              await flushIntermediateText();
+              const startedAt = Date.now();
+              const toolCall: ToolCallRecord = {
+                toolName: event.name,
+                skillName: event.name === "Skill" && typeof event.input.skill === "string" ? event.input.skill : null,
+                startedAt,
+                endedAt: 0,
+              };
+              toolCalls.push(toolCall);
+              const progressEvent: ToolUseProgressEvent = {
+                kind: "tool_use",
+                toolName: event.name,
+                input: event.input,
+              };
+              progressEvents.push(progressEvent);
+              try {
+                await params.onProgressEvent(progressEvent);
+              } catch (err) {
+                logger.warn({ err }, "Failed to deliver agent progress event");
+              }
+            },
+            onToolEnd: async (event) => {
+              customToolEffects.onToolEnd(event);
+              for (let index = toolCalls.length - 1; index >= 0; index -= 1) {
+                const toolCall = toolCalls[index];
+                if (toolCall.toolName !== event.name || toolCall.endedAt !== 0) continue;
+                toolCall.endedAt = Date.now();
+                toolCall.success = event.error === undefined;
+                if (event.error) toolCall.errorMessage = event.error.message;
+                break;
+              }
+            },
+          },
+        });
+      } finally {
+        try {
+          await mcpToolsProvider.close?.();
+        } catch (err) {
+          logger.warn({ err }, "Failed to close integration MCP tools");
+        }
+      }
+    })();
+
+    for (const toolCall of toolCalls) {
+      if (toolCall.endedAt === 0) toolCall.endedAt = Date.now();
+    }
+
+    const finalText = trailingText.trim() ? trailingText : null;
+    try {
+      await customToolEffects.collectIntegrationCards(params);
+    } catch (err) {
+      logger.warn({ err }, "Failed to resolve integration cards from agent progress");
+    }
+    const drainedToolEffects = customToolEffects.drain(params);
+    const auxLlmCalls = [...(params.seedAuxCalls ?? []), ...drainedToolEffects.auxLlmCalls];
+    const auxCostUsd = sumAuxCost(auxLlmCalls);
+    const firstModel = Object.keys(runtimeResult.usage.byModel)[0] ?? provider.modelId;
+
+    logger.info(
+      {
+        userId: userName,
+        sessionId,
+        sdkCostUsd: runtimeResult.cost.totalUsd,
+        auxCostUsd,
+        pendingUploads: drainedToolEffects.pendingUploads.length,
+        pendingIntegrationConnections: drainedToolEffects.pendingIntegrationConnections.length,
+        automationArtifacts: drainedToolEffects.automationArtifacts.length,
+        runtime: "aisdk",
+      },
+      "Agent run completed",
+    );
+
+    return {
+      messageSent:
+        finalText !== null ||
+        drainedToolEffects.pendingIntegrationConnections.length > 0 ||
+        drainedToolEffects.automationArtifacts.length > 0,
       sessionId,
-      sdkCostUsd: runtimeResult.cost.totalUsd,
+      costUsd: runtimeResult.cost.totalUsd,
       auxCostUsd,
-      pendingUploads: drainedToolEffects.pendingUploads.length,
-      pendingIntegrationConnections: drainedToolEffects.pendingIntegrationConnections.length,
-      automationArtifacts: drainedToolEffects.automationArtifacts.length,
-      runtime: "aisdk",
-    },
-    "Agent run completed",
-  );
-
-  return {
-    messageSent:
-      finalText !== null ||
-      drainedToolEffects.pendingIntegrationConnections.length > 0 ||
-      drainedToolEffects.automationArtifacts.length > 0,
-    sessionId,
-    costUsd: runtimeResult.cost.totalUsd,
-    auxCostUsd,
-    pendingUploads: drainedToolEffects.pendingUploads,
-    pendingIntegrationConnections: drainedToolEffects.pendingIntegrationConnections,
-    trace: {
-      progressEvents,
-      finalText,
-      automationArtifacts: drainedToolEffects.automationArtifacts,
-    },
-    rawUsage: {
-      model: firstModel,
-      inputTokens: runtimeResult.usage.totalInputTokens,
-      outputTokens: runtimeResult.usage.totalOutputTokens,
-      cacheReadTokens: runtimeResult.usage.totalCacheReadTokens,
-      cacheCreationTokens: runtimeResult.usage.totalCacheWriteTokens,
-      webSearchRequests: 0,
-      webFetchRequests: 0,
-      durationApiMs: runtimeResult.durations.providerMs,
-      numTurns: runtimeResult.num_turns,
-      stopReason: runtimeResult.stopReason,
-      errorSubtype: runtimeResult.stopReason === "error" ? "runtime_error" : null,
-      isResumedSession: usedExistingSession,
-      totalAttachments: attachments.length,
-      imageCount: images.length,
-      nonImageCount: nonImages.length,
-      mimeTypes: attachments.map((attachment) => attachment.mimeType),
-      fileSizes: attachments.map((attachment) => attachment.sizeBytes),
-      promptMode,
-      toolCalls,
-      auxLlmCalls,
-      sdkCostUsd: runtimeResult.cost.totalUsd,
-    },
-  };
+      pendingUploads: drainedToolEffects.pendingUploads,
+      pendingIntegrationConnections: drainedToolEffects.pendingIntegrationConnections,
+      trace: {
+        progressEvents,
+        finalText,
+        automationArtifacts: drainedToolEffects.automationArtifacts,
+      },
+      rawUsage: {
+        model: firstModel,
+        inputTokens: runtimeResult.usage.totalInputTokens,
+        outputTokens: runtimeResult.usage.totalOutputTokens,
+        cacheReadTokens: runtimeResult.usage.totalCacheReadTokens,
+        cacheCreationTokens: runtimeResult.usage.totalCacheWriteTokens,
+        webSearchRequests: 0,
+        webFetchRequests: 0,
+        durationApiMs: runtimeResult.durations.providerMs,
+        numTurns: runtimeResult.num_turns,
+        stopReason: runtimeResult.stopReason,
+        errorSubtype: runtimeResult.stopReason === "error" ? "runtime_error" : null,
+        isResumedSession: usedExistingSession,
+        totalAttachments: attachments.length,
+        imageCount: images.length,
+        nonImageCount: nonImages.length,
+        mimeTypes: attachments.map((attachment) => attachment.mimeType),
+        fileSizes: attachments.map((attachment) => attachment.sizeBytes),
+        promptMode,
+        toolCalls,
+        auxLlmCalls,
+        sdkCostUsd: runtimeResult.cost.totalUsd,
+      },
+    };
+  } finally {
+    await cleanupIntegrationAccess(integrationAccess);
+  }
 }
 
 export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> {
