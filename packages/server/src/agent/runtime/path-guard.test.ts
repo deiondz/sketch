@@ -196,6 +196,10 @@ describe("agent runtime path guard", () => {
       behavior: "deny",
       blockedPath: "../outside/secret.txt",
     });
+    await expect(scanRuntimeBashCommand({ command: "cat '..'", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "..",
+    });
     await expect(scanRuntimeBashCommand({ command: "cat ../../etc/passwd", scope })).resolves.toMatchObject({
       behavior: "deny",
       blockedPath: "../../etc/passwd",
@@ -205,6 +209,26 @@ describe("agent runtime path guard", () => {
     ).resolves.toMatchObject({
       behavior: "deny",
       blockedPath: "../outside/leak.txt",
+    });
+  });
+
+  it("tracks Bash cd cwd across OR and newline connectors", async () => {
+    const subdir = join(workspace, "subdir");
+    await mkdir(subdir);
+    await writeFile(join(subdir, "notes.txt"), "notes");
+
+    await expect(
+      scanRuntimeBashCommand({ command: "false || cd .. && cat outside/secret.txt", scope }),
+    ).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "..",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cd ..\ncat outside/secret.txt", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "..",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cd subdir\ncat ./notes.txt", scope })).resolves.toMatchObject({
+      behavior: "allow",
     });
   });
 

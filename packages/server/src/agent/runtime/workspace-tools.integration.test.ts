@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelMessage, ToolSet } from "ai";
@@ -80,6 +80,69 @@ describe("agent runtime Bash workspace tool", () => {
     await expect(executeTool(tools, "Bash", { command: "cat ../../etc/passwd" })).rejects.toThrow(
       "allowed workspace roots",
     );
+  });
+
+  it("denies cd parent traversal before a sibling secret can be read", async () => {
+    const sibling = join(root, "sibling");
+    const leakedPath = join(workspace, "leaked.txt");
+    await mkdir(sibling);
+    await writeFile(join(sibling, "secret.txt"), "do-not-leak");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Bash", { command: `cd .. && cat sibling/secret.txt > ${leakedPath}` }),
+    ).rejects.toThrow("allowed workspace roots");
+    await expect(readFile(leakedPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("denies cd ../.. before a chained absolute read", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Bash", { command: "cd ../.. && cat /etc/passwd" })).rejects.toThrow(
+      "allowed workspace roots",
+    );
+  });
+
+  it("denies bare parent directory path reads", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Bash", { command: "cat .." })).rejects.toThrow("allowed workspace roots");
+  });
+
+  it("denies semicolon reads after cd leaves the workspace", async () => {
+    const sibling = join(root, "semicolon-sibling");
+    const leakedPath = join(workspace, "semicolon-leaked.txt");
+    await mkdir(sibling);
+    await writeFile(join(sibling, "secret.txt"), "do-not-leak");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Bash", { command: `cd ..; cat semicolon-sibling/secret.txt > ${leakedPath}` }),
+    ).rejects.toThrow("allowed workspace roots");
+    await expect(readFile(leakedPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("allows cd into a workspace subdirectory before reading a file there", async () => {
+    const subdir = join(workspace, "subdir");
+    await mkdir(subdir);
+    await writeFile(join(subdir, "inside.txt"), "inside");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Bash", { command: "cd subdir && cat ./inside.txt" })).resolves.toMatchObject({
+      stdout: "inside",
+      exitCode: 0,
+    });
+  });
+
+  it("keeps the Canvas CLI Bash carveout unchanged", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope, env: { CANVAS_CLI: "/usr/bin/printf" } });
+
+    await expect(
+      executeTool(tools, "Bash", { command: "$CANVAS_CLI 'canvas payload /etc/passwd'" }),
+    ).resolves.toMatchObject({
+      stdout: "canvas payload /etc/passwd",
+      exitCode: 0,
+    });
   });
 
   it("terminates commands that exceed the configured timeout", async () => {

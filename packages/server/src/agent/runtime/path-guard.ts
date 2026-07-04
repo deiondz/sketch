@@ -27,8 +27,10 @@ export interface AgentRuntimeBashPathScanResult {
 }
 
 const ABSOLUTE_PATH_PATTERN = /(?:^|[\s"'=:(])((?:\/[^\s"'`$|&;<>)]*)+)/g;
-const SHELL_TOKEN_PATTERN = /'([^']*)'|"([^"]*)"|([^\s|&;<>]+)/g;
+const SHELL_SCAN_TOKEN_PATTERN = /(&&|\|\||;|\r?\n)|'([^']*)'|"([^"]*)"|([^\s|&;<>]+)/g;
 const GLOB_SYNTAX_PATTERN = /[*?[\]{}]/;
+
+type ShellScanToken = { kind: "connector"; value: string } | { kind: "word"; value: string };
 
 function isInsideDir(filePath: string, dir: string): boolean {
   const rel = relative(dir, filePath);
@@ -230,36 +232,124 @@ function extractAbsolutePaths(command: string): string[] {
 }
 
 /**
- * Extracts simple shell path tokens for defense-in-depth relative traversal checks.
+ * Scans simple shell path tokens for defense-in-depth relative traversal checks.
  * This intentionally is not a complete shell parser: it does not expand variables,
  * command substitutions, eval-generated strings, aliases, functions, or structured
- * data embedded inside another token. It covers bare and simply quoted argv-style
- * tokens plus redirection targets, which catches common file commands such as cat,
- * ls, cp, mv, rm, head, tail, grep, and shell redirects before the workspace shell
- * can resolve `..` outside the runtime cwd.
+ * shell syntax. It covers bare and simply quoted argv-style tokens, redirection
+ * targets, and cd-based cwd tracking across common command connectors, which
+ * catches common file commands such as cat, ls, cp, mv, rm, head, tail, grep, and
+ * shell redirects before the workspace shell can resolve `..` outside the runtime
+ * cwd.
  */
-function extractRelativePathTokens(command: string): string[] {
-  const paths = new Set<string>();
+function extractShellScanTokens(command: string): ShellScanToken[] {
+  return Array.from(command.matchAll(SHELL_SCAN_TOKEN_PATTERN), (match) => {
+    const connector = match[1];
+    if (connector !== undefined) return { kind: "connector", value: connector };
+    return { kind: "word", value: match[2] ?? match[3] ?? match[4] ?? "" };
+  });
+}
 
-  for (const match of command.matchAll(SHELL_TOKEN_PATTERN)) {
-    const rawToken = match[1] ?? match[2] ?? match[3];
-    if (!rawToken) continue;
+function shellPathToken(rawToken: string): string {
+  const assignmentValueIndex = rawToken.indexOf("=");
+  return (assignmentValueIndex > 0 ? rawToken.slice(assignmentValueIndex + 1) : rawToken).replace(/[),]+$/, "");
+}
 
-    const assignmentValueIndex = rawToken.indexOf("=");
-    const token = (assignmentValueIndex > 0 ? rawToken.slice(assignmentValueIndex + 1) : rawToken).replace(
-      /[),.]+$/,
-      "",
-    );
-    if (!token || token.startsWith("-") || token.startsWith("$") || token.includes("$(") || token.includes("`")) {
-      continue;
-    }
-    if (isAbsolute(token)) continue;
-    if (token === "." || token === ".." || token.startsWith("./") || token.startsWith("../") || token.includes("/")) {
-      paths.add(token);
-    }
+function hasUnexpandedShellSyntax(token: string): boolean {
+  return token.includes("$") || token.includes("`");
+}
+
+function shouldScanRelativePathToken(token: string): boolean {
+  if (!token || token.startsWith("-") || token.startsWith("$") || token.includes("$(") || token.includes("`")) {
+    return false;
+  }
+  if (isAbsolute(token)) return false;
+  return token === "." || token === ".." || token.startsWith("./") || token.startsWith("../") || token.includes("/");
+}
+
+function cdTarget(tokens: readonly ShellScanToken[], cdIndex: number): { target: string; index: number } | null {
+  for (let index = cdIndex + 1; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!token || token.kind === "connector") return null;
+
+    const target = shellPathToken(token.value);
+    if (!target || target === "--" || target === "-L" || target === "-P") continue;
+    return { target, index };
   }
 
-  return Array.from(paths);
+  return null;
+}
+
+function bashPathDenyResult(blockedPath: string): AgentRuntimeBashPathScanResult {
+  return {
+    behavior: "deny",
+    blockedPath,
+    message: `Access denied: Bash commands must operate within the allowed workspace roots: ${blockedPath}`,
+  };
+}
+
+async function scanRelativePathTokensWithCwd(params: {
+  command: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+}): Promise<AgentRuntimeBashPathScanResult | null> {
+  const tokens = extractShellScanTokens(params.command);
+  let cwd = params.scope.allowedRoots.workspaceRoot.realpath;
+  let atCommandStart = true;
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const scanToken = tokens[index];
+    if (!scanToken) continue;
+
+    if (scanToken.kind === "connector") {
+      atCommandStart = true;
+      continue;
+    }
+
+    const token = shellPathToken(scanToken.value);
+    if (!token) continue;
+
+    if (atCommandStart && token === "cd") {
+      const cd = cdTarget(tokens, index);
+      if (!cd || hasUnexpandedShellSyntax(cd.target)) {
+        return bashPathDenyResult(cd?.target ?? "cd");
+      }
+
+      const decision = await decideRuntimePathContainment({
+        path: cd.target,
+        cwd,
+        scope: params.scope,
+      });
+      if (decision.behavior === "deny") {
+        return bashPathDenyResult(cd.target);
+      }
+
+      cwd = decision.targetRealpath;
+      index = cd.index;
+      atCommandStart = false;
+      continue;
+    }
+
+    if (shouldScanRelativePathToken(token)) {
+      const decision = await decideRuntimePathContainment({
+        path: token,
+        cwd,
+        scope: params.scope,
+      });
+      if (decision.behavior === "deny") {
+        return bashPathDenyResult(token);
+      }
+      if (params.scope.blockedReadPaths.includes(decision.targetRealpath)) {
+        return {
+          behavior: "deny",
+          blockedPath: token,
+          message: `Use visual analysis with this path instead of Bash: ${token}`,
+        };
+      }
+    }
+
+    atCommandStart = false;
+  }
+
+  return null;
 }
 
 export async function scanRuntimeBashCommand(params: {
@@ -299,27 +389,8 @@ export async function scanRuntimeBashCommand(params: {
     }
   }
 
-  for (const relativePath of extractRelativePathTokens(params.command)) {
-    const decision = await decideRuntimePathContainment({
-      path: relativePath,
-      cwd: params.scope.allowedRoots.workspaceRoot.realpath,
-      scope: params.scope,
-    });
-    if (decision.behavior === "deny") {
-      return {
-        behavior: "deny",
-        blockedPath: relativePath,
-        message: `Access denied: Bash commands must operate within the allowed workspace roots: ${relativePath}`,
-      };
-    }
-    if (params.scope.blockedReadPaths.includes(decision.targetRealpath)) {
-      return {
-        behavior: "deny",
-        blockedPath: relativePath,
-        message: `Use visual analysis with this path instead of Bash: ${relativePath}`,
-      };
-    }
-  }
+  const relativeScan = await scanRelativePathTokensWithCwd({ command: params.command, scope: params.scope });
+  if (relativeScan) return relativeScan;
 
   return { behavior: "allow" };
 }
