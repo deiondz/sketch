@@ -16,10 +16,12 @@ import {
 
 const DEFAULT_LEVELS = [10, 25, 50, 100] as const;
 const BEDROCK_LOAD_MODEL_ID = "us.anthropic.claude-sonnet-4-6";
+const OPENROUTER_LOAD_MODEL_ID = "deepseek/deepseek-v4-pro";
 const LOAD_PROMPT = "Reply with exactly: ok";
 const SYSTEM_PROMPT = "You are Sketch's runtime load verification assistant. Reply only to the user's prompt.";
 const MEMORY_SAMPLE_INTERVAL_MS = 100;
 const RETRY_JITTER_MS = 1_500;
+type LoadProvider = "bedrock" | "openrouter";
 
 interface RunObservation {
   latencyMs: number;
@@ -59,6 +61,31 @@ function findEnvPath(): string | undefined {
 function loadRepoEnv(): void {
   const envPath = findEnvPath();
   if (envPath) loadDotenv({ path: envPath, override: false, quiet: true });
+}
+
+function argValue(name: string): string | undefined {
+  const prefix = `--${name}=`;
+  const args = process.argv.slice(2);
+  const inline = args.find((arg) => arg.startsWith(prefix));
+  if (inline) return inline.slice(prefix.length);
+
+  const index = args.indexOf(`--${name}`);
+  if (index >= 0) return args[index + 1];
+  return undefined;
+}
+
+function parseProvider(): LoadProvider {
+  const raw = argValue("provider") ?? process.env.AGENT_RUNTIME_LOAD_PROVIDER ?? "bedrock";
+  if (raw === "bedrock" || raw === "openrouter") return raw;
+  throw new Error(`Unsupported load provider: ${raw}`);
+}
+
+function parseModel(provider: LoadProvider): string {
+  return (
+    argValue("model") ??
+    process.env.AGENT_RUNTIME_LOAD_MODEL_ID ??
+    (provider === "openrouter" ? OPENROUTER_LOAD_MODEL_ID : BEDROCK_LOAD_MODEL_ID)
+  );
 }
 
 function parseLevels(): number[] {
@@ -260,24 +287,44 @@ function formatRows(rows: readonly LevelResult[]): string {
   );
 }
 
+function createOpenRouterProviderConfig(modelId: string) {
+  const apiKey = process.env.OPENROUTER_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || null;
+  if (!apiKey) throw new Error("OpenRouter load test requires OPENROUTER_API_KEY");
+
+  return {
+    provider: "openrouter" as const,
+    modelId,
+    apiKey,
+    baseUrl: "https://openrouter.ai/api/v1",
+    headers: {
+      "X-Title": "Sketch Agent Runtime Load",
+    },
+    costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+  };
+}
+
 async function main(): Promise<void> {
   loadRepoEnv();
 
-  const config = resolveAgentRuntimeProviderConfigFromSettings(null, process.env, DEFAULT_AGENT_RUNTIME_COST_TABLE);
-  if (!config || config.provider !== "bedrock") {
+  const providerName = parseProvider();
+  const modelId = parseModel(providerName);
+  const config =
+    providerName === "openrouter"
+      ? createOpenRouterProviderConfig(modelId)
+      : resolveAgentRuntimeProviderConfigFromSettings(null, process.env, DEFAULT_AGENT_RUNTIME_COST_TABLE);
+  if (!config || config.provider !== providerName) {
     throw new Error("Bedrock load test requires CLAUDE_CODE_USE_BEDROCK=1 plus AWS credentials and region");
   }
 
-  const providerConfig = { ...config, modelId: process.env.AGENT_RUNTIME_LOAD_MODEL_ID || BEDROCK_LOAD_MODEL_ID };
+  const providerConfig = { ...config, modelId };
   const provider = createAgentRuntimeProvider(providerConfig);
   const levels = parseLevels();
   const rows: LevelResult[] = [];
   const finalRows: LevelResult[] = [];
+  const region = "region" in providerConfig ? (providerConfig.region ?? "n/a") : "n/a";
 
   console.log(
-    `Agent runtime Bedrock load: model=${providerConfig.modelId} region=${providerConfig.region} levels=${levels.join(
-      ",",
-    )}`,
+    `Agent runtime ${providerName} load: model=${providerConfig.modelId} region=${region} levels=${levels.join(",")}`,
   );
 
   for (const concurrency of levels) {

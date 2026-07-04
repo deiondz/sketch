@@ -65,17 +65,17 @@ describe("agent runtime provider factory", () => {
     ]);
   });
 
-  it("constructs OpenRouter through the OpenAI-compatible provider", () => {
+  it("constructs arbitrary OpenRouter models through the OpenAI-compatible provider without cache markers", () => {
     const provider = createAgentRuntimeProvider({
       provider: "openrouter",
-      modelId: "anthropic/claude-sonnet-4-6",
+      modelId: "vendor/non-claude-live-model",
       apiKey: "or-test",
       baseUrl: "https://openrouter.ai/api/v1",
       costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
     });
 
     expect(provider.provider).toBe("openrouter");
-    expect(provider.modelId).toBe("anthropic/claude-sonnet-4-6");
+    expect(provider.modelId).toBe("vendor/non-claude-live-model");
     expect(provider.preparePrompt({ systemPrompt: "sys", prompt: "user", cacheBreakpoints: true })).toEqual({
       instructions: "sys",
       messages: [{ role: "user", content: "user" }],

@@ -35,6 +35,23 @@ describe("agent runtime usage extraction", () => {
     });
   });
 
+  it("reads OpenRouter and OpenAI-compatible snake_case usage metadata", () => {
+    expect(
+      extractRuntimeModelUsage({
+        prompt_tokens: 123,
+        completion_tokens: 45,
+        prompt_tokens_details: {
+          cached_tokens: 67,
+        },
+      }),
+    ).toEqual({
+      inputTokens: 123,
+      outputTokens: 45,
+      cacheReadTokens: 67,
+      cacheWriteTokens: 0,
+    });
+  });
+
   it("merges usage across model ids without assuming a single active model", () => {
     const usage = mergeRuntimeUsageByModel([
       usageForModel("claude-sonnet-4-6", {

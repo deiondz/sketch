@@ -59,4 +59,36 @@ describe("agent runtime pricing", () => {
     expect(cost.byModel["us.anthropic.claude-sonnet-4-6"]?.totalUsd).toBeCloseTo(5.1375);
     expect(cost.totalUsd).toBeCloseTo(5.1375);
   });
+
+  it("falls back to zero cost for unknown OpenRouter model ids", () => {
+    const cost = computeRuntimeCost({
+      provider: "openrouter",
+      costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+      usage: {
+        byModel: {
+          "vendor/non-claude-live-model": {
+            inputTokens: 100,
+            outputTokens: 25,
+            cacheReadTokens: 10,
+            cacheWriteTokens: 0,
+          },
+        },
+        totalInputTokens: 100,
+        totalOutputTokens: 25,
+        totalCacheReadTokens: 10,
+        totalCacheWriteTokens: 0,
+      },
+    });
+
+    expect(cost.byModel["vendor/non-claude-live-model"]).toMatchObject({
+      provider: "openrouter",
+      model: "vendor/non-claude-live-model",
+      inputUsd: 0,
+      outputUsd: 0,
+      cacheReadUsd: 0,
+      cacheWriteUsd: 0,
+      totalUsd: 0,
+    });
+    expect(cost.totalUsd).toBe(0);
+  });
 });
