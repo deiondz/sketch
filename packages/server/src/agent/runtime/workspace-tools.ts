@@ -1,6 +1,20 @@
 import { spawn } from "node:child_process";
-import { mkdir, opendir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, opendir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, matchesGlob, relative } from "node:path";
+import type {
+  BashInput,
+  BashOutput,
+  FileEditInput,
+  FileEditOutput,
+  FileReadInput,
+  FileReadOutput,
+  FileWriteInput,
+  FileWriteOutput,
+  GlobInput,
+  GlobOutput,
+  GrepInput,
+  GrepOutput,
+} from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
 import { type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
 import type { AgentRuntimeWorkspaceToolName, AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
@@ -12,20 +26,37 @@ export interface AgentRuntimeWorkspaceToolDeps {
   env?: NodeJS.ProcessEnv;
 }
 
-export interface AgentRuntimeBashResult {
-  command: string;
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  durationMs: number;
+interface CollectedFile {
+  path: string;
+  mtimeMs: number;
 }
 
 const DEFAULT_TOOL_NAMES: readonly AgentRuntimeWorkspaceToolName[] = ["Bash", "Read", "Write", "Edit", "Glob", "Grep"];
 const DEFAULT_BASH_TIMEOUT_MS = 120_000;
 const DEFAULT_BASH_OUTPUT_LIMIT_BYTES = 24_000;
+const DEFAULT_GREP_HEAD_LIMIT = 250;
 export const AGENT_RUNTIME_BASH_TRUNCATION_MARKER = "\n[sketch runtime output truncated]\n";
+export const AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS = {
+  Bash: "Phase 3a runs foreground shell commands only; SDK background-task and dangerouslyDisableSandbox inputs/outputs are deferred.",
+  Read: "Phase 3a reads UTF-8 text files with offset/limit; SDK pages plus image/PDF/notebook output variants are deferred.",
+  Write:
+    "Phase 3a returns the SDK-required write fields; gitDiff and permission-dialog userModified metadata are deferred.",
+  Edit: "Phase 3a preserves SDK uniqueness/not-found semantics and required output fields; gitDiff metadata is deferred.",
+  Glob: "Phase 3a matches SDK pattern/path and mtime sorting, with a bounded filesystem walk before the SDK's 100-result cap.",
+  Grep: "Phase 3a supports the common SDK ripgrep fields with JavaScript regex scanning; multiline and full rg type registry parity are deferred.",
+} satisfies Record<AgentRuntimeWorkspaceToolName, string>;
+
+const TYPE_GLOBS: Record<string, string> = {
+  js: "**/*.js",
+  jsx: "**/*.jsx",
+  ts: "**/*.ts",
+  tsx: "**/*.tsx",
+  py: "**/*.py",
+  md: "**/*.md",
+  json: "**/*.json",
+  yaml: "**/*.{yaml,yml}",
+  yml: "**/*.yml",
+};
 
 function enabledToolNames(input?: readonly AgentRuntimeWorkspaceToolName[]): Set<AgentRuntimeWorkspaceToolName> {
   return new Set(input ?? DEFAULT_TOOL_NAMES);
@@ -43,8 +74,8 @@ function truncateOutput(value: string, limitBytes: number): string {
   return `${bytes.subarray(0, limitBytes).toString("utf8")}${AGENT_RUNTIME_BASH_TRUNCATION_MARKER}`;
 }
 
-async function collectFiles(root: string, limit = 2_000): Promise<string[]> {
-  const results: string[] = [];
+async function collectFiles(root: string, limit = 2_000): Promise<CollectedFile[]> {
+  const results: CollectedFile[] = [];
   const pending = [root];
 
   while (pending.length > 0 && results.length < limit) {
@@ -55,7 +86,8 @@ async function collectFiles(root: string, limit = 2_000): Promise<string[]> {
     try {
       dir = await opendir(current);
     } catch {
-      results.push(current);
+      const info = await stat(current).catch(() => null);
+      if (info?.isFile()) results.push({ path: current, mtimeMs: info.mtimeMs });
       continue;
     }
 
@@ -64,13 +96,14 @@ async function collectFiles(root: string, limit = 2_000): Promise<string[]> {
       if (entry.isDirectory()) {
         pending.push(entryPath);
       } else if (entry.isFile() || entry.isSymbolicLink()) {
-        results.push(entryPath);
+        const info = await stat(entryPath).catch(() => null);
+        results.push({ path: entryPath, mtimeMs: info?.mtimeMs ?? 0 });
       }
       if (results.length >= limit) break;
     }
   }
 
-  return results.sort();
+  return results.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
 }
 
 async function runBash(params: {
@@ -80,10 +113,8 @@ async function runBash(params: {
   timeoutMs: number;
   outputLimitBytes: number;
   abortSignal?: AbortSignal;
-}): Promise<AgentRuntimeBashResult> {
-  const startedAt = Date.now();
-
-  return await new Promise<AgentRuntimeBashResult>((resolvePromise, reject) => {
+}): Promise<BashOutput> {
+  return await new Promise<BashOutput>((resolvePromise, reject) => {
     const child = spawn("/bin/sh", ["-lc", params.command], {
       cwd: params.cwd,
       env: { ...process.env, ...params.env },
@@ -92,10 +123,10 @@ async function runBash(params: {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let settled = false;
-    let timedOut = false;
+    let interrupted = false;
 
     const timer = setTimeout(() => {
-      timedOut = true;
+      interrupted = true;
       child.kill("SIGTERM");
     }, params.timeoutMs);
 
@@ -109,28 +140,119 @@ async function runBash(params: {
       reject(error);
     });
 
-    child.on("close", (exitCode, signal) => {
+    child.on("close", (_exitCode, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       resolvePromise({
-        command: params.command,
-        exitCode,
-        signal,
         stdout: truncateOutput(Buffer.concat(stdout).toString("utf8"), params.outputLimitBytes),
         stderr: truncateOutput(Buffer.concat(stderr).toString("utf8"), params.outputLimitBytes),
-        timedOut,
-        durationMs: Date.now() - startedAt,
+        interrupted: interrupted || signal !== null,
       });
     });
   });
 }
 
-async function executeGlob(params: {
-  pattern: string;
-  path?: string | null;
+function lineNumberedContent(lines: readonly string[], startLine: number): string {
+  return lines.map((line, index) => `${String(startLine + index).padStart(6)}→${line}`).join("\n");
+}
+
+async function executeRead(params: {
+  file_path: string;
+  offset?: number;
+  limit?: number;
   scope: AgentRuntimeWorkspaceToolScopePolicy;
-}): Promise<{ matches: string[] }> {
+}): Promise<FileReadOutput> {
+  const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
+  assertReadAllowed(guarded.realpath, params.scope);
+  const content = await readFile(guarded.realpath, "utf8");
+  const lines = content.split(/\r?\n/);
+  const startLine = params.offset ?? 1;
+  const startIndex = Math.max(startLine - 1, 0);
+  const selected =
+    params.limit === undefined ? lines.slice(startIndex) : lines.slice(startIndex, startIndex + params.limit);
+
+  return {
+    type: "text",
+    file: {
+      filePath: guarded.realpath,
+      content: lineNumberedContent(selected, startLine),
+      numLines: selected.length,
+      startLine,
+      totalLines: lines.length,
+    },
+  };
+}
+
+function structuredPatch(originalFile: string | null, nextFile: string): FileEditOutput["structuredPatch"] {
+  const oldLines = (originalFile ?? "").split(/\r?\n/);
+  const newLines = nextFile.split(/\r?\n/);
+  return [
+    {
+      oldStart: 1,
+      oldLines: originalFile === null ? 0 : oldLines.length,
+      newStart: 1,
+      newLines: newLines.length,
+      lines: [...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)],
+    },
+  ];
+}
+
+async function executeEdit(
+  params: FileEditInput & { scope: AgentRuntimeWorkspaceToolScopePolicy },
+): Promise<FileEditOutput> {
+  if (params.old_string === params.new_string) {
+    throw new Error("Edit failed: old_string and new_string must be different");
+  }
+
+  const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
+  const current = await readFile(guarded.realpath, "utf8");
+  const occurrences = current.split(params.old_string).length - 1;
+  if (occurrences === 0) throw new Error(`Edit failed: old_string not found in ${guarded.realpath}`);
+  if (!params.replace_all && occurrences > 1) {
+    throw new Error(`Edit failed: old_string must uniquely identify one replacement in ${guarded.realpath}`);
+  }
+
+  const next = params.replace_all
+    ? current.split(params.old_string).join(params.new_string)
+    : current.replace(params.old_string, params.new_string);
+  await writeFile(guarded.realpath, next, "utf8");
+
+  return {
+    filePath: guarded.realpath,
+    oldString: params.old_string,
+    newString: params.new_string,
+    originalFile: current,
+    structuredPatch: structuredPatch(current, next),
+    userModified: false,
+    replaceAll: params.replace_all === true,
+  };
+}
+
+async function executeWrite(
+  params: FileWriteInput & { scope: AgentRuntimeWorkspaceToolScopePolicy },
+): Promise<FileWriteOutput> {
+  const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
+  const originalFile = await readFile(guarded.realpath, "utf8").catch((error: unknown) => {
+    const code =
+      error && typeof error === "object" && "code" in error ? (error as NodeJS.ErrnoException).code : undefined;
+    if (code === "ENOENT") return null;
+    throw error;
+  });
+  await mkdir(dirname(guarded.realpath), { recursive: true });
+  await writeFile(guarded.realpath, params.content, "utf8");
+
+  return {
+    type: originalFile === null ? "create" : "update",
+    filePath: guarded.realpath,
+    content: params.content,
+    structuredPatch: structuredPatch(originalFile, params.content),
+    originalFile,
+  };
+}
+
+async function executeGlob(params: GlobInput & { scope: AgentRuntimeWorkspaceToolScopePolicy }): Promise<GlobOutput> {
+  const startedAt = Date.now();
   await guardRuntimeGlob({ pattern: params.pattern, basePath: params.path, scope: params.scope });
   const basePath = params.path
     ? (await guardRuntimePath({ path: params.path, scope: params.scope })).realpath
@@ -138,50 +260,150 @@ async function executeGlob(params: {
       ? (await guardRuntimePath({ path: absoluteGlobBase(params.pattern), scope: params.scope })).realpath
       : params.scope.allowedRoots.workspaceRoot.realpath;
   const files = await collectFiles(basePath);
-  const matches = files.filter((file) => {
-    if (isAbsolute(params.pattern)) return matchesGlob(file, params.pattern);
-    return matchesGlob(relative(basePath, file), params.pattern);
-  });
-  return { matches: matches.slice(0, 1_000) };
+  const filenames: string[] = [];
+  for (const file of files) {
+    const matches = isAbsolute(params.pattern)
+      ? matchesGlob(file.path, params.pattern)
+      : matchesGlob(relative(basePath, file.path), params.pattern);
+    if (!matches) continue;
+    const guarded = await guardRuntimePath({ path: file.path, scope: params.scope });
+    filenames.push(guarded.realpath);
+  }
+  const limited = filenames.slice(0, 100);
+
+  return {
+    durationMs: Date.now() - startedAt,
+    numFiles: filenames.length,
+    filenames: limited,
+    truncated: filenames.length > limited.length,
+  };
 }
 
-async function executeGrep(params: {
-  pattern: string;
-  path?: string | null;
-  include?: string | null;
-  caseSensitive?: boolean;
-  scope: AgentRuntimeWorkspaceToolScopePolicy;
-}): Promise<{ matches: Array<{ path: string; line_number: number; line: string }> }> {
+function grepTypeGlob(type?: string): string | null {
+  if (!type) return null;
+  return TYPE_GLOBS[type] ?? `**/*.${type}`;
+}
+
+function applyGrepWindow<T>(items: readonly T[], input: Pick<GrepInput, "head_limit" | "offset">): T[] {
+  const offset = input.offset ?? 0;
+  const headLimit = input.head_limit ?? DEFAULT_GREP_HEAD_LIMIT;
+  const offsetItems = items.slice(offset);
+  return headLimit === 0 ? [...offsetItems] : offsetItems.slice(0, headLimit);
+}
+
+function grepLinePrefix(filePath: string, lineNumber: number, showLineNumbers: boolean): string {
+  return showLineNumbers ? `${filePath}:${lineNumber}:` : `${filePath}:`;
+}
+
+async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToolScopePolicy }): Promise<GrepOutput> {
+  if (params.multiline) {
+    throw new Error("Grep multiline mode is not supported by the Phase 3a workspace tool implementation");
+  }
+
   const guardedRoot = await guardRuntimePath({
     path: params.path ?? params.scope.allowedRoots.workspaceRoot.path,
     scope: params.scope,
   });
-  if (params.include) {
-    await guardRuntimeGlob({ pattern: params.include, basePath: guardedRoot.realpath, scope: params.scope });
+  if (params.glob) {
+    await guardRuntimeGlob({ pattern: params.glob, basePath: guardedRoot.realpath, scope: params.scope });
   }
 
-  const regex = new RegExp(params.pattern, params.caseSensitive ? "" : "i");
+  const typeGlob = grepTypeGlob(params.type);
+  const regex = new RegExp(params.pattern, params["-i"] ? "i" : "");
   const files = await collectFiles(guardedRoot.realpath);
-  const matches: Array<{ path: string; line_number: number; line: string }> = [];
+  const before = params["-B"] ?? params["-C"] ?? params.context ?? 0;
+  const after = params["-A"] ?? params["-C"] ?? params.context ?? 0;
+  const outputMode = params.output_mode ?? "files_with_matches";
+  const matchingFiles = new Set<string>();
+  const contentLines: string[] = [];
+  const counts: Array<{ file: string; count: number }> = [];
 
   for (const file of files) {
-    if (params.include && !matchesGlob(relative(guardedRoot.realpath, file), params.include)) continue;
+    const pathFromRoot = relative(guardedRoot.realpath, file.path);
+    if (params.glob && !matchesGlob(pathFromRoot, params.glob)) continue;
+    if (typeGlob && !matchesGlob(pathFromRoot, typeGlob)) continue;
+
     let content: string;
+    let guardedFile: Awaited<ReturnType<typeof guardRuntimePath>>;
     try {
-      content = await readFile(file, "utf8");
+      guardedFile = await guardRuntimePath({ path: file.path, scope: params.scope });
+      content = await readFile(guardedFile.realpath, "utf8");
     } catch {
       continue;
     }
 
     const lines = content.split(/\r?\n/);
+    const matchedIndexes: number[] = [];
     for (const [index, line] of lines.entries()) {
-      if (!regex.test(line)) continue;
-      matches.push({ path: file, line_number: index + 1, line });
-      if (matches.length >= 200) return { matches };
+      regex.lastIndex = 0;
+      if (regex.test(line)) matchedIndexes.push(index);
+    }
+    if (matchedIndexes.length === 0) continue;
+
+    matchingFiles.add(guardedFile.realpath);
+    counts.push({ file: guardedFile.realpath, count: matchedIndexes.length });
+
+    if (outputMode === "content") {
+      const included = new Set<number>();
+      for (const index of matchedIndexes) {
+        for (
+          let lineIndex = Math.max(0, index - before);
+          lineIndex <= Math.min(lines.length - 1, index + after);
+          lineIndex += 1
+        ) {
+          included.add(lineIndex);
+        }
+      }
+      for (const index of Array.from(included).sort((a, b) => a - b)) {
+        contentLines.push(
+          `${grepLinePrefix(guardedFile.realpath, index + 1, params["-n"] ?? true)}${lines[index] ?? ""}`,
+        );
+      }
     }
   }
 
-  return { matches };
+  const filenames = Array.from(matchingFiles);
+  const appliedOffset = params.offset ?? 0;
+  const appliedLimit = params.head_limit ?? DEFAULT_GREP_HEAD_LIMIT;
+
+  if (outputMode === "count") {
+    const countLines = applyGrepWindow(
+      counts.map((entry) => `${entry.file}:${entry.count}`),
+      params,
+    );
+    return {
+      mode: "count",
+      numFiles: filenames.length,
+      filenames: applyGrepWindow(filenames, params),
+      content: countLines.join("\n"),
+      numLines: countLines.length,
+      numMatches: counts.reduce((sum, entry) => sum + entry.count, 0),
+      appliedLimit,
+      appliedOffset,
+    };
+  }
+
+  if (outputMode === "content") {
+    const limitedLines = applyGrepWindow(contentLines, params);
+    return {
+      mode: "content",
+      numFiles: filenames.length,
+      filenames,
+      content: limitedLines.join("\n"),
+      numLines: limitedLines.length,
+      numMatches: contentLines.length,
+      appliedLimit,
+      appliedOffset,
+    };
+  }
+
+  return {
+    mode: "files_with_matches",
+    numFiles: filenames.length,
+    filenames: applyGrepWindow(filenames, params),
+    appliedLimit,
+    appliedOffset,
+  };
 }
 
 export function createAgentRuntimeWorkspaceTools(deps: AgentRuntimeWorkspaceToolDeps): ToolSet {
@@ -190,80 +412,80 @@ export function createAgentRuntimeWorkspaceTools(deps: AgentRuntimeWorkspaceTool
 
   if (enabled.has("Read")) {
     tools.Read = tool({
-      description: "Read a UTF-8 text file inside the workspace or org Claude directory.",
-      inputSchema: z.object({ file_path: z.string() }),
-      execute: async ({ file_path }) => {
-        const guarded = await guardRuntimePath({ path: file_path, scope: deps.scope });
-        assertReadAllowed(guarded.realpath, deps.scope);
-        return { path: guarded.realpath, content: await readFile(guarded.realpath, "utf8") };
-      },
+      description: `Read a file inside the workspace or org Claude directory using the Claude SDK Read schema. ${AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS.Read}`,
+      inputSchema: z.object({
+        file_path: z.string(),
+        offset: z.number().int().positive().optional(),
+        limit: z.number().int().positive().optional(),
+      }),
+      execute: async ({ file_path, offset, limit }: FileReadInput) =>
+        executeRead({ file_path, offset, limit, scope: deps.scope }),
     });
   }
 
   if (enabled.has("Write")) {
     tools.Write = tool({
-      description: "Write a UTF-8 text file inside the workspace or org Claude directory.",
+      description: `Write a UTF-8 file inside the workspace or org Claude directory using the Claude SDK Write schema. ${AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS.Write}`,
       inputSchema: z.object({ file_path: z.string(), content: z.string() }),
-      execute: async ({ file_path, content }) => {
-        const guarded = await guardRuntimePath({ path: file_path, scope: deps.scope });
-        await mkdir(dirname(guarded.realpath), { recursive: true });
-        await writeFile(guarded.realpath, content, "utf8");
-        return { path: guarded.realpath, bytes: Buffer.byteLength(content, "utf8") };
-      },
+      execute: async ({ file_path, content }: FileWriteInput) =>
+        executeWrite({ file_path, content, scope: deps.scope }),
     });
   }
 
   if (enabled.has("Edit")) {
     tools.Edit = tool({
-      description: "Replace text in a UTF-8 file inside the workspace or org Claude directory.",
+      description: `Replace text in a UTF-8 file using the Claude SDK Edit schema and uniqueness semantics. ${AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS.Edit}`,
       inputSchema: z.object({
         file_path: z.string(),
         old_string: z.string(),
         new_string: z.string(),
         replace_all: z.boolean().optional(),
       }),
-      execute: async ({ file_path, old_string, new_string, replace_all }) => {
-        const guarded = await guardRuntimePath({ path: file_path, scope: deps.scope });
-        const current = await readFile(guarded.realpath, "utf8");
-        if (!current.includes(old_string)) throw new Error(`Edit failed: old_string not found in ${guarded.realpath}`);
-        const next = replace_all ? current.split(old_string).join(new_string) : current.replace(old_string, new_string);
-        await writeFile(guarded.realpath, next, "utf8");
-        return { path: guarded.realpath, replacements: replace_all ? current.split(old_string).length - 1 : 1 };
-      },
+      execute: async ({ file_path, old_string, new_string, replace_all }: FileEditInput) =>
+        executeEdit({ file_path, old_string, new_string, replace_all, scope: deps.scope }),
     });
   }
 
   if (enabled.has("Glob")) {
     tools.Glob = tool({
-      description: "Find files by glob pattern inside the workspace or org Claude directory.",
+      description: `Find files by glob pattern inside the workspace or org Claude directory, sorted by modified time. ${AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS.Glob}`,
       inputSchema: z.object({ pattern: z.string(), path: z.string().optional() }),
-      execute: async ({ pattern, path }) => executeGlob({ pattern, path, scope: deps.scope }),
+      execute: async ({ pattern, path }: GlobInput) => executeGlob({ pattern, path, scope: deps.scope }),
     });
   }
 
   if (enabled.has("Grep")) {
     tools.Grep = tool({
-      description: "Search file contents inside the workspace or org Claude directory.",
+      description: `Search file contents using the Claude SDK Grep schema. Phase 3a supports content/files_with_matches/count, -i, -n, glob, type, head_limit, offset, and line context. ${AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS.Grep}`,
       inputSchema: z.object({
         pattern: z.string(),
         path: z.string().optional(),
-        include: z.string().optional(),
-        case_sensitive: z.boolean().optional(),
+        glob: z.string().optional(),
+        output_mode: z.enum(["content", "files_with_matches", "count"]).optional(),
+        "-B": z.number().int().nonnegative().optional(),
+        "-A": z.number().int().nonnegative().optional(),
+        "-C": z.number().int().nonnegative().optional(),
+        context: z.number().int().nonnegative().optional(),
+        "-n": z.boolean().optional(),
+        "-i": z.boolean().optional(),
+        type: z.string().optional(),
+        head_limit: z.number().int().nonnegative().optional(),
+        offset: z.number().int().nonnegative().optional(),
+        multiline: z.boolean().optional(),
       }),
-      execute: async ({ pattern, path, include, case_sensitive }) =>
-        executeGrep({ pattern, path, include, caseSensitive: case_sensitive, scope: deps.scope }),
+      execute: async (input: GrepInput) => executeGrep({ ...input, scope: deps.scope }),
     });
   }
 
   if (enabled.has("Bash")) {
     tools.Bash = tool({
-      description: "Run a shell command scoped to the workspace.",
+      description: `Run a foreground shell command scoped to the workspace using the Claude SDK Bash schema. ${AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS.Bash}`,
       inputSchema: z.object({
         command: z.string(),
-        timeout_ms: z.number().int().positive().max(600_000).optional(),
-        max_output_bytes: z.number().int().positive().max(200_000).optional(),
+        timeout: z.number().int().positive().max(600_000).optional(),
+        description: z.string().optional(),
       }),
-      execute: async ({ command, timeout_ms, max_output_bytes }, options) => {
+      execute: async ({ command, timeout }: BashInput, options) => {
         const scan = await scanRuntimeBashCommand({
           command,
           scope: deps.scope,
@@ -274,8 +496,8 @@ export function createAgentRuntimeWorkspaceTools(deps: AgentRuntimeWorkspaceTool
           command,
           cwd: deps.scope.allowedRoots.workspaceRoot.realpath,
           env: deps.env ?? {},
-          timeoutMs: timeout_ms ?? DEFAULT_BASH_TIMEOUT_MS,
-          outputLimitBytes: max_output_bytes ?? DEFAULT_BASH_OUTPUT_LIMIT_BYTES,
+          timeoutMs: timeout ?? DEFAULT_BASH_TIMEOUT_MS,
+          outputLimitBytes: DEFAULT_BASH_OUTPUT_LIMIT_BYTES,
           abortSignal: options.abortSignal,
         });
       },

@@ -47,18 +47,70 @@ describe("agent runtime workspace tools", () => {
   it("reads, writes, and edits files through resolved in-root paths", async () => {
     const tools = createAgentRuntimeWorkspaceTools({ scope });
 
-    await executeTool(tools, "Write", { file_path: "notes/today.txt", content: "hello world" });
+    await expect(
+      executeTool(tools, "Write", { file_path: "notes/today.txt", content: "hello world" }),
+    ).resolves.toMatchObject({
+      type: "create",
+      content: "hello world",
+    });
     await expect(readFile(join(workspace, "notes", "today.txt"), "utf8")).resolves.toBe("hello world");
 
     const readResult = await executeTool(tools, "Read", { file_path: join(workspace, "notes", "today.txt") });
-    expect(readResult).toMatchObject({ content: "hello world" });
+    expect(readResult).toMatchObject({
+      type: "text",
+      file: { content: "     1→hello world", numLines: 1, startLine: 1, totalLines: 1 },
+    });
 
-    await executeTool(tools, "Edit", {
-      file_path: "notes/today.txt",
-      old_string: "world",
-      new_string: "Sketch",
+    await expect(
+      executeTool(tools, "Edit", {
+        file_path: "notes/today.txt",
+        old_string: "world",
+        new_string: "Sketch",
+      }),
+    ).resolves.toMatchObject({
+      oldString: "world",
+      newString: "Sketch",
+      originalFile: "hello world",
+      replaceAll: false,
     });
     await expect(readFile(join(workspace, "notes", "today.txt"), "utf8")).resolves.toBe("hello Sketch");
+  });
+
+  it("supports SDK Read offset and limit fields", async () => {
+    await mkdir(join(workspace, "notes"));
+    await writeFile(join(workspace, "notes", "lines.txt"), "one\ntwo\nthree\nfour");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Read", { file_path: "notes/lines.txt", offset: 2, limit: 2 }),
+    ).resolves.toMatchObject({
+      file: {
+        content: "     2→two\n     3→three",
+        numLines: 2,
+        startLine: 2,
+        totalLines: 4,
+      },
+    });
+  });
+
+  it("matches SDK Edit not-found and uniqueness failures", async () => {
+    await writeFile(join(workspace, "duplicate.txt"), "same\nsame\n");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Edit", { file_path: "duplicate.txt", old_string: "missing", new_string: "next" }),
+    ).rejects.toThrow("old_string not found");
+    await expect(
+      executeTool(tools, "Edit", { file_path: "duplicate.txt", old_string: "same", new_string: "next" }),
+    ).rejects.toThrow("old_string must uniquely identify");
+    await expect(
+      executeTool(tools, "Edit", {
+        file_path: "duplicate.txt",
+        old_string: "same",
+        new_string: "next",
+        replace_all: true,
+      }),
+    ).resolves.toMatchObject({ replaceAll: true });
   });
 
   it("blocks direct Read through a symlink to a blocked visual path", async () => {
@@ -118,12 +170,52 @@ describe("agent runtime workspace tools", () => {
     const tools = createAgentRuntimeWorkspaceTools({ scope });
 
     await expect(executeTool(tools, "Glob", { pattern: "src/**/*.ts" })).resolves.toMatchObject({
-      matches: [tsFileRealpath],
+      filenames: [tsFileRealpath],
+      numFiles: 1,
+      truncated: false,
     });
-    await expect(executeTool(tools, "Grep", { pattern: "sketch", include: "**/*.md" })).resolves.toMatchObject({
-      matches: [{ path: markdownFileRealpath, line_number: 1, line: "Sketch notes" }],
+    await expect(
+      executeTool(tools, "Grep", { pattern: "sketch", glob: "**/*.md", output_mode: "content", "-i": true }),
+    ).resolves.toMatchObject({
+      mode: "content",
+      filenames: [markdownFileRealpath],
+      content: `${markdownFileRealpath}:1:Sketch notes`,
     });
     await expect(executeTool(tools, "Glob", { pattern: "../*.ts" })).rejects.toThrow("parent directory segments");
+  });
+
+  it("uses SDK workspace tool schema field names", () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+    const shapes = Object.fromEntries(
+      Object.entries(tools).map(([name, selectedTool]) => [
+        name,
+        Object.keys((selectedTool.inputSchema as unknown as { shape: Record<string, unknown> }).shape).sort(),
+      ]),
+    );
+
+    expect(shapes).toMatchObject({
+      Bash: ["command", "description", "timeout"],
+      Edit: ["file_path", "new_string", "old_string", "replace_all"],
+      Glob: ["path", "pattern"],
+      Grep: [
+        "-A",
+        "-B",
+        "-C",
+        "-i",
+        "-n",
+        "context",
+        "glob",
+        "head_limit",
+        "multiline",
+        "offset",
+        "output_mode",
+        "path",
+        "pattern",
+        "type",
+      ],
+      Read: ["file_path", "limit", "offset"],
+      Write: ["content", "file_path"],
+    });
   });
 
   it("builds only the requested subset of workspace tools", () => {

@@ -50,21 +50,19 @@ describe("agent runtime Bash workspace tool", () => {
 
     await expect(executeTool(tools, "Bash", { command: "printf scoped" })).resolves.toMatchObject({
       stdout: "scoped",
-      exitCode: 0,
-      timedOut: false,
+      interrupted: false,
     });
     await expect(executeTool(tools, "Bash", { command: "cat ./notes.txt" })).resolves.toMatchObject({
       stdout: "notes",
-      exitCode: 0,
+      interrupted: false,
     });
     await expect(executeTool(tools, "Bash", { command: "cat /etc/passwd" })).rejects.toThrow("allowed workspace roots");
     await expect(
       executeTool(tools, "Bash", {
-        command: "printf 1234567890",
-        max_output_bytes: 4,
+        command: "node -e \"process.stdout.write('x'.repeat(25000))\"",
       }),
     ).resolves.toMatchObject({
-      stdout: `1234${AGENT_RUNTIME_BASH_TRUNCATION_MARKER}`,
+      stdout: expect.stringContaining(AGENT_RUNTIME_BASH_TRUNCATION_MARKER),
     });
   });
 
@@ -130,7 +128,7 @@ describe("agent runtime Bash workspace tool", () => {
 
     await expect(executeTool(tools, "Bash", { command: "cd subdir && cat ./inside.txt" })).resolves.toMatchObject({
       stdout: "inside",
-      exitCode: 0,
+      interrupted: false,
     });
   });
 
@@ -141,7 +139,7 @@ describe("agent runtime Bash workspace tool", () => {
       executeTool(tools, "Bash", { command: "$CANVAS_CLI 'canvas payload /etc/passwd'" }),
     ).resolves.toMatchObject({
       stdout: "canvas payload /etc/passwd",
-      exitCode: 0,
+      interrupted: false,
     });
   });
 
@@ -151,10 +149,10 @@ describe("agent runtime Bash workspace tool", () => {
     await expect(
       executeTool(tools, "Bash", {
         command: "sleep 2",
-        timeout_ms: 50,
+        timeout: 50,
       }),
     ).resolves.toMatchObject({
-      timedOut: true,
+      interrupted: true,
     });
   });
 });
