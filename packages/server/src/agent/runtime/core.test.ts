@@ -1,11 +1,11 @@
-import { simulateReadableStream, tool, type LanguageModel, type ModelMessage } from "ai";
+import { type LanguageModel, type ModelMessage, simulateReadableStream, tool } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { z } from "zod/v4";
 import { describe, expect, it } from "vitest";
+import { z } from "zod/v4";
 import { runAgentRuntimeCore } from "./core";
-import type { AgentRuntimeProvider } from "./provider";
-import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
 import { AgentRuntimeProviderError } from "./errors";
+import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
+import type { AgentRuntimeProvider } from "./provider";
 
 function usage(inputTokens: number, outputTokens: number, cacheReadTokens = 0, cacheWriteTokens = 0) {
   return {
@@ -110,12 +110,7 @@ describe("agent runtime core", () => {
       totalCacheWriteTokens: 4,
     });
     expect(result.cost.totalUsd).toBeGreaterThan(0);
-    expect(events).toEqual([
-      "text:before ",
-      "tool-start:Echo:hi",
-      'tool-end:Echo:{"echoed":"hi"}',
-      "text:after",
-    ]);
+    expect(events).toEqual(["text:before ", "tool-start:Echo:hi", 'tool-end:Echo:{"echoed":"hi"}', "text:after"]);
   });
 
   it("returns partial text with stopReason aborted when the abort signal fires mid-stream", async () => {

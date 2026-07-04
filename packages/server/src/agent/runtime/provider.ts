@@ -4,11 +4,7 @@ import { createGoogleVertex } from "@ai-sdk/google-vertex";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { Instructions, ModelMessage, SystemModelMessage, UserModelMessage } from "ai";
 import type { SettingsTable } from "../../db/schema";
-import type {
-  AgentRuntimeCostTable,
-  AgentRuntimeProviderFactoryConfig,
-  AgentRuntimeProviderKind,
-} from "./contracts";
+import type { AgentRuntimeCostTable, AgentRuntimeProviderFactoryConfig, AgentRuntimeProviderKind } from "./contracts";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
 
 export interface AgentRuntimePromptInput {
@@ -282,7 +278,10 @@ export function resolveAgentRuntimeProviderConfigFromSettings(
       provider: "openrouter",
       modelId,
       apiKey,
-      baseUrl: env.ANTHROPIC_BASE_URL === "https://openrouter.ai/api" ? "https://openrouter.ai/api/v1" : env.ANTHROPIC_BASE_URL,
+      baseUrl:
+        env.ANTHROPIC_BASE_URL === "https://openrouter.ai/api"
+          ? "https://openrouter.ai/api/v1"
+          : env.ANTHROPIC_BASE_URL,
       costTable,
     };
   }

@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { Cron } from "croner";
 import type { Kysely } from "kysely";
 import type { McpServerConfig, runAgent } from "../agent/runner";
+import { resolveAgentRuntimeProviderConfigFromSettings } from "../agent/runtime/provider";
 import type { Config } from "../config";
 import type { AgentEnvironmentRuntimeContext } from "../db/repositories/agent-environment-variables";
 import type { createAutomationRunsRepository } from "../db/repositories/automation-runs";
@@ -43,7 +44,6 @@ import { createWorkflowDeliveryCapture } from "./delivery-capture";
 import { parseOnceSchedule } from "./parse-once";
 import { getScheduledTaskRowQueueKey } from "./queue-key";
 import type { ScheduledTask } from "./types";
-import { resolveAgentRuntimeProviderConfigFromSettings } from "../agent/runtime/provider";
 
 export interface TaskSchedulerDeps {
   db: Kysely<DB>;

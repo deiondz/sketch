@@ -17,7 +17,8 @@ function nestedNumber(value: unknown, path: readonly string[]): number {
 export function extractRuntimeModelUsage(usage: unknown): AgentRuntimeModelUsage {
   return {
     inputTokens:
-      numberFrom((usage as LanguageModelUsage | undefined)?.inputTokens) || nestedNumber(usage, ["inputTokens", "total"]),
+      numberFrom((usage as LanguageModelUsage | undefined)?.inputTokens) ||
+      nestedNumber(usage, ["inputTokens", "total"]),
     outputTokens:
       numberFrom((usage as LanguageModelUsage | undefined)?.outputTokens) ||
       nestedNumber(usage, ["outputTokens", "total"]),

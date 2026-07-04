@@ -81,7 +81,10 @@ export async function resolveRealpathWithExistingAncestor(filePath: string): Pro
   return currentPath;
 }
 
-async function createAllowedRoot(kind: AgentRuntimeAllowedRoot["kind"], rootPath: string): Promise<AgentRuntimeAllowedRoot> {
+async function createAllowedRoot(
+  kind: AgentRuntimeAllowedRoot["kind"],
+  rootPath: string,
+): Promise<AgentRuntimeAllowedRoot> {
   const absolutePath = resolve(rootPath);
   const rootRealpath = await realpathIfExists(absolutePath);
   if (!rootRealpath) {
@@ -94,9 +97,7 @@ export async function createAgentRuntimeWorkspaceToolScopePolicy(
   input: AgentRuntimePathGuardInput,
 ): Promise<AgentRuntimeWorkspaceToolScopePolicy> {
   const workspaceRoot = await createAllowedRoot("workspace-root", input.workspaceRoot);
-  const orgClaudeDir = input.orgClaudeDir
-    ? await createAllowedRoot("org-claude-dir", input.orgClaudeDir)
-    : null;
+  const orgClaudeDir = input.orgClaudeDir ? await createAllowedRoot("org-claude-dir", input.orgClaudeDir) : null;
   const blockedReadPaths = await Promise.all(
     (input.blockedReadPaths ?? []).map(async (path) => {
       const resolved = await resolveRealpathWithExistingAncestor(rawAbsolutePath(path, workspaceRoot.path));

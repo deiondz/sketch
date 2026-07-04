@@ -10,7 +10,12 @@ import { AGENT_RUNTIME_BASH_TRUNCATION_MARKER, createAgentRuntimeWorkspaceTools 
 async function executeTool(tools: ToolSet, name: string, input: unknown): Promise<unknown> {
   const selectedTool = tools[name];
   const executable = selectedTool as
-    | { execute?: (input: unknown, options: { toolCallId: string; messages: ModelMessage[]; context: undefined }) => unknown }
+    | {
+        execute?: (
+          input: unknown,
+          options: { toolCallId: string; messages: ModelMessage[]; context: undefined },
+        ) => unknown;
+      }
     | undefined;
   if (!executable?.execute) throw new Error(`Tool is not executable: ${name}`);
   return await executable.execute(input, {
@@ -47,9 +52,7 @@ describe("agent runtime Bash workspace tool", () => {
       exitCode: 0,
       timedOut: false,
     });
-    await expect(executeTool(tools, "Bash", { command: "cat /etc/passwd" })).rejects.toThrow(
-      "allowed workspace roots",
-    );
+    await expect(executeTool(tools, "Bash", { command: "cat /etc/passwd" })).rejects.toThrow("allowed workspace roots");
     await expect(
       executeTool(tools, "Bash", {
         command: "printf 1234567890",

@@ -10,7 +10,12 @@ import { createAgentRuntimeWorkspaceTools } from "./workspace-tools";
 async function executeTool(tools: ToolSet, name: string, input: unknown): Promise<unknown> {
   const selectedTool = tools[name];
   const executable = selectedTool as
-    | { execute?: (input: unknown, options: { toolCallId: string; messages: ModelMessage[]; context: undefined }) => unknown }
+    | {
+        execute?: (
+          input: unknown,
+          options: { toolCallId: string; messages: ModelMessage[]; context: undefined },
+        ) => unknown;
+      }
     | undefined;
   if (!executable?.execute) throw new Error(`Tool is not executable: ${name}`);
   return await executable.execute(input, {
@@ -84,9 +89,9 @@ describe("agent runtime workspace tools", () => {
     await expect(executeTool(tools, "Read", { file_path: join(workspace, "escape", "secret.txt") })).rejects.toThrow(
       "outside the allowed workspace roots",
     );
-    await expect(executeTool(tools, "Write", { file_path: join(workspace, "escape", "new.txt"), content: "x" })).rejects.toThrow(
-      "outside the allowed workspace roots",
-    );
+    await expect(
+      executeTool(tools, "Write", { file_path: join(workspace, "escape", "new.txt"), content: "x" }),
+    ).rejects.toThrow("outside the allowed workspace roots");
   });
 
   it("globs and greps only within validated roots", async () => {
@@ -105,9 +110,7 @@ describe("agent runtime workspace tools", () => {
     await expect(executeTool(tools, "Grep", { pattern: "sketch", include: "**/*.md" })).resolves.toMatchObject({
       matches: [{ path: markdownFileRealpath, line_number: 1, line: "Sketch notes" }],
     });
-    await expect(executeTool(tools, "Glob", { pattern: "../*.ts" })).rejects.toThrow(
-      "parent directory segments",
-    );
+    await expect(executeTool(tools, "Glob", { pattern: "../*.ts" })).rejects.toThrow("parent directory segments");
   });
 
   it("builds only the requested subset of workspace tools", () => {

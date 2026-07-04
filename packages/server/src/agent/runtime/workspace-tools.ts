@@ -1,7 +1,7 @@
+import { spawn } from "node:child_process";
 import { mkdir, opendir, readFile, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, matchesGlob, relative } from "node:path";
-import { spawn } from "node:child_process";
-import { tool, type ToolSet } from "ai";
+import { type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
 import type { AgentRuntimeWorkspaceToolName, AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
 import { absoluteGlobBase, guardRuntimeGlob, guardRuntimePath, scanRuntimeBashCommand } from "./path-guard";
@@ -51,7 +51,7 @@ async function collectFiles(root: string, limit = 2_000): Promise<string[]> {
     const current = pending.pop();
     if (!current) continue;
 
-    let dir;
+    let dir: Awaited<ReturnType<typeof opendir>>;
     try {
       dir = await opendir(current);
     } catch {

@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
 import {
   createAgentRuntimeWorkspaceToolScopePolicy,
   decideRuntimePathContainment,
@@ -9,7 +10,6 @@ import {
   guardRuntimePath,
   scanRuntimeBashCommand,
 } from "./path-guard";
-import type { AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
 
 describe("agent runtime path guard", () => {
   let root: string;

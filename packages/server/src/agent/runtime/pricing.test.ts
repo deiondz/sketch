@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeRuntimeCost, DEFAULT_AGENT_RUNTIME_COST_TABLE, findRuntimeModelPricing } from "./pricing";
+import { DEFAULT_AGENT_RUNTIME_COST_TABLE, computeRuntimeCost, findRuntimeModelPricing } from "./pricing";
 
 describe("agent runtime pricing", () => {
   it("looks up current Anthropic and Bedrock Claude model pricing by exact provider model id", () => {
