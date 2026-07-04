@@ -44,13 +44,31 @@ describe("DB-backed agent runtime session store", () => {
     const store = createDbAgentRuntimeSessionStore(db);
 
     await store.appendTransactional("sess-ai", [
-      { seq: 2, role: "assistant", content: { role: "assistant", content: "two" } },
-      { seq: 1, role: "user", content: { role: "user", content: "one" } },
+      { role: "user", content: { role: "user", content: "one" } },
+      { role: "assistant", content: { role: "assistant", content: "two" } },
     ]);
 
     await expect(store.load("sess-ai")).resolves.toEqual([
       { seq: 1, role: "user", content: { role: "user", content: "one" } },
       { seq: 2, role: "assistant", content: { role: "assistant", content: "two" } },
+    ]);
+  });
+
+  it("allocates monotonic seq values across appends to the same session", async () => {
+    const store = createDbAgentRuntimeSessionStore(db);
+
+    await store.appendTransactional("sess-ai", [{ role: "user", content: { role: "user", content: "one" } }]);
+    await store.appendTransactional("sess-ai", [
+      { role: "assistant", content: { role: "assistant", content: "two" } },
+      { role: "user", content: { role: "user", content: "three" } },
+    ]);
+
+    const rows = await store.load("sess-ai");
+    expect(rows.map((row) => row.seq)).toEqual([1, 2, 3]);
+    expect(rows.map((row) => row.content)).toEqual([
+      { role: "user", content: "one" },
+      { role: "assistant", content: "two" },
+      { role: "user", content: "three" },
     ]);
   });
 
@@ -130,8 +148,8 @@ describe("DB-backed agent runtime session store", () => {
       .insertInto("chat_sessions")
       .values({ workspace_key: "user-U1", thread_key: "", runtime: "sdk", session_id: "sess-sdk" })
       .execute();
-    await store.appendTransactional("sess-ai", [{ seq: 1, role: "user", content: { role: "user", content: "ai" } }]);
-    await store.appendTransactional("sess-sdk", [{ seq: 1, role: "user", content: { role: "user", content: "sdk" } }]);
+    await store.appendTransactional("sess-ai", [{ role: "user", content: { role: "user", content: "ai" } }]);
+    await store.appendTransactional("sess-sdk", [{ role: "user", content: { role: "user", content: "sdk" } }]);
 
     await store.reset({ workspaceKey: "user-U1", threadKey: "", runtime: "aisdk" });
 

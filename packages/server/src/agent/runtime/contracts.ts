@@ -144,10 +144,12 @@ export interface AgentRuntimeMessage {
   content: unknown;
 }
 
+export type AgentRuntimeMessageAppend = Omit<AgentRuntimeMessage, "seq">;
+
 /** Session store contract for the in-process runtime. */
 export interface AgentRuntimeSessionStore {
   load(sessionId: string): Promise<AgentRuntimeMessage[]>;
-  appendTransactional(sessionId: string, messages: readonly AgentRuntimeMessage[]): Promise<void>;
+  appendTransactional(sessionId: string, messages: readonly AgentRuntimeMessageAppend[]): Promise<void>;
   reset(params: {
     sessionId?: string;
     workspaceKey?: string;

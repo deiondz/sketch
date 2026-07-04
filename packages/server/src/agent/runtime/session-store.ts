@@ -21,10 +21,9 @@ export function createDbAgentRuntimeSessionStore(db: Kysely<DB>): AgentRuntimeSe
     },
 
     async appendTransactional(sessionId, batch) {
-      await messages.appendBatch(
+      await messages.appendBatchAllocatingSeq(
+        sessionId,
         batch.map((message) => ({
-          sessionId,
-          seq: message.seq,
           role: message.role,
           content: message.content,
         })),

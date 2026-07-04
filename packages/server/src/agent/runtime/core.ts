@@ -12,6 +12,7 @@ import type {
   AgentRuntimeCostSummary,
   AgentRuntimeEvents,
   AgentRuntimeMessage,
+  AgentRuntimeMessageAppend,
   AgentRuntimeResult,
   AgentRuntimeSessionStore,
   AgentRuntimeStopReason,
@@ -72,12 +73,10 @@ function isPersistableModelMessage(value: unknown): value is ModelMessage {
 }
 
 function toPersistedMessages(params: {
-  nextSeq: number;
   currentUserMessage: ModelMessage;
   responseMessages: readonly ModelMessage[];
-}): AgentRuntimeMessage[] {
-  return [params.currentUserMessage, ...params.responseMessages].map((message, index) => ({
-    seq: params.nextSeq + index,
+}): AgentRuntimeMessageAppend[] {
+  return [params.currentUserMessage, ...params.responseMessages].map((message) => ({
     role: message.role,
     content: message,
   }));
@@ -153,7 +152,6 @@ export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Pr
   }
 
   const historyMessages = persistedHistory.map((message) => message.content).filter(isPersistableModelMessage);
-  const nextSeq = persistedHistory.reduce((max, message) => Math.max(max, message.seq), 0) + 1;
   const currentUserMessage: ModelMessage = { role: "user", content: params.prompt };
   const preparedPrompt = params.provider.preparePrompt({
     systemPrompt: params.systemPrompt,
@@ -231,7 +229,7 @@ export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Pr
   if (params.persistSession && params.sessionStore && responseMessages.length > 0) {
     await params.sessionStore.appendTransactional(
       sessionId,
-      toPersistedMessages({ nextSeq, currentUserMessage, responseMessages }),
+      toPersistedMessages({ currentUserMessage, responseMessages }),
     );
   }
   const usage = await usageFromResult({

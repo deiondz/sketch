@@ -45,6 +45,7 @@ import type {
   AgentRuntimeHarnessExtensions,
   AgentRuntimeKind,
   AgentRuntimeProviderFactoryConfig,
+  AgentRuntimeWorkspaceToolName,
 } from "./runtime/contracts";
 import { runAgentRuntimeCore } from "./runtime/core";
 import { createAgentRuntimeSessionId } from "./runtime/ids";
@@ -343,6 +344,27 @@ export interface RunAgentParams {
 }
 
 const DEFAULT_RUN_TOOLS: readonly string[] = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill"];
+const AGENT_RUNTIME_WORKSPACE_TOOL_NAMES: readonly AgentRuntimeWorkspaceToolName[] = [
+  "Bash",
+  "Read",
+  "Write",
+  "Edit",
+  "Glob",
+  "Grep",
+];
+
+function resolveSdkBuiltInTools(agentAllowedTools?: string[] | null): readonly string[] {
+  return agentAllowedTools
+    ? AGENT_BUILT_IN_TOOL_NAMES.filter((name) => agentAllowedTools.includes(name))
+    : DEFAULT_RUN_TOOLS;
+}
+
+function resolveAgentRuntimeWorkspaceToolNames(
+  agentAllowedTools?: string[] | null,
+): readonly AgentRuntimeWorkspaceToolName[] {
+  const sdkTools = new Set(resolveSdkBuiltInTools(agentAllowedTools));
+  return AGENT_RUNTIME_WORKSPACE_TOOL_NAMES.filter((name) => sdkTools.has(name));
+}
 
 export function canUseVisualAnalysisTool(
   visionConfig: VisionConfig | null,
@@ -350,6 +372,23 @@ export function canUseVisualAnalysisTool(
 ): boolean {
   if (!visionConfig) return false;
   return agentAllowedTools == null || agentAllowedTools.includes(VISUAL_ANALYSIS_AGENT_TOOL_NAME);
+}
+
+/**
+ * Phase 3a does not expose the SDK VisualAnalysis MCP tool in the AI SDK runtime.
+ * The SDK path also avoids native multimodal image parts whenever a vision provider
+ * is configured, so this branch either uses text attachment hints or fails clearly
+ * instead of sending images through a different model surface.
+ */
+function assertAiSdkImageHandlingSupported(params: {
+  hasImages: boolean;
+  visionConfig: VisionConfig | null;
+  visualAnalysisAllowed: boolean;
+}): void {
+  if (!params.hasImages || !params.visionConfig || !params.visualAnalysisAllowed) return;
+  throw new Error(
+    "AI SDK runtime does not support VisualAnalysis yet; disable vision analysis or use the Claude SDK runtime for image attachments.",
+  );
 }
 
 /**
@@ -671,13 +710,29 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     sessionId = createAgentRuntimeSessionId();
   }
 
-  if (shouldPersistSession && !usedExistingSession) {
+  if (shouldPersistSession) {
     await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
   }
 
   const indexedSources = await listIndexedSourcesForPrompt(params.db).catch((err) => {
     logger.warn({ err }, "Failed to list indexed sources for prompt");
     return [];
+  });
+  const transcriptionSettings = params.loadTranscriptionSettings
+    ? await params.loadTranscriptionSettings().catch((err) => {
+        logger.warn({ err }, "Failed to load transcription settings");
+        return null;
+      })
+    : null;
+  const visionConfig = params.visionConfig ?? resolveVisionConfig(process.env, transcriptionSettings);
+  const visualAnalysisAllowed = canUseVisualAnalysisTool(visionConfig, params.agentAllowedTools);
+  const attachments = params.attachments ?? [];
+  const images = attachments.filter(isImageAttachment);
+  const nonImages = attachments.filter((attachment) => !isImageAttachment(attachment));
+  assertAiSdkImageHandlingSupported({
+    hasImages: images.length > 0,
+    visionConfig,
+    visualAnalysisAllowed,
   });
   const systemAppend = buildSystemContext({
     platform: params.responseSurface ?? params.platform,
@@ -690,11 +745,11 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     visionAnalysisEnabled: false,
   });
 
-  const attachments = params.attachments ?? [];
-  const images = attachments.filter(isImageAttachment);
-  const nonImages = attachments.filter((attachment) => !isImageAttachment(attachment));
-  const promptContent = await buildAgentRuntimeUserContent(userMessage, attachments);
-  const promptMode = images.length > 0 ? "multimodal" : "text";
+  const promptContent =
+    images.length > 0 && visionConfig
+      ? userMessage + formatAttachmentsForPrompt(attachments, { visionAnalysisEnabled: false })
+      : await buildAgentRuntimeUserContent(userMessage, attachments);
+  const promptMode = Array.isArray(promptContent) ? "multimodal" : "text";
 
   logger.debug(
     {
@@ -724,7 +779,11 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     orgClaudeDir: params.claudeConfigDir,
     blockedReadPaths: params.blockedReadPaths ?? [],
   });
-  const tools = createAgentRuntimeWorkspaceTools({ scope, env: params.agentEnv });
+  const tools = createAgentRuntimeWorkspaceTools({
+    scope,
+    env: params.agentEnv,
+    toolNames: resolveAgentRuntimeWorkspaceToolNames(params.agentAllowedTools),
+  });
   const baseSessionStore = createDbAgentRuntimeSessionStore(params.db);
   const sessionStore = {
     ...baseSessionStore,
@@ -930,9 +989,7 @@ async function runAgentWithClaudeSdk(params: RunAgentParams): Promise<RunAgentRe
     visionAnalysisEnabled: visualAnalysisAllowed,
   });
 
-  const sdkBuiltInTools = params.agentAllowedTools
-    ? AGENT_BUILT_IN_TOOL_NAMES.filter((name) => params.agentAllowedTools?.includes(name))
-    : DEFAULT_RUN_TOOLS;
+  const sdkBuiltInTools = resolveSdkBuiltInTools(params.agentAllowedTools);
 
   const sdkStreamState = createSdkStreamMappingState();
   let sessionId = "";
