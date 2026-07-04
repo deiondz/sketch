@@ -8,7 +8,8 @@
  * 3. Bash path validation — commands blocked if they reference absolute paths outside
  *    workspace/~/.claude.
  */
-import { extname, isAbsolute, matchesGlob, relative, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, matchesGlob, relative, resolve } from "node:path";
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
 import type { Logger } from "../logger";
@@ -34,6 +35,48 @@ const IMAGE_FILE_EXTENSIONS = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]
  */
 function isInsideDir(filePath: string, dir: string): boolean {
   return filePath === dir || filePath.startsWith(`${dir}/`);
+}
+
+function isMissingPathError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function realpathExistingPath(filePath: string): string | null {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves symlinks in the deepest existing ancestor, then appends any missing
+ * tail so Write can still target a new file. Dangling symlinks and permission
+ * errors return null so callers deny the tool call.
+ */
+function resolveRealPathWithExistingAncestor(filePath: string): string | null {
+  const tail: string[] = [];
+  let currentPath = resolve(filePath);
+
+  while (true) {
+    try {
+      lstatSync(currentPath);
+    } catch (error) {
+      if (!isMissingPathError(error)) return null;
+
+      const parentPath = dirname(currentPath);
+      if (parentPath === currentPath) return null;
+
+      tail.push(basename(currentPath));
+      currentPath = parentPath;
+      continue;
+    }
+
+    const realAncestor = realpathExistingPath(currentPath);
+    if (!realAncestor) return null;
+
+    return tail.length === 0 ? realAncestor : resolve(realAncestor, ...tail.reverse());
+  }
 }
 
 function escapeRegExp(value: string): string {
@@ -88,6 +131,8 @@ export function createCanUseTool(
   options: CanUseToolOptions = {},
 ) {
   const absClaudeDir = claudeDir ? resolve(claudeDir) : null;
+  const realAbsWorkspace = realpathExistingPath(resolve(absWorkspace));
+  const realAbsClaudeDir = absClaudeDir ? realpathExistingPath(absClaudeDir) : null;
   const blockedReadPaths = new Set(Array.from(options.blockedReadPaths ?? [], (path) => resolve(path)));
   /**
    * NULL/undefined = no allowlist (legacy or non-agent run). Empty array =
@@ -112,11 +157,14 @@ export function createCanUseTool(
     if (FILE_TOOLS.includes(toolName)) {
       const rawPath = (input.file_path as string) || (input.path as string) || absWorkspace;
       const filePath = resolve(rawPath);
-      if (!isInsideDir(filePath, absWorkspace)) {
-        if (absClaudeDir && isInsideDir(filePath, absClaudeDir)) {
-          return { behavior: "allow", updatedInput: input };
-        }
-        logger.warn({ toolName, filePath, absWorkspace }, "Blocked file access outside workspace");
+      const realFilePath = resolveRealPathWithExistingAncestor(filePath);
+      const isInsideWorkspace =
+        realFilePath !== null && realAbsWorkspace !== null && isInsideDir(realFilePath, realAbsWorkspace);
+      const isInsideClaudeDir =
+        realFilePath !== null && realAbsClaudeDir !== null && isInsideDir(realFilePath, realAbsClaudeDir);
+
+      if (!isInsideWorkspace && !isInsideClaudeDir) {
+        logger.warn({ toolName, filePath, realFilePath, absWorkspace }, "Blocked file access outside workspace");
         return {
           behavior: "deny",
           message: `Access denied: ${filePath} is outside your workspace ${absWorkspace}`,
