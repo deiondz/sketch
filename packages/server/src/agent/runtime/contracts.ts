@@ -162,6 +162,11 @@ export interface AgentRuntimeProviderFactoryConfig {
   apiKey?: string | null;
   baseUrl?: string | null;
   region?: string | null;
+  awsAccessKeyId?: string | null;
+  awsSecretAccessKey?: string | null;
+  awsSessionToken?: string | null;
+  vertexProject?: string | null;
+  vertexLocation?: string | null;
   headers?: Record<string, string>;
   providerOptions?: Record<string, unknown>;
   costTable: AgentRuntimeCostTable;

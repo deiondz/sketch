@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import { computeRuntimeCost, DEFAULT_AGENT_RUNTIME_COST_TABLE, findRuntimeModelPricing } from "./pricing";
+
+describe("agent runtime pricing", () => {
+  it("looks up current Anthropic and Bedrock Claude model pricing by exact provider model id", () => {
+    expect(
+      findRuntimeModelPricing({
+        costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+      }),
+    ).toMatchObject({
+      inputUsdPerMillionTokens: 3,
+      outputUsdPerMillionTokens: 15,
+      cacheReadUsdPerMillionTokens: 0.3,
+      cacheWriteUsdPerMillionTokens: 3.75,
+    });
+
+    expect(
+      findRuntimeModelPricing({
+        costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+        provider: "bedrock",
+        model: "us.anthropic.claude-sonnet-4-6",
+      }),
+    ).toMatchObject({
+      inputUsdPerMillionTokens: 3,
+      outputUsdPerMillionTokens: 15,
+      cacheReadUsdPerMillionTokens: 0.3,
+      cacheWriteUsdPerMillionTokens: 3.75,
+    });
+  });
+
+  it("computes per-model input, output, cache read, and cache write costs from the data table", () => {
+    const cost = computeRuntimeCost({
+      provider: "bedrock",
+      costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+      usage: {
+        byModel: {
+          "us.anthropic.claude-sonnet-4-6": {
+            inputTokens: 1_000_000,
+            outputTokens: 100_000,
+            cacheReadTokens: 2_000_000,
+            cacheWriteTokens: 10_000,
+          },
+        },
+        totalInputTokens: 1_000_000,
+        totalOutputTokens: 100_000,
+        totalCacheReadTokens: 2_000_000,
+        totalCacheWriteTokens: 10_000,
+      },
+    });
+
+    expect(cost.byModel["us.anthropic.claude-sonnet-4-6"]).toMatchObject({
+      inputUsd: 3,
+      outputUsd: 1.5,
+      cacheReadUsd: 0.6,
+      cacheWriteUsd: 0.0375,
+    });
+    expect(cost.byModel["us.anthropic.claude-sonnet-4-6"]?.totalUsd).toBeCloseTo(5.1375);
+    expect(cost.totalUsd).toBeCloseTo(5.1375);
+  });
+});
