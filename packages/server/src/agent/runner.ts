@@ -758,17 +758,22 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
       modelId: params.model ?? providerConfig.modelId,
     });
   }
-  const blockedReadPaths = new Set(params.blockedReadPaths ?? []);
+  const blockedReadPaths = new Set<string>();
   if (images.length > 0 && visionConfig && visualAnalysisAllowed) {
     for (const image of images) {
       blockedReadPaths.add(image.localPath);
+    }
+  }
+  if (visualAnalysisAllowed) {
+    for (const path of params.blockedReadPaths ?? []) {
+      blockedReadPaths.add(path);
     }
   }
 
   const scope = await createAgentRuntimeWorkspaceToolScopePolicy({
     workspaceRoot: absWorkspace,
     orgClaudeDir: params.claudeConfigDir,
-    blockedReadPaths: Array.from(blockedReadPaths),
+    blockedReadPaths: blockedReadPaths.size > 0 ? Array.from(blockedReadPaths) : undefined,
   });
   const workspaceTools = createAgentRuntimeWorkspaceTools({
     scope,

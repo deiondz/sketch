@@ -44,6 +44,46 @@ function textModel(text = "done"): MockLanguageModelV4 {
   });
 }
 
+function readThenTextModel(filePath: string, text = "done"): MockLanguageModelV4 {
+  return new MockLanguageModelV4({
+    provider: "mock-anthropic",
+    modelId: "claude-sonnet-4-6",
+    doStream: [
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "tool-read-image",
+              toolName: "Read",
+              input: JSON.stringify({ file_path: filePath }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: undefined },
+              usage: usage(20, 1),
+            },
+          ],
+        }),
+      },
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "text-1" },
+            { type: "text-delta", id: "text-1", delta: text },
+            { type: "text-end", id: "text-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: undefined },
+              usage: usage(10, 2),
+            },
+          ],
+        }),
+      },
+    ],
+  });
+}
+
 function mockProvider(model: LanguageModel): AgentRuntimeProvider {
   return {
     provider: "anthropic",
@@ -489,5 +529,70 @@ describe("runAgent AI SDK runtime path", () => {
         source: "openrouter",
       }),
     );
+  });
+
+  it("does not block AI SDK Read on image paths when VisualAnalysis is excluded by an allowlist", async () => {
+    const imagePath = join(workspace, "diagram.png");
+    await writeFile(imagePath, "image-as-text");
+    const model = readThenTextModel(imagePath, "read image directly");
+
+    const result = await runAgent(
+      makeRunParams(model, {
+        attachments: [
+          {
+            originalName: "diagram.png",
+            mimeType: "image/png",
+            localPath: imagePath,
+            sizeBytes: 13,
+          },
+        ],
+        visionConfig: {
+          apiKey: "sk-or-vision",
+          model: "xiaomi/mimo-v2.5",
+          source: "env",
+          providerMode: "env",
+        },
+        agentAllowedTools: ["Read"],
+        blockedReadPaths: [imagePath],
+      }),
+    );
+
+    expect(calledToolNames(model)).toEqual(["Read"]);
+    expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).not.toContain("mcp__sketch__VisualAnalysis");
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("image-as-text");
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).not.toContain("visual analysis");
+    expect(result.trace.finalText).toBe("read image directly");
+  });
+
+  it("blocks AI SDK Read on image paths when VisualAnalysis is allowed", async () => {
+    const imagePath = join(workspace, "diagram.png");
+    await writeFile(imagePath, "image-as-text");
+    const model = readThenTextModel(imagePath, "blocked image read");
+
+    const result = await runAgent(
+      makeRunParams(model, {
+        attachments: [
+          {
+            originalName: "diagram.png",
+            mimeType: "image/png",
+            localPath: imagePath,
+            sizeBytes: 13,
+          },
+        ],
+        visionConfig: {
+          apiKey: "sk-or-vision",
+          model: "xiaomi/mimo-v2.5",
+          source: "env",
+          providerMode: "env",
+        },
+        agentAllowedTools: ["Read", "mcp__sketch__VisualAnalysis"],
+      }),
+    );
+
+    expect(calledToolNames(model)).toEqual(["Read", "mcp__sketch__VisualAnalysis"]);
+    expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).toContain("mcp__sketch__VisualAnalysis");
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("visual analysis");
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).not.toContain("image-as-text");
+    expect(result.trace.finalText).toBe("blocked image read");
   });
 });

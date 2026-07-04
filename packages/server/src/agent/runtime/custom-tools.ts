@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { type ToolSet, tool } from "ai";
+import { type JSONValue, type Tool, type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
 import { type IntegrationProgressEventLike, collectIntegrationCardsFromProgressEvents } from "../../integrations/cards";
 import { AuxCostCollector, sumAuxCost } from "../aux-cost";
@@ -21,6 +21,8 @@ interface RuntimeSdkMcpToolDefinition {
   inputSchema: z.ZodRawShape;
   handler: (args: Record<string, unknown>, extra: unknown) => Promise<unknown>;
 }
+
+type ToolToModelOutput = NonNullable<Tool["toModelOutput"]>;
 
 export interface AgentRuntimeCustomToolEffects {
   uploadCollector: UploadCollector;
@@ -59,11 +61,36 @@ function toInputSchema(inputSchema: RuntimeSdkMcpToolDefinition["inputSchema"]) 
   return z.object(inputSchema);
 }
 
+function mcpToModelOutput({ output }: Parameters<ToolToModelOutput>[0]): ReturnType<ToolToModelOutput> {
+  const result = output as { content?: unknown };
+
+  if (!("content" in result) || !Array.isArray(result.content)) {
+    return { type: "json", value: result as JSONValue };
+  }
+
+  const convertedContent = result.content.map((part: { type: string; [key: string]: unknown }) => {
+    if (part.type === "text" && "text" in part) {
+      return { type: "text" as const, text: part.text as string };
+    }
+    if (part.type === "image" && "data" in part && "mimeType" in part) {
+      return {
+        type: "file" as const,
+        mediaType: part.mimeType as string,
+        data: { type: "data" as const, data: part.data as string },
+      };
+    }
+    return { type: "text" as const, text: JSON.stringify(part) };
+  });
+
+  return { type: "content", value: convertedContent };
+}
+
 function toAiSdkTool(sdkTool: RuntimeSdkMcpToolDefinition) {
   return tool({
     description: sdkTool.description,
     inputSchema: toInputSchema(sdkTool.inputSchema),
     execute: async (input) => sdkTool.handler(input, {}),
+    toModelOutput: mcpToModelOutput,
   });
 }
 

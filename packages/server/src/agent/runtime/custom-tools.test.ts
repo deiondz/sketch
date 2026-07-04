@@ -13,6 +13,7 @@ interface SmokeTool {
     safeParse(value: unknown): { success: boolean };
   };
   execute?: (input: Record<string, unknown>, options: never) => Promise<unknown>;
+  toModelOutput?: (options: { toolCallId: string; input: unknown; output: unknown }) => unknown;
 }
 
 describe("AI SDK custom Sketch tool provider", () => {
@@ -85,9 +86,19 @@ describe("AI SDK custom Sketch tool provider", () => {
     });
     const tools = await provider.createTools(params());
 
-    const result = await tools.mcp__sketch__SendFileToChat.execute?.({ file_path: filePath }, {} as never);
+    const input = { file_path: filePath };
+    const result = await tools.mcp__sketch__SendFileToChat.execute?.(input, {} as never);
+    const modelOutput = await (tools.mcp__sketch__SendFileToChat as SmokeTool).toModelOutput?.({
+      toolCallId: "tool-upload",
+      input,
+      output: result,
+    });
 
-    expect(result).toEqual({ content: [{ type: "text", text: `File queued for upload: ${filePath}` }] });
+    expect(modelOutput).toEqual({
+      type: "content",
+      value: [{ type: "text", text: `File queued for upload: ${filePath}` }],
+    });
+    expect(modelOutput).not.toEqual(result);
     expect(effects.uploadCollector.drain()).toEqual([filePath]);
   });
 
@@ -138,8 +149,13 @@ describe("AI SDK custom Sketch tool provider", () => {
       const toolDefinition = tools[toolName] as SmokeTool | undefined;
       expect(toolDefinition?.inputSchema, toolName).toBeDefined();
       expect(toolDefinition?.inputSchema?.safeParse(input).success, toolName).toBe(true);
-      await expect(toolDefinition?.execute?.(input, {} as never), toolName).resolves.toMatchObject({
-        content: expect.any(Array),
+      const output = await toolDefinition?.execute?.(input, {} as never);
+      await expect(
+        Promise.resolve(toolDefinition?.toModelOutput?.({ toolCallId: `${toolName}-call`, input, output })),
+        toolName,
+      ).resolves.toMatchObject({
+        type: "content",
+        value: expect.any(Array),
       });
     }
   });
