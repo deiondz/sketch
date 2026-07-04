@@ -8,6 +8,13 @@ import { createTestDb, createTestLogger } from "../../test-utils";
 import type { RunAgentParams } from "../runner";
 import { createAgentRuntimeCustomToolEffects, createDefaultAgentRuntimeCustomToolProvider } from "./custom-tools";
 
+interface SmokeTool {
+  inputSchema?: {
+    safeParse(value: unknown): { success: boolean };
+  };
+  execute?: (input: Record<string, unknown>, options: never) => Promise<unknown>;
+}
+
 describe("AI SDK custom Sketch tool provider", () => {
   let workspace: string;
   let db: Kysely<DB>;
@@ -82,5 +89,58 @@ describe("AI SDK custom Sketch tool provider", () => {
 
     expect(result).toEqual({ content: [{ type: "text", text: `File queued for upload: ${filePath}` }] });
     expect(effects.uploadCollector.drain()).toEqual([filePath]);
+  });
+
+  it("parses and invokes every custom Sketch tool wrapper", async () => {
+    const filePath = join(workspace, "report.txt");
+    await writeFile(filePath, "done");
+    const effects = createAgentRuntimeCustomToolEffects();
+    const provider = createDefaultAgentRuntimeCustomToolProvider({
+      effects,
+      transcriptionEnabled: true,
+      visionAnalysisEnabled: true,
+      visionConfig: { apiKey: "sk-or-vision", model: "vision-model", source: "env", providerMode: "env" },
+    });
+    const tools = await provider.createTools(params());
+    const smokeInputs = {
+      mcp__sketch__SendFileToChat: { file_path: filePath },
+      mcp__sketch__ReadChatHistory: {},
+      mcp__sketch__SearchChatHistory: { query: "alpha" },
+      mcp__sketch__SearchDeliveryTargets: { query: "alpha", limit: 1 },
+      mcp__sketch__local_run_command: { command: "pwd" },
+      mcp__sketch__local_claude_session: { action: "list" },
+      mcp__sketch__ManageScheduledTasks: { action: "list" },
+      mcp__sketch__GetTeamDirectory: {},
+      mcp__sketch__SetUserTimezone: { timezone: "Asia/Kolkata" },
+      mcp__sketch__SearchUsers: { queries: ["alice"] },
+      mcp__sketch__SendMessageToUser: { recipientUserId: "user-2", message: "hello" },
+      mcp__sketch__SendMessageToUsers: { recipientUserIds: ["user-2"], message: "hello" },
+      mcp__sketch__UpdateInboxWorkflow: { inboxMessageId: "msg-1", metadata: { stage: "draft" } },
+      mcp__sketch__ResolveInboxWorkflow: { inboxMessageId: "msg-1" },
+      mcp__sketch__WriteAgentOutput: {
+        outputDate: "2026-07-04",
+        timezone: "Asia/Kolkata",
+        masthead: { title: "Smoke", summary: "Smoke" },
+        items: [],
+      },
+      mcp__sketch__TranscribeAudio: { file_path: join(workspace, "missing.mp3") },
+      mcp__sketch__VisualAnalysis: { file_path: join(workspace, "missing.png"), question: "What is shown?" },
+      mcp__sketch__getProviderConfig: {},
+      mcp__sketch__Search: { source: "local", kind: "doc" },
+      mcp__sketch__SearchEntities: { queries: ["alpha"] },
+      mcp__sketch__GetEntityContext: { entityId: "entity-1", limit: 1 },
+      mcp__sketch__GetFileContent: { fileId: "file-1" },
+    } satisfies Record<string, Record<string, unknown>>;
+
+    expect(Object.keys(smokeInputs).sort()).toEqual(Object.keys(tools).sort());
+
+    for (const [toolName, input] of Object.entries(smokeInputs)) {
+      const toolDefinition = tools[toolName] as SmokeTool | undefined;
+      expect(toolDefinition?.inputSchema, toolName).toBeDefined();
+      expect(toolDefinition?.inputSchema?.safeParse(input).success, toolName).toBe(true);
+      await expect(toolDefinition?.execute?.(input, {} as never), toolName).resolves.toMatchObject({
+        content: expect.any(Array),
+      });
+    }
   });
 });
