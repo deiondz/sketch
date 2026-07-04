@@ -6,10 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DB } from "../../db/schema";
 import { createTestDb, createTestLogger } from "../../test-utils";
 import type { RunAgentParams } from "../runner";
-import {
-  createAgentRuntimeCustomToolEffects,
-  createDefaultAgentRuntimeCustomToolProvider,
-} from "./custom-tools";
+import { createAgentRuntimeCustomToolEffects, createDefaultAgentRuntimeCustomToolProvider } from "./custom-tools";
 
 describe("AI SDK custom Sketch tool provider", () => {
   let workspace: string;

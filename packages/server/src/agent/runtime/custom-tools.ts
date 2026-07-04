@@ -1,8 +1,7 @@
 import { resolve } from "node:path";
-import type { SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
-import { collectIntegrationCardsFromProgressEvents, type IntegrationProgressEventLike } from "../../integrations/cards";
+import { type IntegrationProgressEventLike, collectIntegrationCardsFromProgressEvents } from "../../integrations/cards";
 import { AuxCostCollector, sumAuxCost } from "../aux-cost";
 import type { RunAgentParams } from "../runner";
 import {
@@ -15,7 +14,13 @@ import type { SketchMcpDeps } from "../tools/types";
 import type { AgentRuntimeCustomToolProvider, AgentRuntimeToolEnd, AgentRuntimeToolStart } from "./contracts";
 
 const SKETCH_MCP_SERVER_NAME = "sketch";
-type AnySdkMcpToolDefinition = SdkMcpToolDefinition<any>;
+
+interface RuntimeSdkMcpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: z.ZodRawShape;
+  handler: (args: Record<string, unknown>, extra: unknown) => Promise<unknown>;
+}
 
 export interface AgentRuntimeCustomToolEffects {
   uploadCollector: UploadCollector;
@@ -50,11 +55,11 @@ function agentAllowsTool(agentAllowedTools: string[] | null | undefined, toolNam
   return agentAllowedTools == null || agentAllowedTools.includes(toolName);
 }
 
-function toInputSchema(inputSchema: AnySdkMcpToolDefinition["inputSchema"]) {
-  return z.object(inputSchema as z.ZodRawShape);
+function toInputSchema(inputSchema: RuntimeSdkMcpToolDefinition["inputSchema"]) {
+  return z.object(inputSchema);
 }
 
-function toAiSdkTool(sdkTool: AnySdkMcpToolDefinition) {
+function toAiSdkTool(sdkTool: RuntimeSdkMcpToolDefinition) {
   return tool({
     description: sdkTool.description,
     inputSchema: toInputSchema(sdkTool.inputSchema),
@@ -168,7 +173,9 @@ export class DefaultAgentRuntimeCustomToolProvider implements AgentRuntimeCustom
 
   async createTools(params: RunAgentParams): Promise<ToolSet> {
     const tools: ToolSet = {};
-    const sdkTools = createSketchMcpToolDefinitions(buildSketchMcpDeps(params, this.deps)) as AnySdkMcpToolDefinition[];
+    const sdkTools = createSketchMcpToolDefinitions(
+      buildSketchMcpDeps(params, this.deps),
+    ) as RuntimeSdkMcpToolDefinition[];
 
     for (const sdkTool of sdkTools) {
       const name = namespacedMcpToolName(SKETCH_MCP_SERVER_NAME, sdkTool.name);
