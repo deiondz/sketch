@@ -9,7 +9,7 @@
  *    workspace/~/.claude.
  */
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, matchesGlob, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, matchesGlob, relative, resolve } from "node:path";
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
 import type { Logger } from "../logger";
@@ -43,46 +43,62 @@ function isMissingPathError(error: unknown): boolean {
 
 function realpathExistingPath(filePath: string): string | null {
   try {
-    return realpathSync(filePath);
+    return realpathSync.native(filePath);
   } catch {
     return null;
   }
 }
 
-function rawAbsolutePath(filePath: string): string {
+function rawAbsolutePath(filePath: string, absWorkspace: string): string {
   if (isAbsolute(filePath)) return filePath;
-  return `${process.cwd()}/${filePath}`;
+  if (absWorkspace === "/") return `/${filePath}`;
+  return `${absWorkspace}/${filePath}`;
+}
+
+function lexicalAbsolutePath(filePath: string, absWorkspace: string): string {
+  if (isAbsolute(filePath)) return resolve(filePath);
+  return resolve(absWorkspace, filePath);
 }
 
 /**
- * Resolves symlinks in the deepest existing ancestor, then appends any missing
- * tail so Write can still target a new file. The input must be raw and absolute:
- * lexical dot segments are intentionally preserved until after the real ancestor
- * has resolved, so symlink components are seen before `..` is applied.
+ * Canonicalizes file-tool paths by resolving each existing symlink before any
+ * later `..` segment is applied. Missing tails are kept as string segments so
+ * Write can target new paths, but every existing component is physically
+ * resolved with OS realpath semantics.
  */
-function resolveRealPathWithExistingAncestor(filePath: string): string | null {
-  const tail: string[] = [];
-  let currentPath = filePath;
+function canonicalizeFileToolPath(filePath: string, absWorkspace: string): string | null {
+  const absolutePath = rawAbsolutePath(filePath, absWorkspace);
+  let real = "/";
 
-  while (true) {
-    try {
-      lstatSync(currentPath);
-    } catch (error) {
-      if (!isMissingPathError(error)) return null;
+  for (const segment of absolutePath.split("/")) {
+    if (segment === "" || segment === ".") continue;
 
-      const parentPath = dirname(currentPath);
-      if (parentPath === currentPath) return null;
-
-      tail.push(basename(currentPath));
-      currentPath = parentPath;
+    if (segment === "..") {
+      real = dirname(real);
       continue;
     }
 
-    const realAncestor = realpathExistingPath(currentPath);
-    if (!realAncestor) return null;
+    const candidate = join(real, segment);
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(candidate);
+    } catch (error) {
+      if (!isMissingPathError(error)) return null;
+      real = candidate;
+      continue;
+    }
 
-    return tail.length === 0 ? realAncestor : resolve(realAncestor, ...tail.reverse());
+    if (stat.isSymbolicLink()) {
+      const resolved = realpathExistingPath(candidate);
+      if (!resolved) return null;
+      real = resolved;
+      continue;
+    }
+
+    real = candidate;
   }
+
+  return real;
 }
 
 function escapeRegExp(value: string): string {
@@ -152,14 +168,17 @@ export function createCanUseTool(
   claudeDir: string | undefined,
   options: CanUseToolOptions = {},
 ) {
+  const lexicalAbsWorkspace = resolve(absWorkspace);
   const absClaudeDir = claudeDir ? resolve(claudeDir) : null;
-  const realAbsWorkspace = realpathExistingPath(resolve(absWorkspace));
+  const realAbsWorkspace = realpathExistingPath(lexicalAbsWorkspace);
   const realAbsClaudeDir = absClaudeDir ? realpathExistingPath(absClaudeDir) : null;
   const configuredBlockedReadPaths = Array.from(options.blockedReadPaths ?? []);
-  const blockedReadPaths = new Set(configuredBlockedReadPaths.map((path) => resolve(path)));
+  const blockedReadPaths = new Set(
+    configuredBlockedReadPaths.map((path) => lexicalAbsolutePath(path, lexicalAbsWorkspace)),
+  );
   const realBlockedReadPaths = new Set(
     configuredBlockedReadPaths
-      .map((path) => resolveRealPathWithExistingAncestor(rawAbsolutePath(path)))
+      .map((path) => canonicalizeFileToolPath(path, lexicalAbsWorkspace))
       .filter((path): path is string => path !== null),
   );
   /**
@@ -184,8 +203,8 @@ export function createCanUseTool(
 
     if (FILE_TOOLS.includes(toolName)) {
       const rawPath = (input.file_path as string) || (input.path as string) || absWorkspace;
-      const filePath = resolve(rawPath);
-      const realFilePath = resolveRealPathWithExistingAncestor(rawAbsolutePath(rawPath));
+      const filePath = lexicalAbsolutePath(rawPath, lexicalAbsWorkspace);
+      const realFilePath = canonicalizeFileToolPath(rawPath, lexicalAbsWorkspace);
       const isInsideWorkspace =
         realFilePath !== null && realAbsWorkspace !== null && isInsideDir(realFilePath, realAbsWorkspace);
       const isInsideClaudeDir =
@@ -211,7 +230,7 @@ export function createCanUseTool(
 
         if (typeof pattern === "string" && isAbsolute(pattern)) {
           const patternBase = absoluteGlobBase(pattern);
-          const realPatternBase = resolveRealPathWithExistingAncestor(rawAbsolutePath(patternBase));
+          const realPatternBase = canonicalizeFileToolPath(patternBase, lexicalAbsWorkspace);
           const patternBaseInsideWorkspace =
             realPatternBase !== null && realAbsWorkspace !== null && isInsideDir(realPatternBase, realAbsWorkspace);
           const patternBaseInsideClaudeDir =
@@ -246,7 +265,7 @@ export function createCanUseTool(
     if (toolName === "Bash") {
       const command = (input.command as string) || "";
       for (const blockedPath of blockedReadPaths) {
-        if (commandReferencesPath(command, blockedPath, absWorkspace)) {
+        if (commandReferencesPath(command, blockedPath, lexicalAbsWorkspace)) {
           logger.warn({ toolName, blockedPath }, "Blocked Bash command on attachment that requires VisualAnalysis");
           return {
             behavior: "deny",
@@ -263,7 +282,11 @@ export function createCanUseTool(
       }
 
       const hasAbsolutePath = /(?:^|\s)\/(?!dev\/null|tmp\/)/.test(command);
-      if (hasAbsolutePath && !command.includes(absWorkspace) && !(absClaudeDir && command.includes(absClaudeDir))) {
+      if (
+        hasAbsolutePath &&
+        !command.includes(lexicalAbsWorkspace) &&
+        !(absClaudeDir && command.includes(absClaudeDir))
+      ) {
         logger.warn({ toolName, command, absWorkspace }, "Blocked bash command referencing outside paths");
         return {
           behavior: "deny",

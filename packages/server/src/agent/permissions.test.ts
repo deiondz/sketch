@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTestLogger } from "../test-utils";
@@ -202,6 +202,59 @@ describe("createCanUseTool", () => {
       expect(result.message).toContain("outside your workspace");
     });
 
+    it("denies Write to link/../secret.txt when link points outside and the target is missing", async () => {
+      const outsideDir = join(tempRoot, "outside-missing-target");
+      const linkPath = join(workspace, "link");
+      await mkdir(outsideDir);
+      await symlink(outsideDir, linkPath, "dir");
+
+      const result = await canUseTool("Write", { file_path: `${linkPath}/../secret.txt` });
+
+      expectDeny(result);
+      expect(result.message).toContain("outside your workspace");
+    });
+
+    it("denies Write to link/./../x when link points outside and the target is missing", async () => {
+      const outsideDir = join(tempRoot, "outside-dot-target");
+      const linkPath = join(workspace, "link-dot");
+      await mkdir(outsideDir);
+      await symlink(outsideDir, linkPath, "dir");
+
+      const result = await canUseTool("Write", { file_path: `${linkPath}/./../x` });
+
+      expectDeny(result);
+      expect(result.message).toContain("outside your workspace");
+    });
+
+    it("denies a double symlink chain when the final target is outside the workspace", async () => {
+      const outsideDir = join(tempRoot, "outside-chain");
+      const middleLink = join(workspace, "outside-b");
+      const firstLink = join(workspace, "outside-a");
+      await mkdir(outsideDir);
+      await writeFile(join(outsideDir, "secret.txt"), "secret");
+      await symlink(outsideDir, middleLink, "dir");
+      await symlink(middleLink, firstLink, "dir");
+
+      const result = await canUseTool("Read", { file_path: join(firstLink, "secret.txt") });
+
+      expectDeny(result);
+      expect(result.message).toContain("outside your workspace");
+    });
+
+    it("allows a double symlink chain when the final target stays inside the workspace", async () => {
+      const insideDir = join(workspace, "inside-chain-target");
+      const middleLink = join(workspace, "inside-b");
+      const firstLink = join(workspace, "inside-a");
+      await mkdir(insideDir);
+      await writeFile(join(insideDir, "notes.txt"), "inside");
+      await symlink(insideDir, middleLink, "dir");
+      await symlink(middleLink, firstLink, "dir");
+
+      const result = await canUseTool("Read", { file_path: join(firstLink, "notes.txt") });
+
+      expect(result.behavior).toBe("allow");
+    });
+
     it("allows a symlink inside the workspace when its target stays inside the workspace", async () => {
       const targetPath = join(workspace, "target.txt");
       const linkPath = join(workspace, "inside-link.txt");
@@ -209,6 +262,18 @@ describe("createCanUseTool", () => {
       await symlink(targetPath, linkPath);
 
       const result = await canUseTool("Read", { file_path: linkPath });
+
+      expect(result.behavior).toBe("allow");
+    });
+
+    it("allows a normal read through a symlinked directory whose target stays inside the workspace", async () => {
+      const targetDir = join(workspace, "linked-inside-target");
+      const linkPath = join(workspace, "linked-inside");
+      await mkdir(targetDir);
+      await writeFile(join(targetDir, "notes.txt"), "inside");
+      await symlink(targetDir, linkPath, "dir");
+
+      const result = await canUseTool("Read", { file_path: join(linkPath, "notes.txt") });
 
       expect(result.behavior).toBe("allow");
     });
@@ -224,6 +289,23 @@ describe("createCanUseTool", () => {
       const result = await agentTool("Read", { file_path: join(workspaceLink, "notes.md") });
 
       expect(result.behavior).toBe("allow");
+    });
+
+    it("allows file access when a /tmp workspace root normalizes through the physical realpath", async () => {
+      const tmpRoot = await mkdtemp(join("/tmp", "sketch-permissions-root-"));
+      try {
+        const tmpWorkspace = join(tmpRoot, "workspace");
+        const tmpClaudeDir = join(tmpRoot, "claude");
+        await mkdir(tmpWorkspace);
+        await mkdir(tmpClaudeDir);
+        const agentTool = createCanUseTool(tmpWorkspace, createTestLogger(), tmpClaudeDir);
+
+        const result = await agentTool("Write", { file_path: join(tmpWorkspace, "notes.txt") });
+
+        expect(result.behavior).toBe("allow");
+      } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+      }
     });
 
     it("denies Write to a non-existent path under a symlinked directory that points outside", async () => {
@@ -248,19 +330,29 @@ describe("createCanUseTool", () => {
       expect(result.message).toContain("outside your workspace");
     });
 
-    it("preserves normal relative and absolute path behavior without symlinks", async () => {
+    it("anchors relative file paths to the workspace root instead of process.cwd()", async () => {
+      const previousCwd = process.cwd();
+      const otherCwd = join(tempRoot, "other-cwd");
       const absolutePath = join(workspace, "absolute.txt");
-      const relativePath = relative(process.cwd(), join(workspace, "relative.txt"));
-      const outsideRelativePath = relative(process.cwd(), join(tempRoot, "outside-normal.txt"));
+      await mkdir(otherCwd);
+      await writeFile(absolutePath, "absolute");
+      await writeFile(join(workspace, "relative.txt"), "inside");
+      await writeFile(join(otherCwd, "relative.txt"), "outside-cwd");
 
-      const absoluteResult = await canUseTool("Read", { file_path: absolutePath });
-      const relativeResult = await canUseTool("Read", { file_path: relativePath });
-      const outsideRelativeResult = await canUseTool("Read", { file_path: outsideRelativePath });
+      try {
+        process.chdir(otherCwd);
 
-      expect(absoluteResult.behavior).toBe("allow");
-      expect(relativeResult.behavior).toBe("allow");
-      expectDeny(outsideRelativeResult);
-      expect(outsideRelativeResult.message).toContain("outside your workspace");
+        const absoluteResult = await canUseTool("Read", { file_path: absolutePath });
+        const relativeResult = await canUseTool("Read", { file_path: "relative.txt" });
+        const outsideRelativeResult = await canUseTool("Read", { file_path: "../outside-normal.txt" });
+
+        expect(absoluteResult.behavior).toBe("allow");
+        expect(relativeResult.behavior).toBe("allow");
+        expectDeny(outsideRelativeResult);
+        expect(outsideRelativeResult.message).toContain("outside your workspace");
+      } finally {
+        process.chdir(previousCwd);
+      }
     });
 
     it("denies Read for blocked attachment paths", async () => {
