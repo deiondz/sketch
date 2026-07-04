@@ -164,6 +164,7 @@ export interface AgentRuntimeCustomToolProvider {
 
 export interface AgentRuntimeMcpToolProvider {
   createTools(params: RunAgentParams): Promise<ToolSet>;
+  close?(): Promise<void>;
 }
 
 export interface AgentRuntimeSkillsProvider {

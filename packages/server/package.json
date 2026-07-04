@@ -19,6 +19,7 @@
     "@ai-sdk/amazon-bedrock": "^5.0.10",
     "@ai-sdk/anthropic": "^4.0.7",
     "@ai-sdk/google-vertex": "^5.0.10",
+    "@ai-sdk/mcp": "^2.0.7",
     "@ai-sdk/openai-compatible": "^3.0.5",
     "@anthropic-ai/bedrock-sdk": "^0.26.4",
     "@anthropic-ai/claude-agent-sdk": "^0.2.118",
