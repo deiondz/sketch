@@ -1,0 +1,118 @@
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ModelMessage, ToolSet } from "ai";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
+import { createAgentRuntimeWorkspaceToolScopePolicy } from "./path-guard";
+import { createAgentRuntimeWorkspaceTools } from "./workspace-tools";
+
+async function executeTool(tools: ToolSet, name: string, input: unknown): Promise<unknown> {
+  const selectedTool = tools[name];
+  const executable = selectedTool as
+    | { execute?: (input: unknown, options: { toolCallId: string; messages: ModelMessage[]; context: undefined }) => unknown }
+    | undefined;
+  if (!executable?.execute) throw new Error(`Tool is not executable: ${name}`);
+  return await executable.execute(input, {
+    toolCallId: "tool-call-test",
+    messages: [],
+    context: undefined,
+  });
+}
+
+describe("agent runtime workspace tools", () => {
+  let root: string;
+  let workspace: string;
+  let orgClaudeDir: string;
+  let scope: AgentRuntimeWorkspaceToolScopePolicy;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "sketch-runtime-tools-"));
+    workspace = join(root, "workspace");
+    orgClaudeDir = join(root, "claude");
+    await mkdir(workspace);
+    await mkdir(orgClaudeDir);
+    scope = await createAgentRuntimeWorkspaceToolScopePolicy({ workspaceRoot: workspace, orgClaudeDir });
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("reads, writes, and edits files through resolved in-root paths", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await executeTool(tools, "Write", { file_path: "notes/today.txt", content: "hello world" });
+    await expect(readFile(join(workspace, "notes", "today.txt"), "utf8")).resolves.toBe("hello world");
+
+    const readResult = await executeTool(tools, "Read", { file_path: join(workspace, "notes", "today.txt") });
+    expect(readResult).toMatchObject({ content: "hello world" });
+
+    await executeTool(tools, "Edit", {
+      file_path: "notes/today.txt",
+      old_string: "world",
+      new_string: "Sketch",
+    });
+    await expect(readFile(join(workspace, "notes", "today.txt"), "utf8")).resolves.toBe("hello Sketch");
+  });
+
+  it("blocks direct Read through a symlink to a blocked visual path", async () => {
+    const attachmentsDir = join(workspace, "attachments");
+    const blockedPath = join(attachmentsDir, "image.png");
+    await mkdir(attachmentsDir);
+    await writeFile(blockedPath, "image");
+    await symlink(blockedPath, join(workspace, "image-link"));
+    const blockedScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockedReadPaths: [blockedPath],
+    });
+    const tools = createAgentRuntimeWorkspaceTools({ scope: blockedScope });
+
+    await expect(executeTool(tools, "Read", { file_path: join(workspace, "image-link") })).rejects.toThrow(
+      "visual analysis",
+    );
+  });
+
+  it("denies file tools through symlink escapes", async () => {
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "secret.txt"), "secret");
+    await symlink(outside, join(workspace, "escape"), "dir");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Read", { file_path: join(workspace, "escape", "secret.txt") })).rejects.toThrow(
+      "outside the allowed workspace roots",
+    );
+    await expect(executeTool(tools, "Write", { file_path: join(workspace, "escape", "new.txt"), content: "x" })).rejects.toThrow(
+      "outside the allowed workspace roots",
+    );
+  });
+
+  it("globs and greps only within validated roots", async () => {
+    await mkdir(join(workspace, "src"));
+    const tsFile = join(workspace, "src", "a.ts");
+    const markdownFile = join(workspace, "src", "b.md");
+    await writeFile(tsFile, "export const label = 'Sketch';\n");
+    await writeFile(markdownFile, "Sketch notes\n");
+    const tsFileRealpath = await realpath(tsFile);
+    const markdownFileRealpath = await realpath(markdownFile);
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Glob", { pattern: "src/**/*.ts" })).resolves.toMatchObject({
+      matches: [tsFileRealpath],
+    });
+    await expect(executeTool(tools, "Grep", { pattern: "sketch", include: "**/*.md" })).resolves.toMatchObject({
+      matches: [{ path: markdownFileRealpath, line_number: 1, line: "Sketch notes" }],
+    });
+    await expect(executeTool(tools, "Glob", { pattern: "../*.ts" })).rejects.toThrow(
+      "parent directory segments",
+    );
+  });
+
+  it("builds only the requested subset of workspace tools", () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope, toolNames: ["Read", "Grep"] });
+
+    expect(Object.keys(tools).sort()).toEqual(["Grep", "Read"]);
+  });
+});
