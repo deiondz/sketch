@@ -97,6 +97,19 @@ function mockProvider(model: LanguageModel): AgentRuntimeProvider {
   };
 }
 
+function capturingProvider(model: LanguageModel, capture: { systemPrompt?: string }): AgentRuntimeProvider {
+  return {
+    ...mockProvider(model),
+    preparePrompt: (input) => {
+      capture.systemPrompt = input.systemPrompt;
+      return {
+        instructions: input.systemPrompt,
+        messages: input.messages ?? [{ role: "user", content: input.prompt }],
+      };
+    },
+  };
+}
+
 function calledToolNames(model: MockLanguageModelV4): string[] {
   return (model.doStreamCalls[0]?.tools ?? []).map((tool) => String(tool.name)).sort();
 }
@@ -309,6 +322,23 @@ describe("runAgent AI SDK runtime path", () => {
     ]);
   });
 
+  it("exposes Skill when discovered skills are available and the allowlist permits it", async () => {
+    await mkdir(join(workspace, ".claude", "skills", "canvas"), { recursive: true });
+    await writeFile(
+      join(workspace, ".claude", "skills", "canvas", "SKILL.md"),
+      "---\ndescription: Canvas skill\n---\nCanvas instructions",
+    );
+    const model = textModel();
+
+    await runAgent(makeRunParams(model, { agentAllowedTools: null }));
+
+    expect(calledToolNames(model)).toContain("Skill");
+    const skillTool = model.doStreamCalls[0]?.tools?.find((tool) => tool.name === "Skill") as
+      | { description?: string }
+      | undefined;
+    expect(skillTool?.description).toContain("- canvas: Canvas skill");
+  });
+
   it("exposes only explicit allowlist tools that exist in the AI SDK runtime", async () => {
     const model = textModel();
 
@@ -331,6 +361,101 @@ describe("runAgent AI SDK runtime path", () => {
     await runAgent(makeRunParams(model, { agentAllowedTools: ["mcp__sketch__Search", "mcp__sketch__SendFileToChat"] }));
 
     expect(calledToolNames(model)).toEqual(["mcp__sketch__Search", "mcp__sketch__SendFileToChat"]);
+  });
+
+  it("filters Skill through the persona allowlist", async () => {
+    await mkdir(join(workspace, ".claude", "skills", "canvas"), { recursive: true });
+    await writeFile(
+      join(workspace, ".claude", "skills", "canvas", "SKILL.md"),
+      "---\ndescription: Canvas skill\n---\nCanvas instructions",
+    );
+    const excluded = textModel();
+    const included = textModel();
+
+    await runAgent(makeRunParams(excluded, { agentAllowedTools: ["Read"] }));
+    await runAgent(makeRunParams(included, { agentAllowedTools: ["Skill"] }));
+
+    expect(calledToolNames(excluded)).toEqual(["Read"]);
+    expect(calledToolNames(included)).toEqual(["Skill"]);
+  });
+
+  it("runs Skill tool calls and attributes them to the selected skill", async () => {
+    await mkdir(join(workspace, ".claude", "skills", "canvas"), { recursive: true });
+    await writeFile(
+      join(workspace, ".claude", "skills", "canvas", "SKILL.md"),
+      "---\ndescription: Canvas skill\n---\nCanvas instructions",
+    );
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "tool-call", toolCallId: "tool-skill", toolName: "Skill", input: '{"skill":"canvas"}' },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: undefined },
+                usage: usage(20, 1),
+              },
+            ],
+          }),
+        },
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "text-1" },
+              { type: "text-delta", id: "text-1", delta: "loaded canvas" },
+              { type: "text-end", id: "text-1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: undefined },
+                usage: usage(10, 2),
+              },
+            ],
+          }),
+        },
+      ],
+    });
+
+    const result = await runAgent(makeRunParams(model));
+
+    expect(result.trace.progressEvents).toContainEqual({
+      kind: "tool_use",
+      toolName: "Skill",
+      input: { skill: "canvas" },
+    });
+    expect(result.rawUsage.toolCalls).toContainEqual(
+      expect.objectContaining({ toolName: "Skill", skillName: "canvas" }),
+    );
+    expect(result.trace.finalText).toBe("loaded canvas");
+  });
+
+  it("prepends org CLAUDE.md before workspace CLAUDE.md before the Sketch system prompt", async () => {
+    const claudeConfigDir = await mkdtemp(join(tmpdir(), "sketch-runner-aisdk-claude-"));
+    await writeFile(join(claudeConfigDir, "CLAUDE.md"), "org memory", "utf-8");
+    await writeFile(join(workspace, "CLAUDE.md"), "workspace memory", "utf-8");
+    const capture: { systemPrompt?: string } = {};
+
+    try {
+      await runAgent(
+        makeRunParams(textModel(), {
+          claudeConfigDir,
+          agentRuntimeProvider: capturingProvider(textModel(), capture),
+        }),
+      );
+    } finally {
+      await rm(claudeConfigDir, { recursive: true, force: true });
+    }
+
+    expect(capture.systemPrompt).toContain("org memory");
+    expect(capture.systemPrompt).toContain("workspace memory");
+    expect(capture.systemPrompt?.indexOf("org memory")).toBeLessThan(
+      capture.systemPrompt?.indexOf("workspace memory") ?? -1,
+    );
+    expect(capture.systemPrompt?.indexOf("workspace memory")).toBeLessThan(
+      capture.systemPrompt?.indexOf("You are Sketch") ?? -1,
+    );
   });
 
   it("drains SendFileToChat uploads from the custom tool collector", async () => {
