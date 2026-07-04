@@ -194,8 +194,8 @@ describe("Claude Agent SDK stream fixture mapping", () => {
       model: "us.anthropic.claude-sonnet-4-6",
     });
     expect(replay.toolCalls).toEqual([
-      { toolName: "Write", skillName: null, startedAt: 31, endedAt: 32 },
-      { toolName: "Read", skillName: null, startedAt: 44, endedAt: 45 },
+      { toolName: "Write", skillName: null, startedAt: 31, endedAt: 32, success: true },
+      { toolName: "Read", skillName: null, startedAt: 44, endedAt: 45, success: true },
     ]);
   });
 

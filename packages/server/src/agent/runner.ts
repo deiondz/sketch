@@ -90,6 +90,8 @@ export interface ToolCallRecord {
   skillName: string | null;
   startedAt: number;
   endedAt: number;
+  success?: boolean;
+  errorMessage?: string;
 }
 
 interface CanUseToolTiming {
@@ -177,7 +179,7 @@ export interface SdkStreamMappingState {
   integrationProgressEvents: IntegrationProgressEventLike[];
   currentTextSuffix: string[];
   pendingToolCalls: ToolCallRecord[];
-  toolUsesById: Map<string, { toolName: string; input: Record<string, unknown> }>;
+  toolUsesById: Map<string, { toolName: string; input: Record<string, unknown>; toolCall: ToolCallRecord }>;
 }
 
 export interface SdkStreamReplayResult {
@@ -478,6 +480,17 @@ function flushSdkIntermediateText(state: SdkStreamMappingState, effects: SdkStre
   pushIntermediateText(state, effects, text);
 }
 
+function stringifyToolErrorContent(content: unknown): string | undefined {
+  if (typeof content === "string") return content.slice(0, 500);
+  if (content === undefined || content === null) return undefined;
+
+  try {
+    return JSON.stringify(content).slice(0, 500);
+  } catch {
+    return String(content).slice(0, 500);
+  }
+}
+
 export function extractSdkResultUsage(message: unknown): SdkResultUsageMapping | null {
   if (!message || typeof message !== "object") return null;
   const resultMsg = message as Record<string, unknown>;
@@ -569,7 +582,7 @@ export function applySdkStreamMessageMapping(
           effects.toolStarts.push({ toolUseId, toolName: name, skillName, input, startedAt: now });
 
           if (toolUseId) {
-            state.toolUsesById.set(toolUseId, { toolName: name, input });
+            state.toolUsesById.set(toolUseId, { toolName: name, input, toolCall: tc });
           }
         }
       } else {
@@ -592,6 +605,10 @@ export function applySdkStreamMessageMapping(
         const toolUseId = typeof toolResult.tool_use_id === "string" ? toolResult.tool_use_id : null;
         const toolUse = toolUseId ? state.toolUsesById.get(toolUseId) : null;
         if (!toolUse || !toolUseId) continue;
+        toolUse.toolCall.success = toolResult.is_error !== true;
+        if (toolResult.is_error === true) {
+          toolUse.toolCall.errorMessage = stringifyToolErrorContent(toolResult.content);
+        }
 
         const resultEvent = {
           kind: "tool_result",
@@ -908,6 +925,8 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
               const toolCall = toolCalls[index];
               if (toolCall.toolName !== event.name || toolCall.endedAt !== 0) continue;
               toolCall.endedAt = Date.now();
+              toolCall.success = event.error === undefined;
+              if (event.error) toolCall.errorMessage = event.error.message;
               break;
             }
           },
