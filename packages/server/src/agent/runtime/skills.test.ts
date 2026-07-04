@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelMessage, ToolSet } from "ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunAgentParams } from "../runner";
 import { createAgentRuntimeWorkspaceToolScopePolicy } from "./path-guard";
 import {
@@ -100,11 +100,39 @@ describe("agent runtime skills", () => {
     expect(parsed.body).toContain("Use the research workflow.");
   });
 
-  it("treats malformed frontmatter as body without throwing", () => {
+  it("marks malformed frontmatter without throwing", () => {
     const parsed = parseAgentRuntimeSkillMarkdown("---\nname: Broken\nBody without closing fence");
 
     expect(parsed.frontMatter).toEqual({});
     expect(parsed.body).toBe("---\nname: Broken\nBody without closing fence");
+    expect(parsed.frontMatterError).toBe("missing_closing_fence");
+  });
+
+  it("skips invalid skills and continues discovering valid skills", async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    await writeSkill(orgSkillsDir, "bad", '---\ndescription: "Broken\n---\nBad body');
+    await writeSkill(orgSkillsDir, "bad name", "---\ndescription: Bad name\n---\nBad name body");
+    await writeSkill(orgSkillsDir, "good", "---\ndescription: Good skill\n---\nGood body");
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir, logger });
+
+    expect(discovery.skills.map((skill) => skill.name)).toEqual(["good"]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skillDir: join(orgSkillsDir, "bad"),
+        reason: "invalid_frontmatter",
+        scope: "org",
+      }),
+      "Skipping invalid agent runtime skill",
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skillDir: join(orgSkillsDir, "bad name"),
+        reason: "invalid_name",
+        scope: "org",
+      }),
+      "Skipping invalid agent runtime skill",
+    );
   });
 
   it("discovers org-only skills", async () => {
@@ -180,6 +208,53 @@ describe("agent runtime skills", () => {
     expect(readResult).toMatchObject({ type: "text", file: { content: "     1→reference notes" } });
   });
 
+  it("discovers symlinked skill directories that resolve inside allowed roots", async () => {
+    const targetDir = await writeSkill(
+      join(workspaceDir, "skill-targets"),
+      "linked",
+      "---\ndescription: Linked skill\n---\nLinked body",
+    );
+    const linkedDir = join(workspaceSkillsDir, "linked");
+    await symlink(targetDir, linkedDir, "dir");
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir });
+
+    expect(discovery.skills).toMatchObject([{ name: "linked", description: "Linked skill", scope: "workspace" }]);
+    expect(formatAgentRuntimeSkillPrompt(discovery.skills[0])).toBe(
+      `Base directory for this skill: ${linkedDir}\n\nLinked body`,
+    );
+
+    const scope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspaceDir,
+      orgClaudeDir,
+    });
+    const workspaceTools = createAgentRuntimeWorkspaceTools({ scope });
+    const readResult = await executeTool(workspaceTools, "Read", { file_path: join(linkedDir, "SKILL.md") });
+    expect(readResult).toMatchObject({ type: "text", file: { content: expect.stringContaining("Linked body") } });
+  });
+
+  it("skips symlinked skill directories that resolve outside allowed roots", async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const targetDir = await writeSkill(
+      join(root, "outside-skills"),
+      "external",
+      "---\ndescription: External\n---\nBody",
+    );
+    const linkedDir = join(workspaceSkillsDir, "external");
+    await symlink(targetDir, linkedDir, "dir");
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir, logger });
+
+    expect(discovery.skills).toEqual([]);
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skillDir: linkedDir,
+        scope: "workspace",
+      }),
+      "Skipping symlinked agent runtime skill outside allowed roots",
+    );
+  });
+
   it("omits the Skill tool when the persona allowlist excludes Skill", async () => {
     await writeSkill(orgSkillsDir, "research", "---\ndescription: Org research\n---\nOrg body");
     const provider = new DefaultAgentRuntimeSkillsProvider();
@@ -227,6 +302,20 @@ describe("agent runtime skills", () => {
     expect(loaded.sources.map((source) => source.scope)).toEqual(["org", "workspace"]);
     expect(systemContext.indexOf("org memory")).toBeLessThan(systemContext.indexOf("workspace memory"));
     expect(systemContext.indexOf("workspace memory")).toBeLessThan(systemContext.indexOf("Sketch system context"));
+  });
+
+  it("loads a shared org/workspace CLAUDE.md only once", async () => {
+    await writeFile(join(workspaceDir, "CLAUDE.md"), "shared memory", "utf-8");
+
+    const loaded = await loadAgentRuntimeClaudeMdContext({
+      orgClaudeDir: workspaceDir,
+      workspaceDir,
+      order: ["org", "workspace"],
+    });
+
+    expect(loaded.sources).toMatchObject([{ scope: "org", exists: true, content: "shared memory" }]);
+    expect(loaded.sources).toHaveLength(1);
+    expect(loaded.appendedSystemContext.match(/shared memory/g)).toHaveLength(1);
   });
 
   it("returns empty CLAUDE.md context when files are missing", async () => {

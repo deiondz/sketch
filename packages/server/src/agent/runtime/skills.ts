@@ -1,7 +1,8 @@
-import { readFile, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { type Tool, type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
+import type { Logger } from "../../logger";
 import type { RunAgentParams } from "../runner";
 import type {
   AgentRuntimeClaudeMdLoaderInput,
@@ -22,47 +23,66 @@ type ToolToModelOutput = NonNullable<Tool["toModelOutput"]>;
 export interface AgentRuntimeParsedSkillMarkdown {
   frontMatter: Readonly<Record<string, string>>;
   body: string;
+  frontMatterError?: string;
 }
 
-function parseFrontMatterScalar(value: string): string {
-  if (value.startsWith('"') && value.endsWith('"')) {
+type ParsedFrontMatterScalar =
+  | { behavior: "valid"; value: string }
+  | { behavior: "invalid"; reason: "invalid_quoted_scalar" | "unsupported_scalar" };
+
+type ParsedFrontMatterBlock =
+  | { behavior: "valid"; frontMatter: Record<string, string> }
+  | { behavior: "invalid"; reason: string };
+
+type AgentRuntimeSkillLogger = Pick<Logger, "debug" | "warn">;
+
+function parseFrontMatterScalar(value: string): ParsedFrontMatterScalar {
+  if (value.startsWith('"')) {
     try {
       const parsed = JSON.parse(value);
-      if (typeof parsed === "string") return parsed;
+      if (typeof parsed === "string") return { behavior: "valid", value: parsed };
     } catch {
-      return value;
+      return { behavior: "invalid", reason: "invalid_quoted_scalar" };
     }
+
+    return { behavior: "invalid", reason: "unsupported_scalar" };
   }
 
-  return value;
+  if (value.startsWith("'")) {
+    if (value.length >= 2 && value.endsWith("'")) return { behavior: "valid", value: value.slice(1, -1) };
+    return { behavior: "invalid", reason: "invalid_quoted_scalar" };
+  }
+
+  if (value.startsWith("[") || value.startsWith("{")) return { behavior: "invalid", reason: "unsupported_scalar" };
+
+  return { behavior: "valid", value };
 }
 
-export function parseAgentRuntimeSkillMarkdown(markdown: string): AgentRuntimeParsedSkillMarkdown {
-  const normalized = markdown.replace(/^\uFEFF/, "");
-  if (!normalized.startsWith("---")) return { frontMatter: {}, body: normalized.trim() };
-
-  const end = normalized.indexOf("\n---", 3);
-  if (end === -1) return { frontMatter: {}, body: normalized.trim() };
-
-  const raw = normalized.slice(3, end).trim();
-  const body = normalized.slice(end + 4).trim();
+function parseFrontMatterBlock(raw: string): ParsedFrontMatterBlock {
   const frontMatter: Record<string, string> = {};
-  const lines = raw.split("\n");
+  const lines = raw.split(/\r?\n/);
 
   for (let index = 0; index < lines.length; index += 1) {
-    const separator = lines[index].indexOf(":");
-    if (separator === -1) continue;
+    const line = lines[index];
+    if (!line || !line.trim()) continue;
+    if (/^\s/.test(line)) return { behavior: "invalid", reason: "unexpected_indented_line" };
 
-    const key = lines[index].slice(0, separator).trim();
-    if (!key) continue;
+    const separator = line.indexOf(":");
+    if (separator === -1) return { behavior: "invalid", reason: "missing_key_value_separator" };
 
-    let value = parseFrontMatterScalar(lines[index].slice(separator + 1).trim());
+    const key = line.slice(0, separator).trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(key)) return { behavior: "invalid", reason: "invalid_key" };
+
+    const parsed = parseFrontMatterScalar(line.slice(separator + 1).trim());
+    if (parsed.behavior === "invalid") return { behavior: "invalid", reason: parsed.reason };
+
+    let value = parsed.value;
     if (value === ">" || value === "|") {
       const folded = value === ">";
       const parts: string[] = [];
-      while (index + 1 < lines.length && /^\s+/.test(lines[index + 1])) {
+      while (index + 1 < lines.length && /^\s+/.test(lines[index + 1] ?? "")) {
         index += 1;
-        parts.push(lines[index].trim());
+        parts.push((lines[index] ?? "").trim());
       }
       value = folded ? parts.join(" ") : parts.join("\n");
     }
@@ -70,7 +90,27 @@ export function parseAgentRuntimeSkillMarkdown(markdown: string): AgentRuntimePa
     frontMatter[key] = value;
   }
 
-  return { frontMatter, body };
+  return { behavior: "valid", frontMatter };
+}
+
+export function parseAgentRuntimeSkillMarkdown(markdown: string): AgentRuntimeParsedSkillMarkdown {
+  const normalized = markdown.replace(/^\uFEFF/, "");
+  if (!normalized.startsWith("---")) return { frontMatter: {}, body: normalized.trim() };
+
+  const frontMatterEnd = /\r?\n---[ \t]*(?:\r?\n|$)/.exec(normalized.slice(3));
+  if (!frontMatterEnd) {
+    return { frontMatter: {}, body: normalized.trim(), frontMatterError: "missing_closing_fence" };
+  }
+
+  const end = 3 + frontMatterEnd.index;
+  const raw = normalized.slice(3, end).trim();
+  const body = normalized.slice(end + frontMatterEnd[0].length).trim();
+  const parsed = parseFrontMatterBlock(raw);
+  if (parsed.behavior === "invalid") {
+    return { frontMatter: {}, body, frontMatterError: parsed.reason };
+  }
+
+  return { frontMatter: parsed.frontMatter, body };
 }
 
 function inferDescription(body: string): string {
@@ -92,11 +132,52 @@ async function readSkillMarkdown(skillDir: string): Promise<{ path: string; mark
   return null;
 }
 
+function isInsideDir(filePath: string, dir: string): boolean {
+  const rel = relative(dir, filePath);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function isUsableSkillName(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value);
+}
+
+async function realpathIfExists(path: string): Promise<string | null> {
+  try {
+    return await realpath(path);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveSkillAllowedRoots(params: {
+  workspaceDir: string;
+  orgClaudeDir?: string | null;
+}): Promise<string[]> {
+  const roots = [params.workspaceDir, params.orgClaudeDir].filter((root): root is string => !!root);
+  const seen = new Set<string>();
+  const realpaths: string[] = [];
+
+  for (const root of roots) {
+    const resolved = await realpathIfExists(resolve(root));
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    realpaths.push(resolved);
+  }
+
+  return realpaths;
+}
+
+function isAllowedSkillRealpath(path: string, allowedRoots: readonly string[]): boolean {
+  return allowedRoots.some((root) => isInsideDir(path, root));
+}
+
 async function loadSkillsFromDir(params: {
   skillsDir: string;
   scope: AgentRuntimeSkillScope;
+  allowedRoots: readonly string[];
+  logger?: AgentRuntimeSkillLogger;
 }): Promise<AgentRuntimeSkillDescriptor[]> {
-  let entries: Array<{ name: string; isDirectory(): boolean }>;
+  let entries: Array<{ name: string; isDirectory(): boolean; isSymbolicLink(): boolean }>;
   try {
     entries = await readdir(params.skillsDir, { withFileTypes: true });
   } catch {
@@ -105,18 +186,41 @@ async function loadSkillsFromDir(params: {
 
   const skills: AgentRuntimeSkillDescriptor[] = [];
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-    if (!entry.isDirectory()) continue;
-
     const dir = join(params.skillsDir, entry.name);
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+
     const dirStat = await stat(dir).catch(() => null);
     if (!dirStat?.isDirectory()) continue;
+
+    const dirRealpath = await realpathIfExists(dir);
+    if (!dirRealpath) continue;
+
+    if (entry.isSymbolicLink() && !isAllowedSkillRealpath(dirRealpath, params.allowedRoots)) {
+      params.logger?.debug(
+        { skillDir: dir, targetRealpath: dirRealpath, scope: params.scope },
+        "Skipping symlinked agent runtime skill outside allowed roots",
+      );
+      continue;
+    }
 
     const skillMarkdown = await readSkillMarkdown(dir);
     if (!skillMarkdown) continue;
 
-    const { frontMatter, body } = parseAgentRuntimeSkillMarkdown(skillMarkdown.markdown);
-    const description = frontMatter.description ?? inferDescription(body);
+    const { frontMatter, body, frontMatterError } = parseAgentRuntimeSkillMarkdown(skillMarkdown.markdown);
     const displayName = frontMatter.name?.trim();
+    if (!isUsableSkillName(entry.name) || frontMatterError || (Object.hasOwn(frontMatter, "name") && !displayName)) {
+      params.logger?.warn(
+        {
+          skillDir: dir,
+          scope: params.scope,
+          reason: frontMatterError ? "invalid_frontmatter" : "invalid_name",
+        },
+        "Skipping invalid agent runtime skill",
+      );
+      continue;
+    }
+
+    const description = frontMatter.description ?? inferDescription(body);
 
     skills.push({
       id: entry.name,
@@ -137,11 +241,20 @@ async function loadSkillsFromDir(params: {
 export async function discoverAgentRuntimeSkills(params: {
   orgClaudeDir?: string | null;
   workspaceDir: string;
+  logger?: AgentRuntimeSkillLogger;
 }): Promise<AgentRuntimeSkillDiscoveryResult> {
   const orgSkillsDir = params.orgClaudeDir ? join(params.orgClaudeDir, "skills") : null;
   const workspaceSkillsDir = join(params.workspaceDir, ".claude", "skills");
-  const orgSkills = orgSkillsDir ? await loadSkillsFromDir({ skillsDir: orgSkillsDir, scope: "org" }) : [];
-  const workspaceSkills = await loadSkillsFromDir({ skillsDir: workspaceSkillsDir, scope: "workspace" });
+  const allowedRoots = await resolveSkillAllowedRoots(params);
+  const orgSkills = orgSkillsDir
+    ? await loadSkillsFromDir({ skillsDir: orgSkillsDir, scope: "org", allowedRoots, logger: params.logger })
+    : [];
+  const workspaceSkills = await loadSkillsFromDir({
+    skillsDir: workspaceSkillsDir,
+    scope: "workspace",
+    allowedRoots,
+    logger: params.logger,
+  });
   const byName = new Map<string, AgentRuntimeSkillDescriptor>();
   const collisions: Array<AgentRuntimeSkillDiscoveryResult["collisions"][number]> = [];
 
@@ -206,6 +319,7 @@ export class DefaultAgentRuntimeSkillsProvider implements AgentRuntimeSkillsProv
     const discovery = await discoverAgentRuntimeSkills({
       orgClaudeDir: params.claudeConfigDir,
       workspaceDir: params.workspaceDir,
+      logger: params.logger,
     });
     if (discovery.skills.length === 0) return {};
 
@@ -243,6 +357,26 @@ async function loadClaudeMemorySource(
   }
 }
 
+async function loadDistinctClaudeMemorySources(
+  input: AgentRuntimeClaudeMdLoaderInput,
+): Promise<AgentRuntimeClaudeMemorySource[]> {
+  const candidates = [
+    ...(input.orgClaudeDir ? [{ scope: "org" as const, path: join(input.orgClaudeDir, "CLAUDE.md") }] : []),
+    { scope: "workspace" as const, path: join(input.workspaceDir, "CLAUDE.md") },
+  ];
+  const seen = new Set<string>();
+  const sources: AgentRuntimeClaudeMemorySource[] = [];
+
+  for (const candidate of candidates) {
+    const key = (await realpathIfExists(candidate.path)) ?? resolve(candidate.path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sources.push(await loadClaudeMemorySource(candidate.scope, candidate.path));
+  }
+
+  return sources;
+}
+
 function formatClaudeMemoryContext(sources: readonly AgentRuntimeClaudeMemorySource[]): string {
   const loaded = sources.filter((source) => source.exists && source.content?.trim());
   if (loaded.length === 0) return "";
@@ -259,10 +393,7 @@ function formatClaudeMemoryContext(sources: readonly AgentRuntimeClaudeMemorySou
 export async function loadAgentRuntimeClaudeMdContext(
   input: AgentRuntimeClaudeMdLoaderInput,
 ): Promise<AgentRuntimeClaudeMdLoaderOutput> {
-  const sources = await Promise.all([
-    ...(input.orgClaudeDir ? [loadClaudeMemorySource("org", join(input.orgClaudeDir, "CLAUDE.md"))] : []),
-    loadClaudeMemorySource("workspace", join(input.workspaceDir, "CLAUDE.md")),
-  ]);
+  const sources = await loadDistinctClaudeMemorySources(input);
 
   return {
     order: input.order,
