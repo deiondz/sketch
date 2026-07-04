@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
 import {
   createAgentRuntimeWorkspaceToolScopePolicy,
@@ -47,6 +47,35 @@ describe("agent runtime path guard", () => {
     await expect(guardRuntimePath({ path: join(orgClaudeDir, "CLAUDE.md"), scope })).resolves.toMatchObject({
       root: { kind: "org-claude-dir" },
     });
+  });
+
+  it("skips a missing org claude directory without dropping the workspace root", async () => {
+    const missingOrgClaudeDir = join(root, "missing-claude");
+    const logger = { debug: vi.fn() };
+
+    const tolerantScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir: missingOrgClaudeDir,
+      logger,
+    });
+
+    expect(tolerantScope.allowedRoots.workspaceRoot).toMatchObject({ kind: "workspace-root", path: workspace });
+    expect(tolerantScope.allowedRoots.orgClaudeDir).toBeNull();
+    expect(logger.debug).toHaveBeenCalledWith(
+      { kind: "org-claude-dir", path: missingOrgClaudeDir },
+      "Org Claude dir absent, skipping runtime tool root",
+    );
+    await expect(guardRuntimePath({ path: "new/file.txt", scope: tolerantScope })).resolves.toMatchObject({
+      root: { kind: "workspace-root" },
+    });
+  });
+
+  it("still rejects a missing workspace root", async () => {
+    const missingWorkspace = join(root, "missing-workspace");
+
+    await expect(
+      createAgentRuntimeWorkspaceToolScopePolicy({ workspaceRoot: missingWorkspace, orgClaudeDir }),
+    ).rejects.toThrow(`Runtime tool root does not exist or cannot be resolved: ${missingWorkspace}`);
   });
 
   it("denies a sibling path that only shares the workspace prefix", async () => {

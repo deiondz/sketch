@@ -16,6 +16,7 @@ export interface AgentRuntimePathGuardInput {
   workspaceRoot: string;
   orgClaudeDir?: string | null;
   blockedReadPaths?: readonly string[];
+  logger?: AgentRuntimePathGuardLogger;
 }
 
 export interface AgentRuntimeGuardedPath {
@@ -29,6 +30,10 @@ export interface AgentRuntimeBashPathScanResult {
   behavior: "allow" | "deny";
   message?: string;
   blockedPath?: string;
+}
+
+export interface AgentRuntimePathGuardLogger {
+  debug: (bindings: Record<string, unknown>, message: string) => void;
 }
 
 const ABSOLUTE_PATH_PATTERN = /(?:^|[\s"'=:(<>])((?:\/[^\s"'`$|&;<>)]*)+)/g;
@@ -100,10 +105,25 @@ export async function resolveRealpathWithExistingAncestor(filePath: string): Pro
 async function createAllowedRoot(
   kind: AgentRuntimeAllowedRoot["kind"],
   rootPath: string,
-): Promise<AgentRuntimeAllowedRoot> {
+  options: { optional: true; logger?: AgentRuntimePathGuardLogger },
+): Promise<AgentRuntimeAllowedRoot | null>;
+async function createAllowedRoot(
+  kind: AgentRuntimeAllowedRoot["kind"],
+  rootPath: string,
+  options?: { optional?: false; logger?: AgentRuntimePathGuardLogger },
+): Promise<AgentRuntimeAllowedRoot>;
+async function createAllowedRoot(
+  kind: AgentRuntimeAllowedRoot["kind"],
+  rootPath: string,
+  options: { optional?: boolean; logger?: AgentRuntimePathGuardLogger } = {},
+): Promise<AgentRuntimeAllowedRoot | null> {
   const absolutePath = resolve(rootPath);
   const rootRealpath = await realpathIfExists(absolutePath);
   if (!rootRealpath) {
+    if (options.optional) {
+      options.logger?.debug({ kind, path: absolutePath }, "Org Claude dir absent, skipping runtime tool root");
+      return null;
+    }
     throw new Error(`Runtime tool root does not exist or cannot be resolved: ${absolutePath}`);
   }
   return { kind, path: absolutePath, realpath: rootRealpath };
@@ -113,7 +133,9 @@ export async function createAgentRuntimeWorkspaceToolScopePolicy(
   input: AgentRuntimePathGuardInput,
 ): Promise<AgentRuntimeWorkspaceToolScopePolicy> {
   const workspaceRoot = await createAllowedRoot("workspace-root", input.workspaceRoot);
-  const orgClaudeDir = input.orgClaudeDir ? await createAllowedRoot("org-claude-dir", input.orgClaudeDir) : null;
+  const orgClaudeDir = input.orgClaudeDir
+    ? await createAllowedRoot("org-claude-dir", input.orgClaudeDir, { optional: true, logger: input.logger })
+    : null;
   const blockedReadPaths = await Promise.all(
     (input.blockedReadPaths ?? []).map(async (path) => {
       const resolved = await resolveRealpathWithExistingAncestor(rawAbsolutePath(path, workspaceRoot.path));

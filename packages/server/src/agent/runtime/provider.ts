@@ -227,7 +227,6 @@ export function resolveAgentRuntimeProviderConfigFromSettings(
     const awsAccessKeyId = settings?.aws_access_key_id || env.AWS_ACCESS_KEY_ID || null;
     const awsSecretAccessKey = settings?.aws_secret_access_key || env.AWS_SECRET_ACCESS_KEY || null;
     const region = settings?.aws_region || env.AWS_REGION || env.AWS_DEFAULT_REGION || null;
-    if (!awsAccessKeyId || !awsSecretAccessKey || !region) return null;
     return {
       provider: "bedrock",
       modelId: settings?.model_id || env.ANTHROPIC_MODEL || "us.anthropic.claude-sonnet-4-6",
@@ -271,7 +270,6 @@ export function resolveAgentRuntimeProviderConfigFromSettings(
     const awsAccessKeyId = env.AWS_ACCESS_KEY_ID ?? null;
     const awsSecretAccessKey = env.AWS_SECRET_ACCESS_KEY ?? null;
     const region = env.AWS_REGION || env.AWS_DEFAULT_REGION || null;
-    if (!awsAccessKeyId || !awsSecretAccessKey || !region) return null;
     return {
       provider: "bedrock",
       modelId: env.ANTHROPIC_MODEL || "us.anthropic.claude-sonnet-4-6",

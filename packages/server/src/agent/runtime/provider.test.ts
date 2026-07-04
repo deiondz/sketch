@@ -117,6 +117,71 @@ describe("agent runtime provider factory", () => {
     });
   });
 
+  it("resolves settings Bedrock with ambient AWS credentials", () => {
+    const config = resolveAgentRuntimeProviderConfigFromSettings(
+      {
+        llm_provider: "bedrock",
+        anthropic_api_key: null,
+        aws_access_key_id: null,
+        aws_secret_access_key: null,
+        aws_region: null,
+        model_id: "us.anthropic.claude-sonnet-4-6",
+      },
+      {},
+    );
+
+    expect(config).toMatchObject({
+      provider: "bedrock",
+      modelId: "us.anthropic.claude-sonnet-4-6",
+      awsAccessKeyId: null,
+      awsSecretAccessKey: null,
+      region: null,
+    });
+  });
+
+  it("resolves env Bedrock with ambient AWS credentials and optional region", () => {
+    const withRegion = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      CLAUDE_CODE_USE_BEDROCK: "1",
+      AWS_REGION: "us-east-1",
+    });
+    const withoutRegion = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      CLAUDE_CODE_USE_BEDROCK: "1",
+    });
+
+    expect(withRegion).toMatchObject({
+      provider: "bedrock",
+      awsAccessKeyId: null,
+      awsSecretAccessKey: null,
+      region: "us-east-1",
+    });
+    expect(withoutRegion).toMatchObject({
+      provider: "bedrock",
+      awsAccessKeyId: null,
+      awsSecretAccessKey: null,
+      region: null,
+    });
+  });
+
+  it("resolves env Bedrock with static AWS credentials when present", () => {
+    const config = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      CLAUDE_CODE_USE_BEDROCK: "1",
+      AWS_ACCESS_KEY_ID: "env-key",
+      AWS_SECRET_ACCESS_KEY: "env-secret",
+      AWS_SESSION_TOKEN: "env-session",
+      AWS_DEFAULT_REGION: "us-west-2",
+      ANTHROPIC_MODEL: "us.anthropic.claude-sonnet-4-6",
+    });
+
+    expect(config).toMatchObject({
+      provider: "bedrock",
+      modelId: "us.anthropic.claude-sonnet-4-6",
+      awsAccessKeyId: "env-key",
+      awsSecretAccessKey: "env-secret",
+      awsSessionToken: "env-session",
+      region: "us-west-2",
+    });
+  });
+
   it("routes OpenRouter Anthropic base URLs through the OpenAI-compatible provider", () => {
     const config = resolveAgentRuntimeProviderConfigFromSettings(null, {
       ANTHROPIC_BASE_URL: "https://openrouter.ai/api",
