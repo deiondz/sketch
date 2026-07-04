@@ -2,6 +2,7 @@ import { type LanguageModel, type ModelMessage, simulateReadableStream, tool } f
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { z } from "zod/v4";
+import { AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER } from "./compaction";
 import { runAgentRuntimeCore } from "./core";
 import { AgentRuntimeProviderError } from "./errors";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
@@ -223,5 +224,73 @@ describe("agent runtime core", () => {
         persistSession: false,
       }),
     ).rejects.toBeInstanceOf(AgentRuntimeProviderError);
+  });
+
+  it("reconstructs compacted persisted history before preparing the prompt", async () => {
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "text-1" },
+            { type: "text-delta", id: "text-1", delta: "done" },
+            { type: "text-end", id: "text-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: undefined },
+              usage: usage(1, 1),
+            },
+          ],
+        }),
+      },
+    });
+    const captured: ModelMessage[][] = [];
+    const provider: AgentRuntimeProvider = {
+      ...mockProvider(model),
+      preparePrompt: (input) => {
+        const messages = input.messages ?? [{ role: "user", content: input.prompt }];
+        captured.push(messages);
+        return { instructions: input.systemPrompt, messages };
+      },
+    };
+
+    await runAgentRuntimeCore({
+      provider,
+      prompt: "current",
+      systemPrompt: "system",
+      maxTurns: 1,
+      persistSession: true,
+      sessionId: "sess-compact",
+      sessionStore: {
+        async load() {
+          return [
+            { seq: 1, role: "user", content: { role: "user", content: "old" } },
+            {
+              seq: 2,
+              role: "user",
+              content: {
+                marker: AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER,
+                version: 1,
+                trigger: "auto",
+                summary: "Earlier decisions.",
+                replacedPrefixStartSeq: 1,
+                replacedPrefixEndSeq: 1,
+                keepRecentTailStartSeq: 3,
+              },
+            },
+            { seq: 3, role: "assistant", content: { role: "assistant", content: "tail" } },
+          ];
+        },
+        async appendTransactional() {},
+        async reset() {},
+      },
+    });
+
+    expect(captured[0]).toEqual([
+      { role: "user", content: "[Prior conversation summary]\nEarlier decisions." },
+      { role: "assistant", content: "tail" },
+      { role: "user", content: "current" },
+    ]);
   });
 });

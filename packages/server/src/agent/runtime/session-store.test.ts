@@ -4,6 +4,11 @@ import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DB } from "../../db/schema";
 import { createTestDb } from "../../test-utils";
+import {
+  AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER,
+  createDefaultAgentRuntimeCompactionProvider,
+  reconstructCompactedHistory,
+} from "./compaction";
 import { runAgentRuntimeCore } from "./core";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
 import type { AgentRuntimeProvider } from "./provider";
@@ -69,6 +74,55 @@ describe("DB-backed agent runtime session store", () => {
       { role: "user", content: "one" },
       { role: "assistant", content: "two" },
       { role: "user", content: "three" },
+    ]);
+  });
+
+  it("survives restart by reconstructing from an appended compaction marker", async () => {
+    const store = createDbAgentRuntimeSessionStore(db);
+    await store.appendTransactional("sess-compact-restart", [
+      { role: "user", content: { role: "user", content: "old one" } },
+      { role: "assistant", content: { role: "assistant", content: "old two" } },
+      { role: "user", content: { role: "user", content: "recent" } },
+    ]);
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doGenerate: {
+        content: [{ type: "text", text: "Restart-safe summary." }],
+        finishReason: { unified: "stop", raw: undefined },
+        usage: usage(10, 2),
+        warnings: [],
+      },
+    });
+    const compactor = createDefaultAgentRuntimeCompactionProvider({
+      provider: mockProvider(model),
+      sessionStore: store,
+      systemPrompt: "system",
+      currentUserMessage: { role: "user", content: "current" },
+      contextWindowTokens: 10,
+      thresholdFraction: 0.1,
+      keepRecentTailFraction: 0.1,
+      estimateTokens: () => 1,
+    });
+
+    await compactor.compact({ sessionId: "sess-compact-restart", messages: await store.load("sess-compact-restart") });
+    const rawRows = await store.load("sess-compact-restart");
+    const effectiveRows = reconstructCompactedHistory(rawRows);
+
+    expect(rawRows.map((row) => row.seq)).toEqual([1, 2, 3, 4]);
+    expect(rawRows[3]).toMatchObject({
+      role: "user",
+      content: {
+        marker: AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER,
+        summary: "Restart-safe summary.",
+        replacedPrefixStartSeq: 1,
+        replacedPrefixEndSeq: 2,
+        keepRecentTailStartSeq: 3,
+      },
+    });
+    expect(effectiveRows.map((row) => row.content)).toEqual([
+      { role: "user", content: "[Prior conversation summary]\nRestart-safe summary." },
+      { role: "user", content: "recent" },
     ]);
   });
 

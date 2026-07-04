@@ -41,6 +41,7 @@ import type { WhatsAppTemplateRequest } from "../whatsapp/templates";
 import { AuxCostCollector, type AuxLlmCall, sumAuxCost } from "./aux-cost";
 import { createCanUseTool } from "./permissions";
 import { type ResponseSurface, buildSystemContext } from "./prompt";
+import { createDefaultAgentRuntimeCompactionProvider } from "./runtime/compaction";
 import type {
   AgentRuntimeHarnessExtensions,
   AgentRuntimeKind,
@@ -677,17 +678,8 @@ export function replaySdkStreamMessages(messages: readonly unknown[]): SdkStream
   };
 }
 
-function hasAgentRuntimeExtensions(extensions?: AgentRuntimeHarnessExtensions): boolean {
-  if (!extensions) return false;
-  return Boolean(extensions.compaction);
-}
-
 async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult> {
   const { userMessage, workspaceDir, userName, logger } = params;
-  if (hasAgentRuntimeExtensions(params.agentRuntimeExtensions)) {
-    throw new Error("AI SDK runtime Phase 4a does not support compaction yet");
-  }
-
   const isFresh = params.sessionMode === "fresh";
   const shouldPersistSession = params.persistSession ?? !isFresh;
   const absWorkspace = resolve(workspaceDir);
@@ -821,6 +813,18 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
       }
     },
   };
+  const currentUserMessage = { role: "user" as const, content: promptContent };
+  const compactionProvider =
+    params.agentRuntimeExtensions?.compaction ??
+    (shouldPersistSession
+      ? createDefaultAgentRuntimeCompactionProvider({
+          provider,
+          sessionStore,
+          systemPrompt: systemAppend,
+          currentUserMessage,
+          abortSignal: params.abortController?.signal,
+        })
+      : undefined);
 
   const toolCalls: ToolCallRecord[] = [];
   const progressEvents: ProgressEvent[] = [];
@@ -860,6 +864,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         persistSession: shouldPersistSession,
         sessionId,
         sessionStore,
+        compaction: compactionProvider,
         abortSignal: params.abortController?.signal,
         events: {
           onSessionId: async (nextSessionId) => {

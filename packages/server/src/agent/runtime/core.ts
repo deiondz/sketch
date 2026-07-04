@@ -8,7 +8,9 @@ import {
   type UserContent,
   stepCountIs,
 } from "ai";
+import { reconstructCompactedHistory } from "./compaction";
 import type {
+  AgentRuntimeCompactionProvider,
   AgentRuntimeCostSummary,
   AgentRuntimeEvents,
   AgentRuntimeMessage,
@@ -34,6 +36,7 @@ export interface RunAgentRuntimeCoreParams {
   events?: AgentRuntimeEvents;
   sessionId?: string;
   sessionStore?: AgentRuntimeSessionStore;
+  compaction?: AgentRuntimeCompactionProvider;
   persistSession: boolean;
   cacheBreakpoints?: boolean;
 }
@@ -143,6 +146,7 @@ export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Pr
   let providerMs = 0;
   let observedTurns = 0;
   let persistedHistory: AgentRuntimeMessage[] = [];
+  const currentUserMessage: ModelMessage = { role: "user", content: params.prompt };
   if (params.persistSession && params.sessionStore) {
     try {
       persistedHistory = await params.sessionStore.load(sessionId);
@@ -151,8 +155,11 @@ export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Pr
     }
   }
 
-  const historyMessages = persistedHistory.map((message) => message.content).filter(isPersistableModelMessage);
-  const currentUserMessage: ModelMessage = { role: "user", content: params.prompt };
+  const effectiveHistory =
+    params.persistSession && params.sessionStore && params.compaction
+      ? await params.compaction.compact({ sessionId, messages: persistedHistory })
+      : reconstructCompactedHistory(persistedHistory);
+  const historyMessages = effectiveHistory.map((message) => message.content).filter(isPersistableModelMessage);
   const preparedPrompt = params.provider.preparePrompt({
     systemPrompt: params.systemPrompt,
     prompt: params.prompt,
