@@ -39,6 +39,11 @@ export interface RunAgentRuntimeCoreParams {
   compaction?: AgentRuntimeCompactionProvider;
   persistSession: boolean;
   cacheBreakpoints?: boolean;
+  logger?: AgentRuntimeCoreLogger;
+}
+
+interface AgentRuntimeCoreLogger {
+  warn(bindings: Record<string, unknown>, message: string): void;
 }
 
 export const NOOP_AGENT_RUNTIME_SESSION_STORE: AgentRuntimeSessionStore = {
@@ -111,6 +116,63 @@ function costFromUsage(provider: AgentRuntimeProvider, usage: AgentRuntimeUsage)
   return computeRuntimeCost({ provider: provider.provider, usage, costTable: provider.costTable });
 }
 
+function abortedResult(params: {
+  startedAt: number;
+  sessionId: string;
+  provider: AgentRuntimeProvider;
+}): AgentRuntimeResult {
+  const usage = emptyRuntimeUsage(params.provider.modelId);
+
+  return {
+    sessionId: params.sessionId,
+    finalText: "",
+    stopReason: "aborted",
+    num_turns: 0,
+    durations: {
+      totalMs: Date.now() - params.startedAt,
+      providerMs: 0,
+    },
+    usage,
+    cost: costFromUsage(params.provider, usage),
+  };
+}
+
+/**
+ * Pre-run compaction is a latency/cost optimization, not part of the user's turn semantics.
+ * Non-abort failures fail open to the already persisted history so transient summarizer or marker errors cannot drop a turn.
+ */
+async function resolveEffectiveHistory(params: {
+  persistSession: boolean;
+  sessionStore?: AgentRuntimeSessionStore;
+  compaction?: AgentRuntimeCompactionProvider;
+  sessionId: string;
+  persistedHistory: AgentRuntimeMessage[];
+  abortSignal?: AbortSignal;
+  logger?: AgentRuntimeCoreLogger;
+}): Promise<{ behavior: "continue"; history: AgentRuntimeMessage[] } | { behavior: "aborted" }> {
+  const reconstructed = reconstructCompactedHistory(params.persistedHistory);
+  if (!params.persistSession || !params.sessionStore || !params.compaction) {
+    return { behavior: "continue", history: reconstructed };
+  }
+
+  try {
+    return {
+      behavior: "continue",
+      history: await params.compaction.compact({ sessionId: params.sessionId, messages: params.persistedHistory }),
+    };
+  } catch (err) {
+    if (isRuntimeAbortError(err, params.abortSignal)) {
+      return { behavior: "aborted" };
+    }
+
+    params.logger?.warn(
+      { err, sessionId: params.sessionId },
+      "AI SDK runtime compaction failed; proceeding with un-compacted history",
+    );
+    return { behavior: "continue", history: reconstructed };
+  }
+}
+
 async function settleSteps(
   streamResult: Awaited<ReturnType<ToolLoopAgent["stream"]>> | undefined,
 ): Promise<Array<StepResult<ToolSet>>> {
@@ -155,10 +217,19 @@ export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Pr
     }
   }
 
-  const effectiveHistory =
-    params.persistSession && params.sessionStore && params.compaction
-      ? await params.compaction.compact({ sessionId, messages: persistedHistory })
-      : reconstructCompactedHistory(persistedHistory);
+  const effectiveHistoryResult = await resolveEffectiveHistory({
+    persistSession: params.persistSession,
+    sessionStore: params.sessionStore,
+    compaction: params.compaction,
+    sessionId,
+    persistedHistory,
+    abortSignal: params.abortSignal,
+    logger: params.logger,
+  });
+  if (effectiveHistoryResult.behavior === "aborted") {
+    return abortedResult({ startedAt, sessionId, provider: params.provider });
+  }
+  const effectiveHistory = effectiveHistoryResult.history;
   const historyMessages = effectiveHistory.map((message) => message.content).filter(isPersistableModelMessage);
   const preparedPrompt = params.provider.preparePrompt({
     systemPrompt: params.systemPrompt,

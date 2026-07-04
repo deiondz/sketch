@@ -1,6 +1,6 @@
 import { type LanguageModel, type ModelMessage, simulateReadableStream, tool } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod/v4";
 import { AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER } from "./compaction";
 import { runAgentRuntimeCore } from "./core";
@@ -224,6 +224,143 @@ describe("agent runtime core", () => {
         persistSession: false,
       }),
     ).rejects.toBeInstanceOf(AgentRuntimeProviderError);
+  });
+
+  it("falls back to reconstructed history when compaction fails", async () => {
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "text-1" },
+            { type: "text-delta", id: "text-1", delta: "done" },
+            { type: "text-end", id: "text-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: undefined },
+              usage: usage(1, 1),
+            },
+          ],
+        }),
+      },
+    });
+    const captured: ModelMessage[][] = [];
+    const provider: AgentRuntimeProvider = {
+      ...mockProvider(model),
+      preparePrompt: (input) => {
+        const messages = input.messages ?? [{ role: "user", content: input.prompt }];
+        captured.push(messages);
+        return { instructions: input.systemPrompt, messages };
+      },
+    };
+    const logger = { warn: vi.fn() };
+
+    const result = await runAgentRuntimeCore({
+      provider,
+      prompt: "current",
+      systemPrompt: "system",
+      maxTurns: 1,
+      persistSession: true,
+      sessionId: "sess-compact-fail-open",
+      sessionStore: {
+        async load() {
+          return [
+            { seq: 1, role: "user", content: { role: "user", content: "old" } },
+            {
+              seq: 2,
+              role: "user",
+              content: {
+                marker: AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER,
+                version: 1,
+                trigger: "auto",
+                summary: "Earlier decisions.",
+                replacedPrefixStartSeq: 1,
+                replacedPrefixEndSeq: 1,
+                keepRecentTailStartSeq: 3,
+              },
+            },
+            { seq: 3, role: "assistant", content: { role: "assistant", content: "tail" } },
+          ];
+        },
+        async appendTransactional() {},
+        async reset() {},
+      },
+      compaction: {
+        async compact() {
+          throw new Error("transient 429");
+        },
+      },
+      logger,
+    });
+
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.finalText).toBe("done");
+    expect(captured[0]).toEqual([
+      { role: "user", content: "[Prior conversation summary]\nEarlier decisions." },
+      { role: "assistant", content: "tail" },
+      { role: "user", content: "current" },
+    ]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error), sessionId: "sess-compact-fail-open" }),
+      "AI SDK runtime compaction failed; proceeding with un-compacted history",
+    );
+  });
+
+  it("reports aborted when compaction fails because the run was aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "text-1" },
+            { type: "text-delta", id: "text-1", delta: "should not stream" },
+            { type: "text-end", id: "text-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: undefined },
+              usage: usage(1, 1),
+            },
+          ],
+        }),
+      },
+    });
+    const abortError = new Error("aborted during compaction");
+    abortError.name = "AbortError";
+    const logger = { warn: vi.fn() };
+    const preparePrompt = vi.fn(mockProvider(model).preparePrompt);
+
+    const result = await runAgentRuntimeCore({
+      provider: { ...mockProvider(model), preparePrompt },
+      prompt: "current",
+      systemPrompt: "system",
+      maxTurns: 1,
+      persistSession: true,
+      sessionId: "sess-compact-abort",
+      sessionStore: {
+        async load() {
+          return [{ seq: 1, role: "user", content: { role: "user", content: "old" } }];
+        },
+        async appendTransactional() {},
+        async reset() {},
+      },
+      compaction: {
+        async compact() {
+          throw abortError;
+        },
+      },
+      abortSignal: controller.signal,
+      logger,
+    });
+
+    expect(result.stopReason).toBe("aborted");
+    expect(result.finalText).toBe("");
+    expect(model.doStreamCalls).toHaveLength(0);
+    expect(preparePrompt).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it("reconstructs compacted persisted history before preparing the prompt", async () => {

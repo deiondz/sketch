@@ -822,6 +822,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
           sessionStore,
           systemPrompt: systemAppend,
           currentUserMessage,
+          tools,
           abortSignal: params.abortController?.signal,
         })
       : undefined);
@@ -866,6 +867,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         sessionStore,
         compaction: compactionProvider,
         abortSignal: params.abortController?.signal,
+        logger,
         events: {
           onSessionId: async (nextSessionId) => {
             sessionId = nextSessionId;

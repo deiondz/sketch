@@ -1,10 +1,12 @@
-import type { ModelMessage } from "ai";
+import { type ModelMessage, type ToolSet, tool } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
+import { z } from "zod/v4";
 import {
   AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER,
   EMPTY_COMPACTION_SUMMARY_PLACEHOLDER,
   computeAgentRuntimeKeepRecentTailBoundary,
+  createAgentRuntimeCompactionTrigger,
   createDefaultAgentRuntimeCompactionProvider,
   reconstructCompactedHistory,
 } from "./compaction";
@@ -256,6 +258,63 @@ describe("agent runtime compaction tail boundary", () => {
     expect(boundary.startSeq).toBe(1);
     expect(boundary.checkedPairs.map((pair) => pair.toolUseId)).toEqual(["tool-a", "tool-b"]);
     expect(boundary.splitsToolCallResultPair).toBe(false);
+  });
+});
+
+describe("agent runtime compaction trigger", () => {
+  it("includes tool definitions when deciding whether to compact", () => {
+    const input = {
+      modelId: "claude-sonnet-4-6",
+      systemPrompt: "system",
+      history: [textMessage(1, "user", "short")],
+      currentUserMessage: { role: "user" as const, content: "current" },
+      contextWindowTokens: 120,
+      thresholdFraction: 0.5,
+    };
+    const serializableTools = {
+      Search: {
+        description: "search indexed company knowledge",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description:
+                "Search query with enough detail to identify relevant internal context, links, source notes, and references.",
+            },
+          },
+          required: ["query"],
+        },
+      },
+    } as unknown as ToolSet;
+
+    const withoutTools = createAgentRuntimeCompactionTrigger(input);
+    const withTools = createAgentRuntimeCompactionTrigger({ ...input, tools: serializableTools });
+
+    expect(withoutTools.behavior).toBe("skip");
+    expect(withTools.behavior).toBe("compact");
+    expect(withTools.estimatedInputTokens).toBeGreaterThan(withoutTools.estimatedInputTokens);
+  });
+
+  it("uses the fixed fallback estimate for zod tool schemas", () => {
+    const trigger = createAgentRuntimeCompactionTrigger({
+      modelId: "claude-sonnet-4-6",
+      systemPrompt: "",
+      history: [],
+      currentUserMessage: { role: "user", content: "" },
+      contextWindowTokens: 400,
+      thresholdFraction: 0.75,
+      tools: {
+        Lookup: tool({
+          description: "",
+          inputSchema: z.object({ query: z.string() }),
+          execute: async ({ query }) => query,
+        }),
+      },
+    });
+
+    expect(trigger.estimatedInputTokens).toBeGreaterThanOrEqual(300);
+    expect(trigger.behavior).toBe("compact");
   });
 });
 

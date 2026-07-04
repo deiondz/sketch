@@ -1,4 +1,4 @@
-import { type ModelMessage, generateText } from "ai";
+import { type ModelMessage, type ToolSet, generateText } from "ai";
 import type {
   AgentRuntimeCompactionProvider,
   AgentRuntimeCompactionSummaryMarker,
@@ -19,6 +19,7 @@ export const EMPTY_COMPACTION_SUMMARY_PLACEHOLDER = "[Prior conversation summari
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000;
 const DEFAULT_THRESHOLD_FRACTION = 0.8;
 const DEFAULT_KEEP_RECENT_TAIL_FRACTION = 0.3;
+const ZOD_TOOL_INPUT_SCHEMA_FALLBACK_TOKENS = 300;
 
 type AgentRuntimeCompactionSummaryEnvelope = AgentRuntimeCompactionSummaryMarker & {
   summary: AgentRuntimeCompactionSummaryPayload["summary"];
@@ -32,6 +33,7 @@ export interface AgentRuntimeCompactionTriggerInput {
   systemPrompt: string;
   history: readonly AgentRuntimeMessage[];
   currentUserMessage: ModelMessage;
+  tools?: ToolSet;
   thresholdFraction?: number;
   contextWindowTokens?: number;
   estimateTokens?: (value: unknown) => number;
@@ -49,6 +51,7 @@ export interface DefaultAgentRuntimeCompactionProviderParams {
   sessionStore: AgentRuntimeSessionStore;
   systemPrompt: string;
   currentUserMessage: ModelMessage;
+  tools?: ToolSet;
   thresholdFraction?: number;
   contextWindowTokens?: number;
   keepRecentTailFraction?: number;
@@ -80,6 +83,50 @@ export function estimateAgentRuntimeTokens(value: unknown): number {
 
 function estimateMessageTokens(message: AgentRuntimeMessage, estimateTokens: (value: unknown) => number): number {
   return estimateTokens({ role: message.role, content: message.content });
+}
+
+function isLikelyZodSchema(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const maybeSchema = value as { parse?: unknown; safeParse?: unknown };
+  return (
+    (typeof maybeSchema.parse === "function" || typeof maybeSchema.safeParse === "function") &&
+    ("_def" in value || "def" in value || "~standard" in value)
+  );
+}
+
+/**
+ * AI SDK tools can carry zod schemas, whose object serialization is implementation detail rather than provider-visible schema.
+ */
+function estimateToolInputSchemaTokens(schema: unknown, estimateTokens: (value: unknown) => number): number {
+  if (schema === undefined) return 0;
+  if (isLikelyZodSchema(schema)) {
+    return estimateTokens(" ".repeat(ZOD_TOOL_INPUT_SCHEMA_FALLBACK_TOKENS * 4));
+  }
+  return estimateTokens(schema);
+}
+
+function estimateToolTokens(
+  name: string,
+  toolDefinition: ToolSet[string],
+  estimateTokens: (value: unknown) => number,
+): number {
+  const description =
+    isRecord(toolDefinition) && typeof toolDefinition.description === "string" ? toolDefinition.description : "";
+  const inputSchema =
+    isRecord(toolDefinition) && "inputSchema" in toolDefinition ? toolDefinition.inputSchema : undefined;
+
+  return (
+    estimateTokens(name) + estimateTokens(description) + estimateToolInputSchemaTokens(inputSchema, estimateTokens)
+  );
+}
+
+function estimateToolSetTokens(tools: ToolSet | undefined, estimateTokens: (value: unknown) => number): number {
+  if (!tools) return 0;
+
+  return Object.entries(tools).reduce(
+    (total, [name, toolDefinition]) => total + estimateToolTokens(name, toolDefinition, estimateTokens),
+    0,
+  );
 }
 
 function resolveContextWindowTokens(modelId: string): number {
@@ -114,7 +161,8 @@ export function createAgentRuntimeCompactionTrigger(
   const estimatedInputTokens =
     estimateTokens(input.systemPrompt) +
     input.history.reduce((total, message) => total + estimateMessageTokens(message, estimateTokens), 0) +
-    estimateTokens(input.currentUserMessage);
+    estimateTokens(input.currentUserMessage) +
+    estimateToolSetTokens(input.tools, estimateTokens);
 
   return {
     behavior: estimatedInputTokens > thresholdTokens ? "compact" : "skip",
@@ -368,6 +416,7 @@ export function createDefaultAgentRuntimeCompactionProvider(
         systemPrompt: params.systemPrompt,
         history: reconstructed,
         currentUserMessage: params.currentUserMessage,
+        tools: params.tools,
         thresholdFraction: params.thresholdFraction,
         contextWindowTokens: params.contextWindowTokens,
         estimateTokens: params.estimateTokens,
