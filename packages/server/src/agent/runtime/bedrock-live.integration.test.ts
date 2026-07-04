@@ -1,10 +1,14 @@
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
-import { describe, expect, it } from "vitest";
-import { runAgentRuntimeCore } from "./core";
+import type { Kysely } from "kysely";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DB } from "../../db/schema";
+import { createTestDb, createTestLogger } from "../../test-utils";
+import { runAgent } from "../runner";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
-import { createAgentRuntimeProvider } from "./provider";
 
 function findEnvPath(): string | undefined {
   let currentPath = process.cwd();
@@ -38,7 +42,21 @@ function bedrockRegion(): string | null {
 }
 
 describe.skipIf(!LIVE_BEDROCK_ENABLED)("agent runtime Bedrock live smoke", () => {
-  it("streams text and reads cache on the second identical Sonnet 4.6 run", async () => {
+  let db: Kysely<DB>;
+  let workspaceDir: string;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+    workspaceDir = await mkdtemp(join(tmpdir(), "sketch-bedrock-runtime-"));
+    await mkdir(workspaceDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+    await rm(workspaceDir, { recursive: true, force: true });
+  });
+
+  it("runs two resumed turns through the main runAgent AI SDK path", async () => {
     const missing = missingBedrockEnv();
     const region = bedrockRegion();
     if (!region) missing.push("AWS_REGION or AWS_DEFAULT_REGION");
@@ -48,8 +66,8 @@ describe.skipIf(!LIVE_BEDROCK_ENABLED)("agent runtime Bedrock live smoke", () =>
       return;
     }
 
-    const provider = createAgentRuntimeProvider({
-      provider: "bedrock",
+    const loadAgentRuntimeProviderConfig = vi.fn().mockResolvedValue({
+      provider: "bedrock" as const,
       modelId: BEDROCK_SMOKE_MODEL_ID,
       region,
       awsAccessKeyId: process.env.AWS_ACCESS_KEY_ID,
@@ -57,55 +75,61 @@ describe.skipIf(!LIVE_BEDROCK_ENABLED)("agent runtime Bedrock live smoke", () =>
       awsSessionToken: process.env.AWS_SESSION_TOKEN,
       costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
     });
-    const systemPrompt = [
-      "You are a concise smoke-test assistant. Reply with one short sentence.",
-      ...Array.from(
-        { length: 900 },
-        (_, index) => `Stable cache anchor line ${index}: Sketch runtime Bedrock cache verification.`,
-      ),
-    ].join("\n");
-    const prompt = "Reply with the words: Bedrock runtime smoke ok.";
-
-    const turn1 = await runAgentRuntimeCore({
-      provider,
-      prompt,
-      systemPrompt,
+    const stableContext = Array.from(
+      { length: 900 },
+      (_, index) => `Stable cache anchor line ${index}: Sketch runtime Bedrock cache verification.`,
+    ).join("\n");
+    const baseParams = {
+      db,
+      workspaceKey: "bedrock-live-user",
+      workspaceDir,
+      claudeConfigDir: workspaceDir,
+      userName: "Bedrock Live",
+      logger: createTestLogger(),
+      platform: "slack" as const,
+      onProgressEvent: vi.fn().mockResolvedValue(undefined),
+      agentRuntime: "aisdk" as const,
+      loadAgentRuntimeProviderConfig,
       maxTurns: 1,
-      persistSession: false,
-    });
-    const turn2 = await runAgentRuntimeCore({
-      provider,
-      prompt,
-      systemPrompt,
-      maxTurns: 1,
-      persistSession: false,
-    });
+      agentInstructions: stableContext,
+    };
 
-    const turn1Usage = turn1.usage.byModel[BEDROCK_SMOKE_MODEL_ID];
-    const turn2Usage = turn2.usage.byModel[BEDROCK_SMOKE_MODEL_ID];
+    const turn1 = await runAgent({
+      ...baseParams,
+      userMessage: "Reply with the words: Bedrock runtime main path turn one ok.",
+    });
+    const turn2 = await runAgent({
+      ...baseParams,
+      userMessage: "Reply with the words: Bedrock runtime resumed turn two ok.",
+    });
 
     console.log(
       JSON.stringify(
         {
           model: BEDROCK_SMOKE_MODEL_ID,
-          turn1Text: turn1.finalText,
-          turn1InputTokens: turn1Usage?.inputTokens ?? 0,
-          turn1OutputTokens: turn1Usage?.outputTokens ?? 0,
-          turn1CacheReadTokens: turn1Usage?.cacheReadTokens ?? 0,
-          turn1CacheWriteTokens: turn1Usage?.cacheWriteTokens ?? 0,
-          turn2Text: turn2.finalText,
-          turn2InputTokens: turn2Usage?.inputTokens ?? 0,
-          turn2OutputTokens: turn2Usage?.outputTokens ?? 0,
-          turn2CacheReadTokens: turn2Usage?.cacheReadTokens ?? 0,
-          turn2CacheWriteTokens: turn2Usage?.cacheWriteTokens ?? 0,
+          turn1SessionId: turn1.sessionId,
+          turn1Text: turn1.trace.finalText,
+          turn1InputTokens: turn1.rawUsage.inputTokens,
+          turn1OutputTokens: turn1.rawUsage.outputTokens,
+          turn1CacheReadTokens: turn1.rawUsage.cacheReadTokens,
+          turn1CacheWriteTokens: turn1.rawUsage.cacheCreationTokens,
+          turn2SessionId: turn2.sessionId,
+          turn2Text: turn2.trace.finalText,
+          turn2InputTokens: turn2.rawUsage.inputTokens,
+          turn2OutputTokens: turn2.rawUsage.outputTokens,
+          turn2CacheReadTokens: turn2.rawUsage.cacheReadTokens,
+          turn2CacheWriteTokens: turn2.rawUsage.cacheCreationTokens,
+          turn2Resumed: turn2.rawUsage.isResumedSession,
         },
         null,
         2,
       ),
     );
 
-    expect(turn1.finalText.trim().length).toBeGreaterThan(0);
-    expect(turn2.finalText.trim().length).toBeGreaterThan(0);
-    expect(turn2Usage?.cacheReadTokens ?? 0).toBeGreaterThan(0);
+    expect(turn1.trace.finalText?.trim().length ?? 0).toBeGreaterThan(0);
+    expect(turn2.trace.finalText?.trim().length ?? 0).toBeGreaterThan(0);
+    expect(turn2.sessionId).toBe(turn1.sessionId);
+    expect(turn2.rawUsage.isResumedSession).toBe(true);
+    expect(turn2.rawUsage.cacheReadTokens).toBeGreaterThan(0);
   }, 180_000);
 });

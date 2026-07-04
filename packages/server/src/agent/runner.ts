@@ -41,7 +41,25 @@ import type { WhatsAppTemplateRequest } from "../whatsapp/templates";
 import { AuxCostCollector, type AuxLlmCall, sumAuxCost } from "./aux-cost";
 import { createCanUseTool } from "./permissions";
 import { type ResponseSurface, buildSystemContext } from "./prompt";
-import { deleteSessionId, getSessionId, saveSessionId } from "./sessions";
+import type {
+  AgentRuntimeHarnessExtensions,
+  AgentRuntimeKind,
+  AgentRuntimeProviderFactoryConfig,
+} from "./runtime/contracts";
+import { runAgentRuntimeCore } from "./runtime/core";
+import { createAgentRuntimeSessionId } from "./runtime/ids";
+import { buildAgentRuntimeUserContent } from "./runtime/messages";
+import { createAgentRuntimeWorkspaceToolScopePolicy } from "./runtime/path-guard";
+import { type AgentRuntimeProvider, createAgentRuntimeProvider } from "./runtime/provider";
+import { createDbAgentRuntimeSessionStore } from "./runtime/session-store";
+import { createAgentRuntimeWorkspaceTools } from "./runtime/workspace-tools";
+import {
+  deleteSessionId,
+  getSessionId,
+  getSessionIdForRuntime,
+  saveSessionId,
+  saveSessionIdForRuntime,
+} from "./sessions";
 import {
   AutomationArtifactCollector,
   IntegrationConnectionCollector,
@@ -318,6 +336,10 @@ export interface RunAgentParams {
     currentMessageId?: number;
     providerThreadId?: string | null;
   };
+  agentRuntime?: AgentRuntimeKind;
+  loadAgentRuntimeProviderConfig?: () => Promise<AgentRuntimeProviderFactoryConfig | null>;
+  agentRuntimeProvider?: AgentRuntimeProvider;
+  agentRuntimeExtensions?: AgentRuntimeHarnessExtensions;
 }
 
 const DEFAULT_RUN_TOOLS: readonly string[] = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill"];
@@ -623,7 +645,250 @@ export function replaySdkStreamMessages(messages: readonly unknown[]): SdkStream
   };
 }
 
+function hasAgentRuntimeExtensions(extensions?: AgentRuntimeHarnessExtensions): boolean {
+  if (!extensions) return false;
+  return Boolean(extensions.customTools || extensions.mcpTools || extensions.skills || extensions.compaction);
+}
+
+async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult> {
+  const { userMessage, workspaceDir, userName, logger } = params;
+  if (hasAgentRuntimeExtensions(params.agentRuntimeExtensions)) {
+    throw new Error("AI SDK runtime Phase 3a does not support custom tools, MCP tools, skills, or compaction yet");
+  }
+
+  const isFresh = params.sessionMode === "fresh";
+  const shouldPersistSession = params.persistSession ?? !isFresh;
+  const absWorkspace = resolve(workspaceDir);
+  let sessionId = params.resumeSessionId;
+  let usedExistingSession = sessionId !== undefined;
+
+  if (!isFresh && !sessionId) {
+    sessionId = await getSessionIdForRuntime(params.db, params.workspaceKey, params.threadTs, "aisdk");
+    usedExistingSession = sessionId !== undefined;
+  }
+
+  if (!sessionId) {
+    sessionId = createAgentRuntimeSessionId();
+  }
+
+  if (shouldPersistSession && !usedExistingSession) {
+    await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
+  }
+
+  const indexedSources = await listIndexedSourcesForPrompt(params.db).catch((err) => {
+    logger.warn({ err }, "Failed to list indexed sources for prompt");
+    return [];
+  });
+  const systemAppend = buildSystemContext({
+    platform: params.responseSurface ?? params.platform,
+    deliveryPlatform: params.responseSurface === "web" && params.taskContext ? params.platform : undefined,
+    orgName: params.orgName,
+    orgDescription: params.orgDescription,
+    botName: params.botName,
+    indexedSources,
+    agentInstructions: params.agentInstructions,
+    visionAnalysisEnabled: false,
+  });
+
+  const attachments = params.attachments ?? [];
+  const images = attachments.filter(isImageAttachment);
+  const nonImages = attachments.filter((attachment) => !isImageAttachment(attachment));
+  const promptContent = await buildAgentRuntimeUserContent(userMessage, attachments);
+  const promptMode = images.length > 0 ? "multimodal" : "text";
+
+  logger.debug(
+    {
+      totalAttachments: attachments.length,
+      imageCount: images.length,
+      nonImageCount: nonImages.length,
+      images: images.map((attachment) => ({ name: attachment.originalName, mime: attachment.mimeType })),
+      promptMode,
+      runtime: "aisdk",
+    },
+    "Prompt mode selected",
+  );
+
+  let provider = params.agentRuntimeProvider;
+  if (!provider) {
+    const providerConfig = await params.loadAgentRuntimeProviderConfig?.();
+    if (!providerConfig) {
+      throw new Error("AI SDK agent runtime is enabled but no LLM provider configuration is available");
+    }
+    provider = createAgentRuntimeProvider({
+      ...providerConfig,
+      modelId: params.model ?? providerConfig.modelId,
+    });
+  }
+  const scope = await createAgentRuntimeWorkspaceToolScopePolicy({
+    workspaceRoot: absWorkspace,
+    orgClaudeDir: params.claudeConfigDir,
+    blockedReadPaths: params.blockedReadPaths ?? [],
+  });
+  const tools = createAgentRuntimeWorkspaceTools({ scope, env: params.agentEnv });
+  const baseSessionStore = createDbAgentRuntimeSessionStore(params.db);
+  const sessionStore = {
+    ...baseSessionStore,
+    load: async (id: string) => {
+      try {
+        return await baseSessionStore.load(id);
+      } catch (err) {
+        logger.warn({ err, sessionId: id }, "AI SDK runtime session load failed; starting with fresh history");
+        return [];
+      }
+    },
+  };
+
+  const toolCalls: ToolCallRecord[] = [];
+  const progressEvents: ProgressEvent[] = [];
+  let trailingText = "";
+  let notifiedSessionId = "";
+
+  const notifySessionId = async (nextSessionId: string) => {
+    if (!nextSessionId || nextSessionId === notifiedSessionId) return;
+    notifiedSessionId = nextSessionId;
+    try {
+      await params.onSessionId?.(nextSessionId);
+    } catch (err) {
+      logger.warn({ err }, "Failed to deliver session id notification");
+    }
+  };
+
+  const flushIntermediateText = async () => {
+    if (!trailingText.trim()) return;
+    const event: IntermediateTextProgressEvent = { kind: "intermediate_text", text: trailingText };
+    progressEvents.push(event);
+    trailingText = "";
+    try {
+      await params.onProgressEvent(event);
+    } catch (err) {
+      logger.warn({ err }, "Failed to deliver agent progress event");
+    }
+  };
+
+  const runtimeResult = await runAgentRuntimeCore({
+    provider,
+    prompt: promptContent,
+    systemPrompt: systemAppend,
+    tools,
+    maxTurns: params.maxTurns ?? 100,
+    persistSession: shouldPersistSession,
+    sessionId,
+    sessionStore,
+    abortSignal: params.abortController?.signal,
+    events: {
+      onSessionId: async (nextSessionId) => {
+        sessionId = nextSessionId;
+        await notifySessionId(nextSessionId);
+      },
+      onTextDelta: async (delta) => {
+        trailingText += delta;
+        if (params.onTextDelta) {
+          try {
+            await params.onTextDelta(delta);
+          } catch (err) {
+            logger.warn({ err }, "Failed to deliver assistant text delta");
+          }
+        }
+      },
+      onToolStart: async (event) => {
+        await flushIntermediateText();
+        const startedAt = Date.now();
+        const toolCall: ToolCallRecord = {
+          toolName: event.name,
+          skillName: null,
+          startedAt,
+          endedAt: 0,
+        };
+        toolCalls.push(toolCall);
+        const progressEvent: ToolUseProgressEvent = { kind: "tool_use", toolName: event.name, input: event.input };
+        progressEvents.push(progressEvent);
+        try {
+          await params.onProgressEvent(progressEvent);
+        } catch (err) {
+          logger.warn({ err }, "Failed to deliver agent progress event");
+        }
+      },
+      onToolEnd: async (event) => {
+        for (let index = toolCalls.length - 1; index >= 0; index -= 1) {
+          const toolCall = toolCalls[index];
+          if (toolCall.toolName !== event.name || toolCall.endedAt !== 0) continue;
+          toolCall.endedAt = Date.now();
+          break;
+        }
+      },
+    },
+  });
+
+  for (const toolCall of toolCalls) {
+    if (toolCall.endedAt === 0) toolCall.endedAt = Date.now();
+  }
+
+  const finalText = trailingText.trim() ? trailingText : null;
+  const auxLlmCalls = params.seedAuxCalls ?? [];
+  const auxCostUsd = sumAuxCost(auxLlmCalls);
+  const firstModel = Object.keys(runtimeResult.usage.byModel)[0] ?? provider.modelId;
+
+  logger.info(
+    {
+      userId: userName,
+      sessionId,
+      sdkCostUsd: runtimeResult.cost.totalUsd,
+      auxCostUsd,
+      pendingUploads: 0,
+      pendingIntegrationConnections: 0,
+      automationArtifacts: 0,
+      runtime: "aisdk",
+    },
+    "Agent run completed",
+  );
+
+  return {
+    messageSent: finalText !== null,
+    sessionId,
+    costUsd: runtimeResult.cost.totalUsd,
+    auxCostUsd,
+    pendingUploads: [],
+    pendingIntegrationConnections: [],
+    trace: {
+      progressEvents,
+      finalText,
+      automationArtifacts: [],
+    },
+    rawUsage: {
+      model: firstModel,
+      inputTokens: runtimeResult.usage.totalInputTokens,
+      outputTokens: runtimeResult.usage.totalOutputTokens,
+      cacheReadTokens: runtimeResult.usage.totalCacheReadTokens,
+      cacheCreationTokens: runtimeResult.usage.totalCacheWriteTokens,
+      webSearchRequests: 0,
+      webFetchRequests: 0,
+      durationApiMs: runtimeResult.durations.providerMs,
+      numTurns: runtimeResult.num_turns,
+      stopReason: runtimeResult.stopReason,
+      errorSubtype: runtimeResult.stopReason === "error" ? "runtime_error" : null,
+      isResumedSession: usedExistingSession,
+      totalAttachments: attachments.length,
+      imageCount: images.length,
+      nonImageCount: nonImages.length,
+      mimeTypes: attachments.map((attachment) => attachment.mimeType),
+      fileSizes: attachments.map((attachment) => attachment.sizeBytes),
+      promptMode,
+      toolCalls,
+      auxLlmCalls,
+      sdkCostUsd: runtimeResult.cost.totalUsd,
+    },
+  };
+}
+
 export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> {
+  if (params.agentRuntime === "aisdk") {
+    return runAgentWithAiSdk(params);
+  }
+
+  return runAgentWithClaudeSdk(params);
+}
+
+async function runAgentWithClaudeSdk(params: RunAgentParams): Promise<RunAgentResult> {
   const { userMessage, workspaceDir, userName, logger } = params;
   const isFresh = params.sessionMode === "fresh";
   const shouldPersistSession = params.persistSession ?? !isFresh;
