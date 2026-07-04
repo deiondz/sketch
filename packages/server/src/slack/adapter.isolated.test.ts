@@ -294,7 +294,7 @@ vi.mock("../agent/workspace", () => ({
 vi.mock("../agent/sessions", () => ({
   getSessionId: vi.fn().mockResolvedValue(undefined),
   saveSessionId: vi.fn().mockResolvedValue(undefined),
-  deleteSessionId: vi.fn().mockResolvedValue(undefined),
+  resetRuntimeSessions: vi.fn().mockResolvedValue(undefined),
 }));
 
 // Stub slack API for validateSlackTokens
@@ -633,7 +633,7 @@ describe("slack/adapter", () => {
       await dm({ text: " /new", userId: "S1", channelId: "D1", ts: "1", type: "dm" });
       await flush();
 
-      expect(sessions.deleteSessionId).toHaveBeenCalledWith(deps.db, "u1");
+      expect(sessions.resetRuntimeSessions).toHaveBeenCalledWith(deps.db, "u1");
       expect(deps.repos.conversations.advanceWatermarkToCurrentMax).toHaveBeenCalledWith(1);
       expect(deps.runAgent).not.toHaveBeenCalled();
       expect(mockBotInstance.postMessage).toHaveBeenCalledWith(
@@ -1151,7 +1151,7 @@ describe("slack/adapter", () => {
       });
       await flush();
 
-      expect(sessions.deleteSessionId).toHaveBeenCalledWith(deps.db, "channel-C1", "0.9");
+      expect(sessions.resetRuntimeSessions).toHaveBeenCalledWith(deps.db, "channel-C1", "0.9");
       expect(deps.repos.conversations.advanceCursorToCurrentMax).toHaveBeenCalledWith(
         expect.objectContaining({
           conversationId: 1,
@@ -1321,7 +1321,7 @@ describe("slack/adapter", () => {
       });
       await flush();
 
-      expect(sessions.deleteSessionId).toHaveBeenCalledWith(deps.db, "agent-agent-1/channel-C1", "0.9");
+      expect(sessions.resetRuntimeSessions).toHaveBeenCalledWith(deps.db, "agent-agent-1/channel-C1", "0.9");
       expect(deps.runAgent).not.toHaveBeenCalled();
     });
 

@@ -11,21 +11,33 @@
  * UNIQUE(workspace_key, thread_key) constraint works identically in SQLite and Postgres.
  */
 import type { Kysely } from "kysely";
+import { createAgentMessagesRepository } from "../db/repositories/agent-messages";
 import type { DB } from "../db/schema";
+import type { AgentRuntimeKind } from "./runtime/contracts";
 
 const SDK_RUNTIME = "sdk";
+const AI_SDK_RUNTIME = "aisdk";
 
 export async function getSessionId(
   db: Kysely<DB>,
   workspaceKey: string,
   threadKey?: string,
 ): Promise<string | undefined> {
+  return getSessionIdForRuntime(db, workspaceKey, threadKey, SDK_RUNTIME);
+}
+
+export async function getSessionIdForRuntime(
+  db: Kysely<DB>,
+  workspaceKey: string,
+  threadKey: string | undefined,
+  runtime: AgentRuntimeKind,
+): Promise<string | undefined> {
   const row = await db
     .selectFrom("chat_sessions")
     .select("session_id")
     .where("workspace_key", "=", workspaceKey)
     .where("thread_key", "=", threadKey ?? "")
-    .where("runtime", "=", SDK_RUNTIME)
+    .where("runtime", "=", runtime)
     .executeTakeFirst();
   return row?.session_id;
 }
@@ -36,9 +48,19 @@ export async function saveSessionId(
   sessionId: string,
   threadKey?: string,
 ): Promise<void> {
+  await saveSessionIdForRuntime(db, workspaceKey, sessionId, threadKey, SDK_RUNTIME);
+}
+
+export async function saveSessionIdForRuntime(
+  db: Kysely<DB>,
+  workspaceKey: string,
+  sessionId: string,
+  threadKey: string | undefined,
+  runtime: AgentRuntimeKind,
+): Promise<void> {
   await db
     .insertInto("chat_sessions")
-    .values({ workspace_key: workspaceKey, thread_key: threadKey ?? "", runtime: SDK_RUNTIME, session_id: sessionId })
+    .values({ workspace_key: workspaceKey, thread_key: threadKey ?? "", runtime, session_id: sessionId })
     .onConflict((oc) =>
       oc.columns(["workspace_key", "thread_key", "runtime"]).doUpdateSet({
         session_id: sessionId,
@@ -53,5 +75,30 @@ export async function deleteSessionId(db: Kysely<DB>, workspaceKey: string, thre
     .where("workspace_key", "=", workspaceKey)
     .where("thread_key", "=", threadKey ?? "")
     .where("runtime", "=", SDK_RUNTIME)
+    .execute();
+}
+
+export async function resetRuntimeSessions(db: Kysely<DB>, workspaceKey: string, threadKey?: string): Promise<void> {
+  const rows = await db
+    .selectFrom("chat_sessions")
+    .select(["session_id", "runtime"])
+    .where("workspace_key", "=", workspaceKey)
+    .where("thread_key", "=", threadKey ?? "")
+    .execute();
+
+  const aiSdkSessionIds = rows
+    .filter((row) => row.runtime === AI_SDK_RUNTIME)
+    .map((row) => row.session_id)
+    .filter((sessionId): sessionId is string => Boolean(sessionId));
+  const messages = createAgentMessagesRepository(db);
+
+  for (const sessionId of aiSdkSessionIds) {
+    await messages.deleteBySession(sessionId);
+  }
+
+  await db
+    .deleteFrom("chat_sessions")
+    .where("workspace_key", "=", workspaceKey)
+    .where("thread_key", "=", threadKey ?? "")
     .execute();
 }

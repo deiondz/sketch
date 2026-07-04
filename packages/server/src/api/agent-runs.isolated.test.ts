@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunAgentParams } from "../agent/runner";
 import { signJwt } from "../auth/jwt";
 import { hashPassword } from "../auth/password";
+import { createAgentMessagesRepository } from "../db/repositories/agent-messages";
 import { createSettingsRepository } from "../db/repositories/settings";
 import { createUserRepository } from "../db/repositories/users";
 import type { DB } from "../db/schema";
@@ -715,6 +716,10 @@ describe("agent invoke API", () => {
 
   it("allows API-key callers to read session transcript messages by sessionId", async () => {
     await seedTenant(db);
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-U1", thread_key: "", runtime: "sdk", session_id: "sess-1" })
+      .execute();
     const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
       logger: createTestLogger(),
     });
@@ -725,9 +730,44 @@ describe("agent invoke API", () => {
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({
       ok: true,
+      version: 1,
+      runtime: "sdk",
       sessionId: "sess-1",
       messages: [{ type: "assistant", uuid: "msg-1", session_id: "sess-1", message: {} }],
     });
+  });
+
+  it("reads AI SDK transcript messages from agent_messages", async () => {
+    await seedTenant(db);
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-U1", thread_key: "", runtime: "aisdk", session_id: "sess-ai" })
+      .execute();
+    await createAgentMessagesRepository(db).appendBatch([
+      { sessionId: "sess-ai", seq: 1, role: "user", content: { role: "user", content: "hello" } },
+      { sessionId: "sess-ai", seq: 2, role: "assistant", content: { role: "assistant", content: "hi" } },
+    ]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+    });
+
+    const res = await app.request("/api/agent-sessions/sess-ai/messages", {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({
+      ok: true,
+      version: 1,
+      runtime: "aisdk",
+      sessionId: "sess-ai",
+      messages: [
+        { seq: 1, role: "user", content: { role: "user", content: "hello" } },
+        { seq: 2, role: "assistant", content: { role: "assistant", content: "hi" } },
+      ],
+    });
+    expect(body.messages[0].createdAt).toEqual(expect.any(String));
   });
 
   it("rejects transcript requests authenticated only by a local session cookie", async () => {
