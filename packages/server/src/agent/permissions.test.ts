@@ -603,10 +603,10 @@ describe("createCanUseTool", () => {
       expect(result.behavior).toBe("allow");
     });
 
-    it("allows brokered Canvas CLI commands with slashes in JSON values", async () => {
+    it("allows genuine Canvas CLI commands with shell metacharacters in JSON values", async () => {
       const result = await canUseTool("Bash", {
         command:
-          '$CANVAS_CLI direct-execute-action --component-key clickup-create-task --configured-props \'{"name":"Script / Quote | Parent","description":"A/B test"}\' --output json',
+          'CANVAS_LOG=debug "$CANVAS_CLI" direct-execute-action --component-key clickup-create-task --configured-props \'{"name":"Script / Quote | Parent","description":"quoted \\"value\\"; A/B test","path":"/etc/passwd"}\' --output json',
       });
       expect(result.behavior).toBe("allow");
     });
@@ -618,6 +618,15 @@ describe("createCanUseTool", () => {
       });
       expect(result.behavior).toBe("allow");
     });
+
+    it.each(["echo CANVAS_CLI; cat /etc/passwd", 'CANVAS_NOTE="$CANVAS_CLI" echo CANVAS_CLI; cat /etc/passwd'])(
+      "denies commands that only mention Canvas CLI after the first executable: %s",
+      async (command) => {
+        const result = await canUseTool("Bash", { command });
+        expectDeny(result);
+        expect(result.message).toContain("must operate within your workspace");
+      },
+    );
   });
 
   describe("edge cases", () => {

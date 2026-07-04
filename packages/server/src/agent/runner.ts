@@ -699,6 +699,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const { userMessage, workspaceDir, userName, logger } = params;
   const isFresh = params.sessionMode === "fresh";
   const shouldPersistSession = params.persistSession ?? !isFresh;
+  const persistTranscript = shouldPersistSession || Boolean(params.resumeSessionId);
   const absWorkspace = resolve(workspaceDir);
   let sessionId = params.resumeSessionId;
   let usedExistingSession = sessionId !== undefined;
@@ -712,7 +713,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     sessionId = createAgentRuntimeSessionId();
   }
 
-  if (shouldPersistSession) {
+  if (persistTranscript) {
     await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
   }
 
@@ -833,7 +834,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const currentUserMessage = { role: "user" as const, content: promptContent };
   const compactionProvider =
     params.agentRuntimeExtensions?.compaction ??
-    (shouldPersistSession
+    (persistTranscript
       ? createDefaultAgentRuntimeCompactionProvider({
           provider,
           sessionStore,
@@ -879,7 +880,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         systemPrompt: systemAppend,
         tools,
         maxTurns: params.maxTurns ?? 100,
-        persistSession: shouldPersistSession,
+        persistSession: persistTranscript,
         sessionId,
         sessionStore,
         compaction: compactionProvider,

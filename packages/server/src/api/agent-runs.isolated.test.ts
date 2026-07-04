@@ -737,6 +737,62 @@ describe("agent invoke API", () => {
     });
   });
 
+  it("falls back to Claude Agent SDK for session ids missing from chat_sessions", async () => {
+    await seedTenant(db);
+    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "assistant",
+        uuid: "msg-external",
+        session_id: "external-session-1",
+        parent_tool_use_id: null,
+        message: {},
+      },
+    ]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+    });
+
+    const res = await app.request("/api/agent-sessions/external-session-1/messages", {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      ok: true,
+      version: 1,
+      runtime: "sdk",
+      sessionId: "external-session-1",
+      messages: [
+        {
+          type: "assistant",
+          uuid: "msg-external",
+          session_id: "external-session-1",
+          parent_tool_use_id: null,
+          message: {},
+        },
+      ],
+    });
+  });
+
+  it("returns not found when neither chat_sessions nor Claude Agent SDK can resolve a session id", async () => {
+    await seedTenant(db);
+    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+    });
+
+    const res = await app.request("/api/agent-sessions/missing-session/messages", {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(res.status).toBe(404);
+    await expect(res.json()).resolves.toEqual({
+      error: { code: "SESSION_NOT_FOUND", message: "Session not found" },
+    });
+  });
+
   it("reads AI SDK transcript messages from agent_messages", async () => {
     await seedTenant(db);
     await db

@@ -44,6 +44,27 @@ function textModel(text = "done"): MockLanguageModelV4 {
   });
 }
 
+function textSequenceModel(texts: readonly string[]): MockLanguageModelV4 {
+  return new MockLanguageModelV4({
+    provider: "mock-anthropic",
+    modelId: "claude-sonnet-4-6",
+    doStream: texts.map((text, index) => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: "text-start", id: `text-${index + 1}` },
+          { type: "text-delta", id: `text-${index + 1}`, delta: text },
+          { type: "text-end", id: `text-${index + 1}` },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: undefined },
+            usage: usage(10, 2),
+          },
+        ],
+      }),
+    })),
+  });
+}
+
 function readThenTextModel(filePath: string, text = "done"): MockLanguageModelV4 {
   return new MockLanguageModelV4({
     provider: "mock-anthropic",
@@ -237,21 +258,49 @@ describe("runAgent AI SDK runtime path", () => {
 
     const rows = await createAgentMessagesRepository(db).loadBySession(turn1.sessionId);
     expect(rows.map((row) => row.role)).toEqual(["user", "assistant", "tool", "assistant", "user", "assistant"]);
+    await expect(
+      db
+        .selectFrom("chat_sessions")
+        .select(["workspace_key", "thread_key", "runtime", "session_id"])
+        .where("workspace_key", "=", "user-U1")
+        .where("thread_key", "=", "")
+        .where("runtime", "=", "aisdk")
+        .executeTakeFirst(),
+    ).resolves.toEqual({
+      workspace_key: "user-U1",
+      thread_key: "",
+      runtime: "aisdk",
+      session_id: turn1.sessionId,
+    });
     expect(model.doStreamCalls.at(-1)?.prompt.length).toBeGreaterThan(2);
   });
 
-  it("upserts explicit AI SDK resume session ids so transcript lookup can find them", async () => {
+  it("persists and resumes explicit AI SDK session ids when persistSession is false", async () => {
     const explicitSessionId = "agent-runtime-explicit-resume";
+    const model = textSequenceModel(["first explicit session", "second explicit session"]);
     const settings = createSettingsRepository(db);
     await settings.create();
     await settings.update({ onboardingCompletedAt: new Date().toISOString(), sketchApiKey: API_KEY });
 
-    await runAgent(
-      makeRunParams(textModel("resumed explicit session"), {
+    const turn1 = await runAgent(
+      makeRunParams(model, {
         resumeSessionId: explicitSessionId,
+        persistSession: false,
         threadTs: "thread-1",
       }),
     );
+    const turn2 = await runAgent(
+      makeRunParams(model, {
+        resumeSessionId: explicitSessionId,
+        persistSession: false,
+        threadTs: "thread-1",
+      }),
+    );
+
+    expect(turn1.sessionId).toBe(explicitSessionId);
+    expect(turn2.sessionId).toBe(explicitSessionId);
+    expect(turn2.rawUsage.isResumedSession).toBe(true);
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("first explicit session");
 
     const session = await db
       .selectFrom("chat_sessions")
@@ -264,6 +313,8 @@ describe("runAgent AI SDK runtime path", () => {
       runtime: "aisdk",
       session_id: explicitSessionId,
     });
+    const rows = await createAgentMessagesRepository(db).loadBySession(explicitSessionId);
+    expect(rows.map((row) => row.role)).toEqual(["user", "assistant", "user", "assistant"]);
 
     const app = createApp(db, createTestConfig({ DATA_DIR: workspace }), { logger: createTestLogger() });
     const res = await app.request(`/api/agent-sessions/${explicitSessionId}/messages`, {
@@ -281,10 +332,34 @@ describe("runAgent AI SDK runtime path", () => {
         {
           seq: 2,
           role: "assistant",
-          content: { role: "assistant", content: [{ type: "text", text: "resumed explicit session" }] },
+          content: { role: "assistant", content: [{ type: "text", text: "first explicit session" }] },
+        },
+        { seq: 3, role: "user", content: { role: "user", content: "hello" } },
+        {
+          seq: 4,
+          role: "assistant",
+          content: { role: "assistant", content: [{ type: "text", text: "second explicit session" }] },
         },
       ],
     });
+  });
+
+  it("does not persist fresh AI SDK runs when persistSession is false", async () => {
+    const result = await runAgent(
+      makeRunParams(textModel("fresh transient session"), {
+        sessionMode: "fresh",
+        persistSession: false,
+      }),
+    );
+
+    await expect(createAgentMessagesRepository(db).loadBySession(result.sessionId)).resolves.toEqual([]);
+    await expect(
+      db
+        .selectFrom("chat_sessions")
+        .select(["workspace_key", "thread_key", "runtime", "session_id"])
+        .where("session_id", "=", result.sessionId)
+        .executeTakeFirst(),
+    ).resolves.toBeUndefined();
   });
 
   it("exposes default workspace tools when agentAllowedTools is null", async () => {

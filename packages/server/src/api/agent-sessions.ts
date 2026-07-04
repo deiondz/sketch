@@ -11,6 +11,17 @@ function notFound(code: string, message: string) {
   return { error: { code, message } };
 }
 
+async function loadSdkSessionMessages(sessionId: string): Promise<unknown[] | null> {
+  try {
+    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
+    const messages = await getSessionMessages(sessionId);
+    if (!messages || (Array.isArray(messages) && messages.length === 0)) return null;
+    return messages as unknown[];
+  } catch {
+    return null;
+  }
+}
+
 export function agentSessionRoutes(db: Kysely<DB>) {
   const routes = new Hono();
 
@@ -25,11 +36,8 @@ export function agentSessionRoutes(db: Kysely<DB>) {
       .select(["runtime", "session_id"])
       .where("session_id", "=", sessionId)
       .executeTakeFirst();
-    if (!session) {
-      return c.json(notFound("SESSION_NOT_FOUND", "Session not found"), 404);
-    }
 
-    if (session.runtime === "aisdk") {
+    if (session?.runtime === "aisdk") {
       const messages = await createAgentMessagesRepository(db).loadBySession(sessionId);
       return c.json({
         ok: true,
@@ -45,8 +53,11 @@ export function agentSessionRoutes(db: Kysely<DB>) {
       });
     }
 
-    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
-    const messages = await getSessionMessages(sessionId);
+    const messages = await loadSdkSessionMessages(sessionId);
+    if (!messages) {
+      return c.json(notFound("SESSION_NOT_FOUND", "Session not found"), 404);
+    }
+
     return c.json({ ok: true, version: 1, runtime: "sdk", sessionId, messages });
   });
 

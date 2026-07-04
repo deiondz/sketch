@@ -232,13 +232,30 @@ describe("agent runtime path guard", () => {
     });
   });
 
-  it("keeps the Canvas CLI carveout outside the generic absolute-path scan", async () => {
+  it("keeps genuine Canvas CLI invocations outside the generic absolute-path scan", async () => {
     await expect(
       scanRuntimeBashCommand({
-        command: '$CANVAS_CLI direct-execute-action --configured-props \'{"path":"/etc/passwd"}\'',
+        command:
+          'CANVAS_LOG=debug "$CANVAS_CLI" direct-execute-action --configured-props \'{"text":"quoted \\"value\\"; pipe | ok","path":"/etc/passwd"}\' --output json',
         scope,
         canvasCliEnvVar: "CANVAS_CLI",
       }),
     ).resolves.toMatchObject({ behavior: "allow" });
   });
+
+  it.each(["echo CANVAS_CLI; cat /etc/passwd", 'CANVAS_NOTE="$CANVAS_CLI" echo CANVAS_CLI; cat /etc/passwd'])(
+    "scans commands that only mention Canvas CLI after the first executable: %s",
+    async (command) => {
+      await expect(
+        scanRuntimeBashCommand({
+          command,
+          scope,
+          canvasCliEnvVar: "CANVAS_CLI",
+        }),
+      ).resolves.toMatchObject({
+        behavior: "deny",
+        blockedPath: "/etc/passwd",
+      });
+    },
+  );
 });

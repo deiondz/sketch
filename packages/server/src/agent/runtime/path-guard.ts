@@ -1,5 +1,6 @@
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isCanvasCliFirstExecutableToken } from "../shell-command";
 import type {
   AgentRuntimeAllowedRoot,
   AgentRuntimeContainmentAllowReason,
@@ -366,7 +367,7 @@ export async function scanRuntimeBashCommand(params: {
     };
   }
 
-  if (params.canvasCliEnvVar && params.command.includes(params.canvasCliEnvVar)) {
+  if (params.canvasCliEnvVar && isCanvasCliFirstExecutableToken(params.command, params.canvasCliEnvVar)) {
     return { behavior: "allow" };
   }
 

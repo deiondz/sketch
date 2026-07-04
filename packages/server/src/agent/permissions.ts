@@ -13,6 +13,7 @@ import { dirname, extname, isAbsolute, join, matchesGlob, relative, resolve } fr
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
 import type { Logger } from "../logger";
+import { isCanvasCliFirstExecutableToken } from "./shell-command";
 
 export const PERMITTED_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Skill"];
 
@@ -274,10 +275,7 @@ export function createCanUseTool(
         }
       }
 
-      // Temporary broad carveout: CANVAS_CLI is a brokered launcher created by
-      // Sketch, and Canvas CLI commands commonly carry JSON/text values that
-      // trip the generic path scanner. Revisit with a structured shell parser.
-      if (command.includes("CANVAS_CLI")) {
+      if (isCanvasCliFirstExecutableToken(command)) {
         return { behavior: "allow", updatedInput: input };
       }
 
