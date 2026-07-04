@@ -42,7 +42,7 @@ function parseFrontMatterScalar(value: string): ParsedFrontMatterScalar {
       const parsed = JSON.parse(value);
       if (typeof parsed === "string") return { behavior: "valid", value: parsed };
     } catch {
-      return { behavior: "invalid", reason: "invalid_quoted_scalar" };
+      return { behavior: "valid", value: value.replace(/^"/, "").replace(/"$/, "") };
     }
 
     return { behavior: "invalid", reason: "unsupported_scalar" };
@@ -50,7 +50,7 @@ function parseFrontMatterScalar(value: string): ParsedFrontMatterScalar {
 
   if (value.startsWith("'")) {
     if (value.length >= 2 && value.endsWith("'")) return { behavior: "valid", value: value.slice(1, -1) };
-    return { behavior: "invalid", reason: "invalid_quoted_scalar" };
+    return { behavior: "valid", value: value.replace(/^'/, "").replace(/'$/, "") };
   }
 
   if (value.startsWith("[") || value.startsWith("{")) return { behavior: "invalid", reason: "unsupported_scalar" };
@@ -80,11 +80,36 @@ function parseFrontMatterBlock(raw: string): ParsedFrontMatterBlock {
     if (value === ">" || value === "|") {
       const folded = value === ">";
       const parts: string[] = [];
-      while (index + 1 < lines.length && /^\s+/.test(lines[index + 1] ?? "")) {
+      let blockIndent: number | null = null;
+      while (index + 1 < lines.length) {
+        const nextLine = lines[index + 1] ?? "";
+        if (!nextLine.trim()) {
+          index += 1;
+          parts.push("");
+          continue;
+        }
+
+        const indent = nextLine.match(/^\s*/)?.[0].length ?? 0;
+        if (indent === 0) break;
+        blockIndent ??= indent;
+        if (indent < blockIndent) break;
         index += 1;
-        parts.push((lines[index] ?? "").trim());
+        parts.push((lines[index] ?? "").slice(blockIndent).trimEnd());
       }
-      value = folded ? parts.join(" ") : parts.join("\n");
+      value = folded
+        ? parts
+            .join("\n")
+            .split(/\n{2,}/)
+            .map((paragraph) =>
+              paragraph
+                .split(/\n/)
+                .map((line) => line.trim())
+                .filter(Boolean)
+                .join(" "),
+            )
+            .filter(Boolean)
+            .join("\n\n")
+        : parts.join("\n");
     }
 
     frontMatter[key] = value;

@@ -127,7 +127,7 @@ describe("agent runtime workspace tools", () => {
     const tools = createAgentRuntimeWorkspaceTools({ scope: blockedScope });
 
     await expect(executeTool(tools, "Read", { file_path: join(workspace, "image-link") })).rejects.toThrow(
-      "visual analysis",
+      "VisualAnalysis",
     );
   });
 
@@ -143,7 +143,7 @@ describe("agent runtime workspace tools", () => {
       blockedReadPaths: [blockedPath],
     });
     const tools = createAgentRuntimeWorkspaceTools({ scope: blockedScope });
-    const readBlockedMessage = "must be handled through visual analysis, not direct file reads";
+    const readBlockedMessage = "Direct image reads are not supported";
 
     await expect(executeTool(tools, "Read", { file_path: join(workspace, "image-link") })).rejects.toThrow(
       readBlockedMessage,
@@ -157,6 +157,55 @@ describe("agent runtime workspace tools", () => {
     await expect(
       executeTool(tools, "Grep", { pattern: "needle", path: attachmentsDir, output_mode: "content" }),
     ).rejects.toThrow(readBlockedMessage);
+  });
+
+  it("blocks image-extension content reads when visual analysis should handle images", async () => {
+    const imagePath = join(workspace, "foo.png");
+    await writeFile(imagePath, "image needle");
+    const imageBlockingScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockImageReads: true,
+    });
+    const tools = createAgentRuntimeWorkspaceTools({ scope: imageBlockingScope });
+
+    await expect(executeTool(tools, "Read", { file_path: imagePath })).rejects.toThrow("VisualAnalysis");
+    await expect(
+      executeTool(tools, "Edit", { file_path: imagePath, old_string: "image", new_string: "x" }),
+    ).rejects.toThrow("VisualAnalysis");
+    await expect(
+      executeTool(tools, "Grep", { pattern: "needle", path: workspace, output_mode: "content" }),
+    ).rejects.toThrow("VisualAnalysis");
+  });
+
+  it("allows image-extension reads when visual analysis is not routing images", async () => {
+    const imagePath = join(workspace, "foo.png");
+    await writeFile(imagePath, "image-as-text");
+    const imageAllowedScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockImageReads: false,
+    });
+    const tools = createAgentRuntimeWorkspaceTools({ scope: imageAllowedScope });
+
+    await expect(executeTool(tools, "Read", { file_path: imagePath })).resolves.toMatchObject({
+      file: { content: "     1→image-as-text" },
+    });
+  });
+
+  it("does not block non-image content reads when image blocking is enabled", async () => {
+    const textPath = join(workspace, "notes.txt");
+    await writeFile(textPath, "plain text");
+    const imageBlockingScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockImageReads: true,
+    });
+    const tools = createAgentRuntimeWorkspaceTools({ scope: imageBlockingScope });
+
+    await expect(executeTool(tools, "Read", { file_path: textPath })).resolves.toMatchObject({
+      file: { content: "     1→plain text" },
+    });
   });
 
   it("denies file tools through symlink escapes", async () => {

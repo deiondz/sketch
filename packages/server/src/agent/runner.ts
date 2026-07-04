@@ -798,6 +798,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     workspaceRoot: absWorkspace,
     orgClaudeDir: params.claudeConfigDir,
     blockedReadPaths: blockedReadPaths.size > 0 ? Array.from(blockedReadPaths) : undefined,
+    blockImageReads: visualAnalysisAllowed,
   });
 
   let integrationAccess: IntegrationAccessResult = { envVars: {}, runtimePaths: [], cleanup: async () => {} };

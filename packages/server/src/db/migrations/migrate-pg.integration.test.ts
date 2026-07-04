@@ -17,6 +17,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createTestPgDb, getSharedPgDb } from "../../test-utils";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
+import * as chatSessionRuntimeMigration from "./120-chat-session-runtime";
 
 const EXPECTED_MIGRATION_COUNT = 116;
 
@@ -745,4 +746,41 @@ describe("runMigrations on Postgres — chat_sessions schema", () => {
       { runtime: "sdk", session_id: "sess-sdk" },
     ]);
   });
+});
+
+describe("runMigrations on Postgres — chat_session runtime down migration", () => {
+  it("keeps the sdk row when dual runtime rows share a workspace and thread", async () => {
+    const db = await createTestPgDb();
+    try {
+      await db
+        .insertInto("chat_sessions")
+        .values({ workspace_key: "down-workspace", thread_key: "", runtime: "sdk", session_id: "sess-sdk" })
+        .execute();
+      await db
+        .insertInto("chat_sessions")
+        .values({ workspace_key: "down-workspace", thread_key: "", runtime: "aisdk", session_id: "sess-ai" })
+        .execute();
+
+      await expect(chatSessionRuntimeMigration.down(db as Kysely<unknown>)).resolves.not.toThrow();
+
+      const rows = await sql<{ workspace_key: string; thread_key: string; session_id: string }>`
+        SELECT workspace_key, thread_key, session_id
+        FROM chat_sessions
+        WHERE workspace_key = 'down-workspace'
+        ORDER BY session_id ASC
+      `.execute(db);
+      expect(rows.rows).toEqual([{ workspace_key: "down-workspace", thread_key: "", session_id: "sess-sdk" }]);
+
+      const runtimeColumns = await sql<{ column_name: string }>`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'chat_sessions'
+          AND column_name = 'runtime'
+      `.execute(db);
+      expect(runtimeColumns.rows).toEqual([]);
+    } finally {
+      await db.destroy();
+    }
+  }, 30000);
 });

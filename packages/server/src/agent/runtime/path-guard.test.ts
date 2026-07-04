@@ -179,6 +179,23 @@ describe("agent runtime path guard", () => {
     expect(blockedScope.blockedReadPaths).toContain(guardedLink.realpath);
   });
 
+  it("blocks Bash commands that reference a blocked root file by bare filename", async () => {
+    const blockedPath = join(workspace, "image.png");
+    await writeFile(blockedPath, "image");
+    const blockedRealpath = await realpath(blockedPath);
+    const blockedScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockedReadPaths: [blockedPath],
+    });
+
+    await expect(scanRuntimeBashCommand({ command: "cat image.png", scope: blockedScope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: blockedRealpath,
+      message: expect.stringContaining("VisualAnalysis"),
+    });
+  });
+
   it("validates glob patterns without allowing parent segments or out-of-root absolute bases", async () => {
     await expect(guardRuntimeGlob({ pattern: "src/**/*.ts", scope })).resolves.toBeUndefined();
     await expect(guardRuntimeGlob({ pattern: "../*.ts", scope })).rejects.toThrow(
@@ -262,6 +279,34 @@ describe("agent runtime path guard", () => {
     ).resolves.toMatchObject({
       behavior: "allow",
     });
+  });
+
+  it("blocks Bash image reads by extension only when image blocking is enabled", async () => {
+    const imagePath = join(workspace, "chart.png");
+    await writeFile(imagePath, "image");
+    const imageBlockingScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockImageReads: true,
+    });
+    const imageAllowedScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockImageReads: false,
+    });
+
+    await expect(
+      scanRuntimeBashCommand({ command: "cat chart.png", scope: imageBlockingScope }),
+    ).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "chart.png",
+      message: expect.stringContaining("VisualAnalysis"),
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat chart.png", scope: imageAllowedScope })).resolves.toMatchObject(
+      {
+        behavior: "allow",
+      },
+    );
   });
 
   it("blocks Bash commands that reference relative paths outside allowed roots", async () => {

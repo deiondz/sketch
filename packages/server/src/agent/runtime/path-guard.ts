@@ -1,5 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
+import { isImageFilePath } from "../permissions";
 import {
   SHELL_PATH_EXPANSION_DENY_MESSAGE,
   containsShellPathExpansion,
@@ -16,6 +18,7 @@ export interface AgentRuntimePathGuardInput {
   workspaceRoot: string;
   orgClaudeDir?: string | null;
   blockedReadPaths?: readonly string[];
+  blockImageReads?: boolean;
   logger?: AgentRuntimePathGuardLogger;
 }
 
@@ -146,6 +149,7 @@ export async function createAgentRuntimeWorkspaceToolScopePolicy(
   return {
     allowedRoots: { workspaceRoot, orgClaudeDir },
     blockedReadPaths,
+    blockImageReads: input.blockImageReads ?? false,
   };
 }
 
@@ -314,6 +318,44 @@ function bashPathDenyResult(blockedPath: string): AgentRuntimeBashPathScanResult
   };
 }
 
+function visualAnalysisBashDenyResult(blockedPath: string): AgentRuntimeBashPathScanResult {
+  return {
+    behavior: "deny",
+    blockedPath,
+    message: `Use ${VISUAL_ANALYSIS_AGENT_TOOL_NAME} with this path instead of Bash: ${blockedPath}`,
+  };
+}
+
+function shellTokenReferencesPath(command: string, candidate: string): boolean {
+  const pattern = new RegExp(`(^|[^\\w./-])${escapeRegExp(candidate)}($|[^\\w./-])`);
+  return pattern.test(command);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findBlockedReadPathReference(params: {
+  command: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+}): string | null {
+  return (
+    params.scope.blockedReadPaths.find((path) => {
+      if (params.command.includes(path)) return true;
+      const fileName = basename(path);
+      return fileName.length > 0 && shellTokenReferencesPath(params.command, fileName);
+    }) ?? null
+  );
+}
+
+function isBlockedImageReadPath(params: {
+  inputPath: string;
+  targetRealpath: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+}): boolean {
+  return params.scope.blockImageReads && (isImageFilePath(params.inputPath) || isImageFilePath(params.targetRealpath));
+}
+
 async function scanRelativePathTokensWithCwd(params: {
   command: string;
   scope: AgentRuntimeWorkspaceToolScopePolicy;
@@ -355,7 +397,7 @@ async function scanRelativePathTokensWithCwd(params: {
       continue;
     }
 
-    if (shouldScanRelativePathToken(token)) {
+    if (shouldScanRelativePathToken(token) || (params.scope.blockImageReads && isImageFilePath(token))) {
       const decision = await decideRuntimePathContainment({
         path: token,
         cwd,
@@ -365,11 +407,10 @@ async function scanRelativePathTokensWithCwd(params: {
         return bashPathDenyResult(token);
       }
       if (params.scope.blockedReadPaths.includes(decision.targetRealpath)) {
-        return {
-          behavior: "deny",
-          blockedPath: token,
-          message: `Use visual analysis with this path instead of Bash: ${token}`,
-        };
+        return visualAnalysisBashDenyResult(token);
+      }
+      if (isBlockedImageReadPath({ inputPath: token, targetRealpath: decision.targetRealpath, scope: params.scope })) {
+        return visualAnalysisBashDenyResult(token);
       }
     }
 
@@ -384,13 +425,9 @@ export async function scanRuntimeBashCommand(params: {
   scope: AgentRuntimeWorkspaceToolScopePolicy;
   canvasCliEnvVar?: string;
 }): Promise<AgentRuntimeBashPathScanResult> {
-  const blockedPath = params.scope.blockedReadPaths.find((path) => params.command.includes(path));
+  const blockedPath = findBlockedReadPathReference({ command: params.command, scope: params.scope });
   if (blockedPath) {
-    return {
-      behavior: "deny",
-      blockedPath,
-      message: `Use visual analysis with this path instead of Bash: ${blockedPath}`,
-    };
+    return visualAnalysisBashDenyResult(blockedPath);
   }
 
   if (params.canvasCliEnvVar && isCanvasCliFirstExecutableToken(params.command, params.canvasCliEnvVar)) {
@@ -416,11 +453,12 @@ export async function scanRuntimeBashCommand(params: {
       };
     }
     if (params.scope.blockedReadPaths.includes(decision.targetRealpath)) {
-      return {
-        behavior: "deny",
-        blockedPath: absolutePath,
-        message: `Use visual analysis with this path instead of Bash: ${absolutePath}`,
-      };
+      return visualAnalysisBashDenyResult(absolutePath);
+    }
+    if (
+      isBlockedImageReadPath({ inputPath: absolutePath, targetRealpath: decision.targetRealpath, scope: params.scope })
+    ) {
+      return visualAnalysisBashDenyResult(absolutePath);
     }
   }
 

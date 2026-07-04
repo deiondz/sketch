@@ -60,6 +60,35 @@ describe("agent runtime pricing", () => {
     expect(cost.totalUsd).toBeCloseTo(5.1375);
   });
 
+  it("prices cached turns without charging cached tokens again as full input", () => {
+    const cost = computeRuntimeCost({
+      provider: "bedrock",
+      costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+      usage: {
+        byModel: {
+          "us.anthropic.claude-sonnet-4-6": {
+            inputTokens: 3,
+            outputTokens: 4,
+            cacheReadTokens: 13223,
+            cacheWriteTokens: 12,
+          },
+        },
+        totalInputTokens: 3,
+        totalOutputTokens: 4,
+        totalCacheReadTokens: 13223,
+        totalCacheWriteTokens: 12,
+      },
+    });
+
+    expect(cost.byModel["us.anthropic.claude-sonnet-4-6"]).toMatchObject({
+      inputUsd: (3 * 3) / 1_000_000,
+      outputUsd: (4 * 15) / 1_000_000,
+      cacheReadUsd: (13223 * 0.3) / 1_000_000,
+      cacheWriteUsd: (12 * 3.75) / 1_000_000,
+    });
+    expect(cost.totalUsd).toBeCloseTo((3 * 3 + 4 * 15 + 13223 * 0.3 + 12 * 3.75) / 1_000_000);
+  });
+
   it("falls back to zero cost for unknown OpenRouter model ids", () => {
     const cost = computeRuntimeCost({
       provider: "openrouter",

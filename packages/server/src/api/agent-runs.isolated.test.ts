@@ -737,6 +737,58 @@ describe("agent invoke API", () => {
     });
   });
 
+  it("returns an empty message list for an existing SDK session with no replayable messages", async () => {
+    await seedTenant(db);
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-U1", thread_key: "", runtime: "sdk", session_id: "sess-empty" })
+      .execute();
+    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+    });
+
+    const res = await app.request("/api/agent-sessions/sess-empty/messages", {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      ok: true,
+      version: 1,
+      runtime: "sdk",
+      sessionId: "sess-empty",
+      messages: [],
+    });
+  });
+
+  it("logs SDK transcript read failures and returns a retryable server error", async () => {
+    await seedTenant(db);
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-U1", thread_key: "", runtime: "sdk", session_id: "sess-fails" })
+      .execute();
+    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
+    vi.mocked(getSessionMessages).mockRejectedValueOnce(new Error("disk read failed"));
+    const logger = createTestLogger();
+    const warnSpy = vi.spyOn(logger, "warn");
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), { logger });
+
+    const res = await app.request("/api/agent-sessions/sess-fails/messages", {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(res.status).toBe(500);
+    await expect(res.json()).resolves.toEqual({
+      error: { code: "SESSION_READ_FAILED", message: "Failed to read session messages" },
+    });
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error), sessionId: "sess-fails", runtime: "sdk" }),
+      "Failed to read Claude SDK session transcript",
+    );
+  });
+
   it("falls back to Claude Agent SDK for session ids missing from chat_sessions", async () => {
     await seedTenant(db);
     const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");

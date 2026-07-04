@@ -105,7 +105,7 @@ describe("agent runtime core", () => {
     expect(result.stopReason).toBe("end_turn");
     expect(result.num_turns).toBe(2);
     expect(result.usage).toMatchObject({
-      totalInputTokens: 30,
+      totalInputTokens: 23,
       totalOutputTokens: 7,
       totalCacheReadTokens: 3,
       totalCacheWriteTokens: 4,

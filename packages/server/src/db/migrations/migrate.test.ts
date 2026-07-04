@@ -11,6 +11,7 @@ import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
+import * as chatSessionRuntimeMigration from "./120-chat-session-runtime";
 
 const EXPECTED_MIGRATION_COUNT = 116;
 
@@ -541,6 +542,33 @@ describe("runMigrations — full sequence", () => {
       { runtime: "aisdk", session_id: "sess-ai" },
       { runtime: "sdk", session_id: "sess-sdk" },
     ]);
+  });
+
+  it("120 down keeps the sdk chat_session row when dual runtime rows share a workspace and thread", async () => {
+    await runMigrations(db, { quiet: true });
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "down-workspace", thread_key: "", runtime: "sdk", session_id: "sess-sdk" })
+      .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "down-workspace", thread_key: "", runtime: "aisdk", session_id: "sess-ai" })
+      .execute();
+
+    await expect(chatSessionRuntimeMigration.down(db as Kysely<unknown>)).resolves.not.toThrow();
+
+    const rows = await sql<{ workspace_key: string; thread_key: string; session_id: string }>`
+      SELECT workspace_key, thread_key, session_id
+      FROM chat_sessions
+      WHERE workspace_key = 'down-workspace'
+      ORDER BY session_id ASC
+    `.execute(db);
+    expect(rows.rows).toEqual([{ workspace_key: "down-workspace", thread_key: "", session_id: "sess-sdk" }]);
+
+    const runtimeColumns = await sql<{ name: string }>`
+      PRAGMA table_info(chat_sessions)
+    `.execute(db);
+    expect(runtimeColumns.rows.map((row) => row.name)).not.toContain("runtime");
   });
 
   it("running migrations twice is idempotent (only applies each migration once)", async () => {

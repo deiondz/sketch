@@ -15,10 +15,18 @@ import type {
   GrepInput,
   GrepOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
+import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
 import { type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
+import { isImageFilePath } from "../permissions";
 import type { AgentRuntimeWorkspaceToolName, AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
-import { absoluteGlobBase, guardRuntimeGlob, guardRuntimePath, scanRuntimeBashCommand } from "./path-guard";
+import {
+  type AgentRuntimeGuardedPath,
+  absoluteGlobBase,
+  guardRuntimeGlob,
+  guardRuntimePath,
+  scanRuntimeBashCommand,
+} from "./path-guard";
 
 export interface AgentRuntimeWorkspaceToolDeps {
   scope: AgentRuntimeWorkspaceToolScopePolicy;
@@ -62,9 +70,15 @@ function enabledToolNames(input?: readonly AgentRuntimeWorkspaceToolName[]): Set
   return new Set(input ?? DEFAULT_TOOL_NAMES);
 }
 
-function assertReadAllowed(path: string, scope: AgentRuntimeWorkspaceToolScopePolicy): void {
-  if (scope.blockedReadPaths.includes(path)) {
-    throw new Error(`Access denied: ${path} must be handled through visual analysis, not direct file reads`);
+function assertReadAllowed(path: AgentRuntimeGuardedPath, scope: AgentRuntimeWorkspaceToolScopePolicy): void {
+  if (
+    scope.blockedReadPaths.includes(path.realpath) ||
+    (scope.blockImageReads &&
+      (isImageFilePath(path.inputPath) || isImageFilePath(path.absolutePath) || isImageFilePath(path.realpath)))
+  ) {
+    throw new Error(
+      `Direct image reads are not supported for this model. Use ${VISUAL_ANALYSIS_AGENT_TOOL_NAME} with this exact path instead: ${path.absolutePath}. Do not use Read, Bash, cat, base64, or conversion workarounds for this image.`,
+    );
   }
 }
 
@@ -164,7 +178,7 @@ async function executeRead(params: {
   scope: AgentRuntimeWorkspaceToolScopePolicy;
 }): Promise<FileReadOutput> {
   const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
-  assertReadAllowed(guarded.realpath, params.scope);
+  assertReadAllowed(guarded, params.scope);
   const content = await readFile(guarded.realpath, "utf8");
   const lines = content.split(/\r?\n/);
   const startLine = params.offset ?? 1;
@@ -206,7 +220,7 @@ async function executeEdit(
   }
 
   const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
-  assertReadAllowed(guarded.realpath, params.scope);
+  assertReadAllowed(guarded, params.scope);
   const current = await readFile(guarded.realpath, "utf8");
   const occurrences = current.split(params.old_string).length - 1;
   if (occurrences === 0) throw new Error(`Edit failed: old_string not found in ${guarded.realpath}`);
@@ -234,7 +248,7 @@ async function executeWrite(
   params: FileWriteInput & { scope: AgentRuntimeWorkspaceToolScopePolicy },
 ): Promise<FileWriteOutput> {
   const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
-  assertReadAllowed(guarded.realpath, params.scope);
+  assertReadAllowed(guarded, params.scope);
   const originalFile = await readFile(guarded.realpath, "utf8").catch((error: unknown) => {
     const code =
       error && typeof error === "object" && "code" in error ? (error as NodeJS.ErrnoException).code : undefined;
@@ -332,7 +346,7 @@ async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToo
     } catch {
       continue;
     }
-    assertReadAllowed(guardedFile.realpath, params.scope);
+    assertReadAllowed(guardedFile, params.scope);
     try {
       content = await readFile(guardedFile.realpath, "utf8");
     } catch {

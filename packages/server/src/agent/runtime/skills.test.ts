@@ -110,7 +110,7 @@ describe("agent runtime skills", () => {
 
   it("skips invalid skills and continues discovering valid skills", async () => {
     const logger = { debug: vi.fn(), warn: vi.fn() };
-    await writeSkill(orgSkillsDir, "bad", '---\ndescription: "Broken\n---\nBad body');
+    await writeSkill(orgSkillsDir, "bad", "---\ndescription: [Broken]\n---\nBad body");
     await writeSkill(orgSkillsDir, "bad name", "---\ndescription: Bad name\n---\nBad name body");
     await writeSkill(orgSkillsDir, "good", "---\ndescription: Good skill\n---\nGood body");
 
@@ -133,6 +133,46 @@ describe("agent runtime skills", () => {
       }),
       "Skipping invalid agent runtime skill",
     );
+  });
+
+  it("registers a skill with a multi-paragraph folded block scalar description", async () => {
+    await writeSkill(
+      orgSkillsDir,
+      "research",
+      [
+        "---",
+        "description: >",
+        "  First paragraph explains when to use the skill.",
+        "",
+        "  Second paragraph adds more routing detail.",
+        "---",
+        "Research body",
+      ].join("\n"),
+    );
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir });
+
+    expect(discovery.skills).toMatchObject([
+      {
+        name: "research",
+        description: "First paragraph explains when to use the skill.\n\nSecond paragraph adds more routing detail.",
+      },
+    ]);
+  });
+
+  it("registers a skill with a malformed quoted scalar as a best-effort string", async () => {
+    await writeSkill(orgSkillsDir, "quoted", '---\nname: "unterminated\ndescription: Still valid\n---\nBody');
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir });
+
+    expect(discovery.skills).toMatchObject([
+      {
+        name: "quoted",
+        displayName: "unterminated",
+        description: "Still valid",
+        frontMatter: { name: "unterminated" },
+      },
+    ]);
   });
 
   it("discovers org-only skills", async () => {

@@ -31,7 +31,7 @@ export interface CanUseToolOptions {
   blockImageReads?: boolean;
 }
 
-const IMAGE_FILE_EXTENSIONS = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
+export const IMAGE_FILE_EXTENSIONS = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
 
 /**
  * Returns true when filePath is exactly dir or a child of dir.
@@ -137,7 +137,7 @@ function absoluteGlobBase(pattern: string): string {
   return baseSegments.length === 1 ? "/" : baseSegments.join("/");
 }
 
-function isImageFilePath(filePath: string): boolean {
+export function isImageFilePath(filePath: string): boolean {
   return IMAGE_FILE_EXTENSIONS.has(extname(filePath).toLowerCase());
 }
 

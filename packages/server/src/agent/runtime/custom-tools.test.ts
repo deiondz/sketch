@@ -102,6 +102,28 @@ describe("AI SDK custom Sketch tool provider", () => {
     expect(effects.uploadCollector.drain()).toEqual([filePath]);
   });
 
+  it("maps MCP image content to the AI SDK file envelope used by @ai-sdk/mcp", async () => {
+    const effects = createAgentRuntimeCustomToolEffects();
+    const provider = createDefaultAgentRuntimeCustomToolProvider({
+      effects,
+      transcriptionEnabled: false,
+      visionAnalysisEnabled: false,
+      visionConfig: null,
+    });
+    const tools = await provider.createTools(params());
+
+    const modelOutput = await (tools.mcp__sketch__SendFileToChat as SmokeTool).toModelOutput?.({
+      toolCallId: "tool-image",
+      input: {},
+      output: { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] },
+    });
+
+    expect(modelOutput).toEqual({
+      type: "content",
+      value: [{ type: "file", mediaType: "image/png", data: { type: "data", data: "iVBORw0KGgo=" } }],
+    });
+  });
+
   it("parses and invokes every custom Sketch tool wrapper", async () => {
     const filePath = join(workspace, "report.txt");
     await writeFile(filePath, "done");

@@ -967,7 +967,7 @@ describe("runAgent AI SDK runtime path", () => {
 
     expect(calledToolNames(model)).toEqual(["Read", "mcp__sketch__VisualAnalysis"]);
     expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).toContain("mcp__sketch__VisualAnalysis");
-    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("visual analysis");
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("mcp__sketch__VisualAnalysis");
     expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).not.toContain("image-as-text");
     expect(result.trace.finalText).toBe("blocked image read");
   });

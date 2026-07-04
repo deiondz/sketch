@@ -5,46 +5,66 @@ function numberFrom(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+function optionalNumberFrom(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 function nestedNumber(value: unknown, path: readonly string[]): number {
+  return optionalNestedNumber(value, path) ?? 0;
+}
+
+function optionalNestedNumber(value: unknown, path: readonly string[]): number | null {
   let current = value;
   for (const key of path) {
-    if (!current || typeof current !== "object") return 0;
+    if (!current || typeof current !== "object") return null;
     current = (current as Record<string, unknown>)[key];
   }
-  return numberFrom(current);
+  return optionalNumberFrom(current);
+}
+
+function firstNumber(values: readonly (number | null)[]): number {
+  return values.find((value) => value !== null) ?? 0;
 }
 
 export function extractRuntimeModelUsage(usage: unknown): AgentRuntimeModelUsage {
+  const rawInputTokens = firstNumber([
+    optionalNumberFrom((usage as LanguageModelUsage | undefined)?.inputTokens),
+    optionalNestedNumber(usage, ["inputTokens", "total"]),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.promptTokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.prompt_tokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.input_tokens),
+  ]);
+  const cacheReadTokens = firstNumber([
+    optionalNestedNumber(usage, ["inputTokenDetails", "cacheReadTokens"]),
+    optionalNestedNumber(usage, ["inputTokenDetails", "cachedTokens"]),
+    optionalNestedNumber(usage, ["inputTokens", "cacheRead"]),
+    optionalNestedNumber(usage, ["promptTokensDetails", "cachedTokens"]),
+    optionalNestedNumber(usage, ["prompt_tokens_details", "cached_tokens"]),
+    optionalNestedNumber(usage, ["input_tokens_details", "cached_tokens"]),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cachedInputTokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cacheReadInputTokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cache_read_input_tokens),
+  ]);
+  const cacheWriteTokens = firstNumber([
+    optionalNestedNumber(usage, ["inputTokenDetails", "cacheWriteTokens"]),
+    optionalNestedNumber(usage, ["inputTokens", "cacheWrite"]),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cacheCreationInputTokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cacheWriteInputTokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cache_creation_input_tokens),
+    optionalNumberFrom((usage as Record<string, unknown> | undefined)?.cache_write_input_tokens),
+  ]);
+  const noCacheTokens = optionalNestedNumber(usage, ["inputTokenDetails", "noCacheTokens"]);
+
   return {
-    inputTokens:
-      numberFrom((usage as LanguageModelUsage | undefined)?.inputTokens) ||
-      nestedNumber(usage, ["inputTokens", "total"]) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.promptTokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.prompt_tokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.input_tokens),
+    inputTokens: noCacheTokens ?? Math.max(0, rawInputTokens - cacheReadTokens - cacheWriteTokens),
     outputTokens:
       numberFrom((usage as LanguageModelUsage | undefined)?.outputTokens) ||
       nestedNumber(usage, ["outputTokens", "total"]) ||
       numberFrom((usage as Record<string, unknown> | undefined)?.completionTokens) ||
       numberFrom((usage as Record<string, unknown> | undefined)?.completion_tokens) ||
       numberFrom((usage as Record<string, unknown> | undefined)?.output_tokens),
-    cacheReadTokens:
-      nestedNumber(usage, ["inputTokenDetails", "cacheReadTokens"]) ||
-      nestedNumber(usage, ["inputTokenDetails", "cachedTokens"]) ||
-      nestedNumber(usage, ["inputTokens", "cacheRead"]) ||
-      nestedNumber(usage, ["promptTokensDetails", "cachedTokens"]) ||
-      nestedNumber(usage, ["prompt_tokens_details", "cached_tokens"]) ||
-      nestedNumber(usage, ["input_tokens_details", "cached_tokens"]) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cachedInputTokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cacheReadInputTokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cache_read_input_tokens),
-    cacheWriteTokens:
-      nestedNumber(usage, ["inputTokenDetails", "cacheWriteTokens"]) ||
-      nestedNumber(usage, ["inputTokens", "cacheWrite"]) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cacheCreationInputTokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cacheWriteInputTokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cache_creation_input_tokens) ||
-      numberFrom((usage as Record<string, unknown> | undefined)?.cache_write_input_tokens),
+    cacheReadTokens,
+    cacheWriteTokens,
   };
 }
 

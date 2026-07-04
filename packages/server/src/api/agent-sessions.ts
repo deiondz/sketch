@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { Kysely } from "kysely";
+import type { Logger } from "pino";
 import { createAgentMessagesRepository } from "../db/repositories/agent-messages";
 import type { DB } from "../db/schema";
 
@@ -11,18 +12,13 @@ function notFound(code: string, message: string) {
   return { error: { code, message } };
 }
 
-async function loadSdkSessionMessages(sessionId: string): Promise<unknown[] | null> {
-  try {
-    const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
-    const messages = await getSessionMessages(sessionId);
-    if (!messages || (Array.isArray(messages) && messages.length === 0)) return null;
-    return messages as unknown[];
-  } catch {
-    return null;
-  }
+async function loadSdkSessionMessages(sessionId: string): Promise<unknown[]> {
+  const { getSessionMessages } = await import("@anthropic-ai/claude-agent-sdk");
+  const messages = await getSessionMessages(sessionId);
+  return Array.isArray(messages) ? (messages as unknown[]) : [];
 }
 
-export function agentSessionRoutes(db: Kysely<DB>) {
+export function agentSessionRoutes(db: Kysely<DB>, deps: { logger?: Pick<Logger, "warn"> } = {}) {
   const routes = new Hono();
 
   routes.get("/:sessionId/messages", async (c) => {
@@ -53,8 +49,15 @@ export function agentSessionRoutes(db: Kysely<DB>) {
       });
     }
 
-    const messages = await loadSdkSessionMessages(sessionId);
-    if (!messages) {
+    let messages: unknown[];
+    try {
+      messages = await loadSdkSessionMessages(sessionId);
+    } catch (err) {
+      deps.logger?.warn({ err, sessionId, runtime: "sdk" }, "Failed to read Claude SDK session transcript");
+      return c.json({ error: { code: "SESSION_READ_FAILED", message: "Failed to read session messages" } }, 500);
+    }
+
+    if (!session && messages.length === 0) {
       return c.json(notFound("SESSION_NOT_FOUND", "Session not found"), 404);
     }
 

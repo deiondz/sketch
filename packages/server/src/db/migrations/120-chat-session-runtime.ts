@@ -30,6 +30,7 @@ export async function up(db: Kysely<unknown>): Promise<void> {
 
 export async function down(db: Kysely<unknown>): Promise<void> {
   if (isPg(db)) {
+    await sql`DELETE FROM chat_sessions WHERE runtime <> 'sdk'`.execute(db);
     await sql`ALTER TABLE chat_sessions DROP CONSTRAINT IF EXISTS chat_sessions_workspace_thread_uidx`.execute(db);
     await sql`ALTER TABLE chat_sessions DROP COLUMN IF EXISTS runtime`.execute(db);
     await sql`ALTER TABLE chat_sessions ADD CONSTRAINT chat_sessions_workspace_thread_uidx UNIQUE (workspace_key, thread_key)`.execute(

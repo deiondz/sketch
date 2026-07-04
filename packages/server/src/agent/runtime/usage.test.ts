@@ -2,22 +2,41 @@ import { describe, expect, it } from "vitest";
 import { extractRuntimeModelUsage, mergeRuntimeUsageByModel, usageForModel } from "./usage";
 
 describe("agent runtime usage extraction", () => {
-  it("reads cache token counts from the runtime inputTokenDetails shape observed in the AI SDK POC", () => {
+  it("reads non-cached input and cache writes from the captured Bedrock cache-write usage blob", () => {
     expect(
       extractRuntimeModelUsage({
-        inputTokens: 512,
+        inputTokens: 13226,
         inputTokenDetails: {
-          noCacheTokens: 64,
-          cacheReadTokens: 3901,
-          cacheWriteTokens: 0,
+          noCacheTokens: 3,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 13223,
         },
-        outputTokens: 32,
+        outputTokens: 4,
       }),
     ).toEqual({
-      inputTokens: 512,
-      outputTokens: 32,
-      cacheReadTokens: 3901,
-      cacheWriteTokens: 0,
+      inputTokens: 3,
+      outputTokens: 4,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 13223,
+    });
+  });
+
+  it("reads non-cached input and cache reads from the captured Bedrock cache-read usage blob", () => {
+    expect(
+      extractRuntimeModelUsage({
+        inputTokens: 13238,
+        inputTokenDetails: {
+          noCacheTokens: 3,
+          cacheReadTokens: 13223,
+          cacheWriteTokens: 12,
+        },
+        outputTokens: 4,
+      }),
+    ).toEqual({
+      inputTokens: 3,
+      outputTokens: 4,
+      cacheReadTokens: 13223,
+      cacheWriteTokens: 12,
     });
   });
 
@@ -28,26 +47,40 @@ describe("agent runtime usage extraction", () => {
         outputTokens: { total: 7 },
       }),
     ).toEqual({
-      inputTokens: 90,
+      inputTokens: 60,
       outputTokens: 7,
       cacheReadTokens: 20,
       cacheWriteTokens: 10,
     });
   });
 
-  it("reads OpenRouter and OpenAI-compatible snake_case usage metadata", () => {
+  it("subtracts OpenRouter cached prompt tokens from cache-inclusive prompt tokens", () => {
+    expect(
+      extractRuntimeModelUsage({
+        prompt_tokens: 1000,
+        completion_tokens: 45,
+        prompt_tokens_details: {
+          cached_tokens: 800,
+        },
+      }),
+    ).toEqual({
+      inputTokens: 200,
+      outputTokens: 45,
+      cacheReadTokens: 800,
+      cacheWriteTokens: 0,
+    });
+  });
+
+  it("leaves no-cache usage input unchanged", () => {
     expect(
       extractRuntimeModelUsage({
         prompt_tokens: 123,
         completion_tokens: 45,
-        prompt_tokens_details: {
-          cached_tokens: 67,
-        },
       }),
     ).toEqual({
       inputTokens: 123,
       outputTokens: 45,
-      cacheReadTokens: 67,
+      cacheReadTokens: 0,
       cacheWriteTokens: 0,
     });
   });

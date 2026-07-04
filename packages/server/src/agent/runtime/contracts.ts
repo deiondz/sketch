@@ -215,6 +215,7 @@ export interface AgentRuntimeWorkspaceToolScopePolicy {
     orgClaudeDir?: AgentRuntimeAllowedRoot | null;
   };
   blockedReadPaths: readonly string[];
+  blockImageReads: boolean;
 }
 
 export type AgentRuntimeContainmentAllowReason = "inside_workspace_root" | "inside_org_claude_dir";
