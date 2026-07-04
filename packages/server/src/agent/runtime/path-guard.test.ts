@@ -181,6 +181,21 @@ describe("agent runtime path guard", () => {
       behavior: "deny",
       blockedPath: "/etc/passwd",
     });
+    await expect(scanRuntimeBashCommand({ command: "cat</etc/passwd", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "/etc/passwd",
+    });
+    await expect(scanRuntimeBashCommand({ command: "echo x>/tmp/leak", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "/tmp/leak",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat >>/etc/hosts", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "/etc/hosts",
+    });
+    await expect(scanRuntimeBashCommand({ command: "echo x > ./out.txt", scope })).resolves.toMatchObject({
+      behavior: "allow",
+    });
   });
 
   it("denies Bash commands that construct paths through shell expansion", async () => {

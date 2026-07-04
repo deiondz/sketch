@@ -116,4 +116,62 @@ describe("agent runtime provider factory", () => {
       region: "ap-south-1",
     });
   });
+
+  it("routes OpenRouter Anthropic base URLs through the OpenAI-compatible provider", () => {
+    const config = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      ANTHROPIC_BASE_URL: "https://openrouter.ai/api",
+      ANTHROPIC_AUTH_TOKEN: "sk-or-auth",
+      ANTHROPIC_MODEL: "vendor/openrouter-model",
+    });
+
+    expect(config).toMatchObject({
+      provider: "openrouter",
+      modelId: "vendor/openrouter-model",
+      apiKey: "sk-or-auth",
+      baseUrl: "https://openrouter.ai/api/v1",
+    });
+  });
+
+  it("routes OpenRouter API keys with an OpenRouter base URL through the OpenRouter provider", () => {
+    const config = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      ANTHROPIC_BASE_URL: "https://openrouter.ai/api/v1",
+      OPENROUTER_API_KEY: "sk-or-key",
+      ANTHROPIC_MODEL: "vendor/openrouter-model",
+    });
+
+    expect(config).toMatchObject({
+      provider: "openrouter",
+      modelId: "vendor/openrouter-model",
+      apiKey: "sk-or-key",
+      baseUrl: "https://openrouter.ai/api/v1",
+    });
+  });
+
+  it("routes non-OpenRouter custom Anthropic base URLs through the Anthropic provider", () => {
+    const config = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      ANTHROPIC_BASE_URL: "https://my-anthropic-gateway.internal",
+      ANTHROPIC_AUTH_TOKEN: "sk-gateway-auth",
+      ANTHROPIC_MODEL: "claude-gateway-model",
+    });
+
+    expect(config).toMatchObject({
+      provider: "anthropic",
+      modelId: "claude-gateway-model",
+      apiKey: "sk-gateway-auth",
+      baseUrl: "https://my-anthropic-gateway.internal",
+    });
+  });
+
+  it("keeps plain Anthropic API key env resolution on the default Anthropic provider", () => {
+    const config = resolveAgentRuntimeProviderConfigFromSettings(null, {
+      ANTHROPIC_API_KEY: "sk-ant-default",
+    });
+
+    expect(config).toMatchObject({
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-6",
+      apiKey: "sk-ant-default",
+    });
+    expect(config).not.toHaveProperty("baseUrl");
+  });
 });

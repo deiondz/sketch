@@ -42,6 +42,28 @@ function compactHeaders(headers: Record<string, string | undefined>): Record<str
   return Object.fromEntries(Object.entries(headers).filter((entry): entry is [string, string] => Boolean(entry[1])));
 }
 
+function isOpenRouterBaseUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "openrouter.ai";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeOpenRouterBaseUrl(baseUrl: string | undefined): string {
+  if (!baseUrl) return "https://openrouter.ai/api/v1";
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.hostname.toLowerCase() === "openrouter.ai" && parsed.pathname.replace(/\/$/, "") === "/api") {
+      return "https://openrouter.ai/api/v1";
+    }
+  } catch {
+    return baseUrl;
+  }
+  return baseUrl;
+}
+
 function cacheProviderOptions(provider: "anthropic" | "bedrock"): RuntimeProviderOptions {
   return (
     provider === "anthropic"
@@ -272,18 +294,34 @@ export function resolveAgentRuntimeProviderConfigFromSettings(
     };
   }
 
-  if (env.ANTHROPIC_BASE_URL || env.ANTHROPIC_AUTH_TOKEN) {
-    const apiKey = env.ANTHROPIC_AUTH_TOKEN || env.OPENROUTER_API_KEY || null;
+  const anthropicBaseUrl = env.ANTHROPIC_BASE_URL;
+  const hasOpenRouterApiKey = Boolean(env.OPENROUTER_API_KEY);
+  const hasOpenRouterBaseUrl = isOpenRouterBaseUrl(anthropicBaseUrl);
+  const shouldResolveProviderEnv = Boolean(
+    anthropicBaseUrl || env.ANTHROPIC_AUTH_TOKEN || (hasOpenRouterApiKey && env.ANTHROPIC_MODEL),
+  );
+  if (shouldResolveProviderEnv) {
     const modelId = env.ANTHROPIC_MODEL || null;
-    if (!apiKey || !modelId) return null;
+    if (!modelId) return null;
+    if (hasOpenRouterBaseUrl || hasOpenRouterApiKey) {
+      const apiKey = env.ANTHROPIC_AUTH_TOKEN || env.OPENROUTER_API_KEY || null;
+      if (!apiKey) return null;
+      return {
+        provider: "openrouter",
+        modelId,
+        apiKey,
+        baseUrl: normalizeOpenRouterBaseUrl(anthropicBaseUrl),
+        costTable,
+      };
+    }
+
+    const apiKey = env.ANTHROPIC_AUTH_TOKEN || null;
+    if (!apiKey) return null;
     return {
-      provider: "openrouter",
+      provider: "anthropic",
       modelId,
       apiKey,
-      baseUrl:
-        env.ANTHROPIC_BASE_URL === "https://openrouter.ai/api"
-          ? "https://openrouter.ai/api/v1"
-          : env.ANTHROPIC_BASE_URL,
+      baseUrl: anthropicBaseUrl,
       costTable,
     };
   }

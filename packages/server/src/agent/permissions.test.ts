@@ -577,6 +577,15 @@ describe("createCanUseTool", () => {
       expect(result.message).toContain("must operate within your workspace");
     });
 
+    it.each(["cat</etc/passwd", "cat >>/etc/hosts"])(
+      "denies command with redirection-prefixed absolute path: %s",
+      async (command) => {
+        const result = await canUseTool("Bash", { command });
+        expectDeny(result);
+        expect(result.message).toContain("must operate within your workspace");
+      },
+    );
+
     it("denies command referencing /home/otheruser/", async () => {
       const result = await canUseTool("Bash", { command: "ls /home/otheruser/" });
       expectDeny(result);
@@ -590,6 +599,11 @@ describe("createCanUseTool", () => {
 
     it("allows command with /tmp/ path", async () => {
       const result = await canUseTool("Bash", { command: "cat /tmp/somefile.txt" });
+      expect(result.behavior).toBe("allow");
+    });
+
+    it("allows redirection-prefixed /tmp/ paths under the existing carveout", async () => {
+      const result = await canUseTool("Bash", { command: "echo x>/tmp/leak" });
       expect(result.behavior).toBe("allow");
     });
 

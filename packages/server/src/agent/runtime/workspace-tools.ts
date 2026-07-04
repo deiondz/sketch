@@ -206,6 +206,7 @@ async function executeEdit(
   }
 
   const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
+  assertReadAllowed(guarded.realpath, params.scope);
   const current = await readFile(guarded.realpath, "utf8");
   const occurrences = current.split(params.old_string).length - 1;
   if (occurrences === 0) throw new Error(`Edit failed: old_string not found in ${guarded.realpath}`);
@@ -233,6 +234,7 @@ async function executeWrite(
   params: FileWriteInput & { scope: AgentRuntimeWorkspaceToolScopePolicy },
 ): Promise<FileWriteOutput> {
   const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
+  assertReadAllowed(guarded.realpath, params.scope);
   const originalFile = await readFile(guarded.realpath, "utf8").catch((error: unknown) => {
     const code =
       error && typeof error === "object" && "code" in error ? (error as NodeJS.ErrnoException).code : undefined;
@@ -327,6 +329,11 @@ async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToo
     let guardedFile: Awaited<ReturnType<typeof guardRuntimePath>>;
     try {
       guardedFile = await guardRuntimePath({ path: file.path, scope: params.scope });
+    } catch {
+      continue;
+    }
+    assertReadAllowed(guardedFile.realpath, params.scope);
+    try {
       content = await readFile(guardedFile.realpath, "utf8");
     } catch {
       continue;

@@ -31,7 +31,7 @@ export interface AgentRuntimeBashPathScanResult {
   blockedPath?: string;
 }
 
-const ABSOLUTE_PATH_PATTERN = /(?:^|[\s"'=:(])((?:\/[^\s"'`$|&;<>)]*)+)/g;
+const ABSOLUTE_PATH_PATTERN = /(?:^|[\s"'=:(<>])((?:\/[^\s"'`$|&;<>)]*)+)/g;
 const SHELL_SCAN_TOKEN_PATTERN = /(&&|\|\||;|\r?\n)|'([^']*)'|"([^"]*)"|([^\s|&;<>]+)/g;
 const GLOB_SYNTAX_PATTERN = /[*?[\]{}]/;
 

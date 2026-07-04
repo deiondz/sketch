@@ -291,7 +291,7 @@ export function createCanUseTool(
         };
       }
 
-      const hasAbsolutePath = /(?:^|\s)\/(?!dev\/null|tmp\/)/.test(command);
+      const hasAbsolutePath = /(?:^|[\s<>])\/(?!dev\/null|tmp\/)/.test(command);
       if (
         hasAbsolutePath &&
         !command.includes(lexicalAbsWorkspace) &&

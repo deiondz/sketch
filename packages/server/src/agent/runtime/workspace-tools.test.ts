@@ -131,6 +131,34 @@ describe("agent runtime workspace tools", () => {
     );
   });
 
+  it("blocks content-reading tools through a symlink to a blocked visual path", async () => {
+    const attachmentsDir = join(workspace, "attachments");
+    const blockedPath = join(attachmentsDir, "image.png");
+    await mkdir(attachmentsDir);
+    await writeFile(blockedPath, "image needle");
+    await symlink(blockedPath, join(workspace, "image-link"));
+    const blockedScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockedReadPaths: [blockedPath],
+    });
+    const tools = createAgentRuntimeWorkspaceTools({ scope: blockedScope });
+    const readBlockedMessage = "must be handled through visual analysis, not direct file reads";
+
+    await expect(executeTool(tools, "Read", { file_path: join(workspace, "image-link") })).rejects.toThrow(
+      readBlockedMessage,
+    );
+    await expect(
+      executeTool(tools, "Edit", { file_path: join(workspace, "image-link"), old_string: "image", new_string: "x" }),
+    ).rejects.toThrow(readBlockedMessage);
+    await expect(
+      executeTool(tools, "Write", { file_path: join(workspace, "image-link"), content: "replacement" }),
+    ).rejects.toThrow(readBlockedMessage);
+    await expect(
+      executeTool(tools, "Grep", { pattern: "needle", path: attachmentsDir, output_mode: "content" }),
+    ).rejects.toThrow(readBlockedMessage);
+  });
+
   it("denies file tools through symlink escapes", async () => {
     const outside = join(root, "outside");
     await mkdir(outside);
