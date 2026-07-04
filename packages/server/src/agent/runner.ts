@@ -58,6 +58,11 @@ import { buildAgentRuntimeUserContent } from "./runtime/messages";
 import { createAgentRuntimeWorkspaceToolScopePolicy } from "./runtime/path-guard";
 import { type AgentRuntimeProvider, createAgentRuntimeProvider } from "./runtime/provider";
 import { createDbAgentRuntimeSessionStore } from "./runtime/session-store";
+import {
+  createDefaultAgentRuntimeSkillsProvider,
+  loadAgentRuntimeClaudeMdContext,
+  prependClaudeMdContext,
+} from "./runtime/skills";
 import { createAgentRuntimeWorkspaceTools } from "./runtime/workspace-tools";
 import {
   deleteSessionId,
@@ -674,13 +679,13 @@ export function replaySdkStreamMessages(messages: readonly unknown[]): SdkStream
 
 function hasAgentRuntimeExtensions(extensions?: AgentRuntimeHarnessExtensions): boolean {
   if (!extensions) return false;
-  return Boolean(extensions.skills || extensions.compaction);
+  return Boolean(extensions.compaction);
 }
 
 async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult> {
   const { userMessage, workspaceDir, userName, logger } = params;
   if (hasAgentRuntimeExtensions(params.agentRuntimeExtensions)) {
-    throw new Error("AI SDK runtime Phase 3a does not support custom tools, MCP tools, skills, or compaction yet");
+    throw new Error("AI SDK runtime Phase 4a does not support compaction yet");
   }
 
   const isFresh = params.sessionMode === "fresh";
@@ -718,7 +723,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const attachments = params.attachments ?? [];
   const images = attachments.filter(isImageAttachment);
   const nonImages = attachments.filter((attachment) => !isImageAttachment(attachment));
-  const systemAppend = buildSystemContext({
+  const baseSystemAppend = buildSystemContext({
     platform: params.responseSurface ?? params.platform,
     deliveryPlatform: params.responseSurface === "web" && params.taskContext ? params.platform : undefined,
     orgName: params.orgName,
@@ -727,6 +732,15 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     indexedSources,
     agentInstructions: params.agentInstructions,
     visionAnalysisEnabled: visualAnalysisAllowed,
+  });
+  const claudeMdContext = await loadAgentRuntimeClaudeMdContext({
+    orgClaudeDir: params.claudeConfigDir,
+    workspaceDir: absWorkspace,
+    order: ["org", "workspace"],
+  });
+  const systemAppend = prependClaudeMdContext({
+    claudeMdContext: claudeMdContext.appendedSystemContext,
+    systemContext: baseSystemAppend,
   });
 
   const promptContent =
@@ -792,7 +806,9 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const customTools = await customToolsProvider.createTools(params);
   const mcpToolsProvider = params.agentRuntimeExtensions?.mcpTools ?? createDefaultAgentRuntimeMcpToolProvider();
   const mcpTools = await mcpToolsProvider.createTools(params);
-  const tools = { ...workspaceTools, ...customTools, ...mcpTools };
+  const skillsProvider = params.agentRuntimeExtensions?.skills ?? createDefaultAgentRuntimeSkillsProvider();
+  const skillTools = await skillsProvider.createSkillTool(params);
+  const tools = { ...workspaceTools, ...customTools, ...mcpTools, ...skillTools };
   const baseSessionStore = createDbAgentRuntimeSessionStore(params.db);
   const sessionStore = {
     ...baseSessionStore,

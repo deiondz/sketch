@@ -292,10 +292,15 @@ export interface AgentRuntimeWorkspaceToolSecurityContract {
 export type AgentRuntimeSkillScope = "org" | "workspace";
 
 export interface AgentRuntimeSkillDescriptor {
+  id: string;
   name: string;
+  displayName?: string;
   description: string;
   dir: string;
+  skillFilePath: string;
   scope: AgentRuntimeSkillScope;
+  frontMatter: Readonly<Record<string, string>>;
+  body: string;
 }
 
 export interface AgentRuntimeSkillCollision {
@@ -311,7 +316,7 @@ export interface AgentRuntimeSkillCollision {
  * replacing an org skill of the same name.
  */
 export interface AgentRuntimeSkillDiscoveryResult {
-  orgSkillsDir: string;
+  orgSkillsDir: string | null;
   workspaceSkillsDir: string;
   order: readonly ["org", "workspace"];
   collisionRule: "workspace_shadows_org";
@@ -321,8 +326,6 @@ export interface AgentRuntimeSkillDiscoveryResult {
 
 export interface AgentRuntimeSkillToolInvocationInput {
   skill: string;
-  prompt?: string;
-  arguments?: Record<string, unknown>;
 }
 
 export interface AgentRuntimeSkillToolInvocationOutput {
@@ -344,7 +347,7 @@ export interface AgentRuntimeClaudeMemorySource {
 }
 
 export interface AgentRuntimeClaudeMdLoaderInput {
-  orgClaudeDir: string;
+  orgClaudeDir?: string | null;
   workspaceDir: string;
   order: readonly ["org", "workspace"];
 }
