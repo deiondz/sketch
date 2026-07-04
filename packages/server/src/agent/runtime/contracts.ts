@@ -9,6 +9,9 @@ export type AgentRuntimeProviderKind = "anthropic" | "bedrock" | "openrouter" | 
 /** Built-in workspace tools the runtime owns directly once the SDK loop is replaced. */
 export type AgentRuntimeWorkspaceToolName = "Bash" | "Read" | "Write" | "Edit" | "Glob" | "Grep";
 
+/** Workspace-scoped tools plus Skill, the user-visible tool set for chat turns. */
+export type AgentRuntimeScopedToolName = AgentRuntimeWorkspaceToolName | "Skill";
+
 /** Stop reasons normalized by the runtime boundary. */
 export type AgentRuntimeStopReason =
   | "end_turn"
@@ -162,4 +165,216 @@ export interface AgentRuntimeProviderFactoryConfig {
   headers?: Record<string, string>;
   providerOptions?: Record<string, unknown>;
   costTable: AgentRuntimeCostTable;
+}
+
+/** The two roots that can satisfy a realpath containment check for workspace-owned tools. */
+export type AgentRuntimeAllowedRootKind = "workspace-root" | "org-claude-dir";
+
+export interface AgentRuntimeAllowedRoot {
+  kind: AgentRuntimeAllowedRootKind;
+  path: string;
+  realpath: string;
+}
+
+export interface AgentRuntimeWorkspaceToolScopePolicy {
+  allowedRoots: {
+    workspaceRoot: AgentRuntimeAllowedRoot;
+    orgClaudeDir?: AgentRuntimeAllowedRoot | null;
+  };
+  blockedReadPaths: readonly string[];
+}
+
+export type AgentRuntimeContainmentAllowReason = "inside_workspace_root" | "inside_org_claude_dir";
+
+export type AgentRuntimeContainmentDenyReason =
+  | "outside_allowed_roots"
+  | "blocked_read_path"
+  | "symlink_escape"
+  | "invalid_path"
+  | "read_requires_visual_analysis";
+
+/**
+ * The runtime records the resolved target and the root that authorized it so a
+ * later tool implementation cannot accidentally fall back to string-prefix path checks.
+ */
+export type AgentRuntimeRealpathContainmentDecision =
+  | {
+      behavior: "allow";
+      targetRealpath: string;
+      root: AgentRuntimeAllowedRoot;
+      reason: AgentRuntimeContainmentAllowReason;
+    }
+  | {
+      behavior: "deny";
+      targetRealpath?: string;
+      reason: AgentRuntimeContainmentDenyReason;
+      message: string;
+    };
+
+export interface AgentRuntimeCanvasCliBashCarveout {
+  envVarName: "CANVAS_CLI";
+  behavior: "allow_without_generic_absolute_path_scan";
+  trustDecision: "sketch_brokered_launcher";
+}
+
+export interface AgentRuntimeBashScanPolicy {
+  scanAbsolutePaths: true;
+  scanChainedCommands: true;
+  scanSubshellCommands: true;
+  allowedRoots: readonly AgentRuntimeAllowedRootKind[];
+  blockedReadPaths: readonly string[];
+  canvasCliCarveout: AgentRuntimeCanvasCliBashCarveout;
+  timeoutMs: number;
+  outputLimitBytes: number;
+  outputTruncationMarker: string;
+  envPassthrough: "current_process_env_plus_agent_env";
+}
+
+/**
+ * Null preserves the runner default tool set. An explicit array is authoritative:
+ * an empty array denies every built-in and MCP tool, and MCP tools must be named
+ * explicitly even though the global tool gate recognizes the `mcp__` prefix.
+ */
+export type AgentRuntimePersonaToolAllowlist =
+  | {
+      mode: "default";
+      tools: null;
+      defaultTools: readonly AgentRuntimeScopedToolName[];
+      mcpPrefixRule: "prefix_allowed_by_global_gate";
+    }
+  | {
+      mode: "explicit";
+      tools: readonly string[];
+      emptyListMeans: "deny_all_tools";
+      mcpPrefixRule: "exact_tool_name_required";
+    };
+
+export interface AgentRuntimeWorkspaceToolSecurityContract {
+  tools: readonly AgentRuntimeScopedToolName[];
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+  bash: AgentRuntimeBashScanPolicy;
+  personaAllowlist: AgentRuntimePersonaToolAllowlist;
+}
+
+export type AgentRuntimeSkillScope = "org" | "workspace";
+
+export interface AgentRuntimeSkillDescriptor {
+  name: string;
+  description: string;
+  dir: string;
+  scope: AgentRuntimeSkillScope;
+}
+
+export interface AgentRuntimeSkillCollision {
+  name: string;
+  chosen: AgentRuntimeSkillDescriptor & { scope: "workspace" };
+  shadowed: AgentRuntimeSkillDescriptor & { scope: "org" };
+  rule: "workspace_shadows_org";
+}
+
+/**
+ * Discovery intentionally diverges from unspecified SDK internals: v1 product
+ * semantics are org skills first, then workspace skills, with the workspace copy
+ * replacing an org skill of the same name.
+ */
+export interface AgentRuntimeSkillDiscoveryResult {
+  orgSkillsDir: string;
+  workspaceSkillsDir: string;
+  order: readonly ["org", "workspace"];
+  collisionRule: "workspace_shadows_org";
+  skills: readonly AgentRuntimeSkillDescriptor[];
+  collisions: readonly AgentRuntimeSkillCollision[];
+}
+
+export interface AgentRuntimeSkillToolInvocationInput {
+  skill: string;
+  prompt?: string;
+  arguments?: Record<string, unknown>;
+}
+
+export interface AgentRuntimeSkillToolInvocationOutput {
+  skill: AgentRuntimeSkillDescriptor;
+  injectedBody: string;
+  grantedFileAccess: {
+    dir: string;
+    tools: readonly ["Read", "Glob", "Grep", "Bash"];
+  };
+}
+
+export type AgentRuntimeClaudeMemoryScope = "org" | "workspace";
+
+export interface AgentRuntimeClaudeMemorySource {
+  scope: AgentRuntimeClaudeMemoryScope;
+  path: string;
+  exists: boolean;
+  content: string | null;
+}
+
+export interface AgentRuntimeClaudeMdLoaderInput {
+  orgClaudeDir: string;
+  workspaceDir: string;
+  order: readonly ["org", "workspace"];
+}
+
+export interface AgentRuntimeClaudeMdLoaderOutput {
+  order: readonly ["org", "workspace"];
+  sources: readonly AgentRuntimeClaudeMemorySource[];
+  appendedSystemContext: string;
+}
+
+export interface AgentRuntimeCompactionTriggerConfig {
+  thresholdFraction: number;
+  contextWindowTokens: number;
+}
+
+export type AgentRuntimeCompactionTrigger =
+  | {
+      behavior: "compact";
+      estimatedInputTokens: number;
+      thresholdTokens: number;
+      config: AgentRuntimeCompactionTriggerConfig;
+    }
+  | {
+      behavior: "skip";
+      estimatedInputTokens: number;
+      thresholdTokens: number;
+      config: AgentRuntimeCompactionTriggerConfig;
+    };
+
+export interface AgentRuntimeCompactionSummaryMarker {
+  marker: "sketch.agent_runtime.compaction_summary";
+  version: 1;
+  trigger: "auto" | "manual";
+}
+
+export interface AgentRuntimeToolCallResultPairBoundary {
+  toolUseId: string;
+  toolCallSeq: number;
+  toolResultSeq: number;
+  mustKeepTogether: true;
+}
+
+/**
+ * A keep-recent tail starts at a persisted message boundary that has already
+ * been checked against all open tool-call/result pairs.
+ */
+export interface AgentRuntimeKeepRecentTailBoundary {
+  startSeq: number;
+  checkedPairs: readonly AgentRuntimeToolCallResultPairBoundary[];
+  splitsToolCallResultPair: false;
+}
+
+export interface AgentRuntimePersistedCompactionRow {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: Extract<AgentRuntimeMessageRole, "system" | "user">;
+  content: {
+    marker: AgentRuntimeCompactionSummaryMarker;
+    summary: string;
+  };
+  replacedPrefixStartSeq: number;
+  replacedPrefixEndSeq: number;
+  keepRecentTail: AgentRuntimeKeepRecentTailBoundary;
+  created_at: string;
 }

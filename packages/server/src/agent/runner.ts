@@ -86,6 +86,82 @@ export interface RunTrace {
   automationArtifacts: AutomationArtifact[];
 }
 
+export interface SdkToolStartMapping {
+  toolUseId: string | null;
+  toolName: string;
+  skillName: string | null;
+  input: Record<string, unknown>;
+  startedAt: number;
+}
+
+export interface SdkToolEndMapping {
+  toolUseId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  output: unknown;
+  isError: boolean;
+  endedAt: number;
+}
+
+export interface SdkResultUsageMapping {
+  sessionId: string;
+  sdkCostUsd: number;
+  durationApiMs: number;
+  numTurns: number;
+  stopReason: string | null;
+  errorSubtype: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  webSearchRequests: number;
+  webFetchRequests: number;
+  model: string | null;
+}
+
+export interface SdkStreamMessageEffects {
+  sessionIds: string[];
+  textDeltas: string[];
+  progressEvents: ProgressEvent[];
+  toolStarts: SdkToolStartMapping[];
+  toolEnds: SdkToolEndMapping[];
+  resultUsage: SdkResultUsageMapping | null;
+}
+
+export interface SdkStreamMappingState {
+  sessionId: string;
+  sdkCostUsd: number;
+  durationApiMs: number;
+  numTurns: number;
+  stopReason: string | null;
+  errorSubtype: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  webSearchRequests: number;
+  webFetchRequests: number;
+  model: string | null;
+  toolCalls: ToolCallRecord[];
+  progressEvents: ProgressEvent[];
+  integrationProgressEvents: IntegrationProgressEventLike[];
+  currentTextSuffix: string[];
+  pendingToolCalls: ToolCallRecord[];
+  toolUsesById: Map<string, { toolName: string; input: Record<string, unknown> }>;
+}
+
+export interface SdkStreamReplayResult {
+  sessionIds: string[];
+  textDeltas: string[];
+  toolStarts: SdkToolStartMapping[];
+  toolEnds: SdkToolEndMapping[];
+  progressEvents: ProgressEvent[];
+  integrationProgressEvents: IntegrationProgressEventLike[];
+  finalText: string | null;
+  usage: SdkResultUsageMapping | null;
+  toolCalls: ToolCallRecord[];
+}
+
 /**
  * Business result of an agent run. `costUsd` is the authoritative agent-model
  * USD cost: the runner defaults it to the SDK's own figure
@@ -292,6 +368,261 @@ export function extractAssistantTextDelta(message: unknown): string | null {
   return delta.text ? delta.text : null;
 }
 
+export function createSdkStreamMappingState(): SdkStreamMappingState {
+  return {
+    sessionId: "",
+    sdkCostUsd: 0,
+    durationApiMs: 0,
+    numTurns: 0,
+    stopReason: null,
+    errorSubtype: null,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    webSearchRequests: 0,
+    webFetchRequests: 0,
+    model: null,
+    toolCalls: [],
+    progressEvents: [],
+    integrationProgressEvents: [],
+    currentTextSuffix: [],
+    pendingToolCalls: [],
+    toolUsesById: new Map(),
+  };
+}
+
+function emptySdkStreamMessageEffects(): SdkStreamMessageEffects {
+  return {
+    sessionIds: [],
+    textDeltas: [],
+    progressEvents: [],
+    toolStarts: [],
+    toolEnds: [],
+    resultUsage: null,
+  };
+}
+
+export function finishPendingSdkToolCalls(state: SdkStreamMappingState, endedAt: number): void {
+  for (const tc of state.pendingToolCalls) {
+    tc.endedAt = endedAt;
+  }
+  state.pendingToolCalls = [];
+}
+
+function pushIntermediateText(state: SdkStreamMappingState, effects: SdkStreamMessageEffects, text: string): void {
+  const event: IntermediateTextProgressEvent = { kind: "intermediate_text", text };
+  state.progressEvents.push(event);
+  effects.progressEvents.push(event);
+}
+
+function flushSdkIntermediateText(state: SdkStreamMappingState, effects: SdkStreamMessageEffects): void {
+  if (state.currentTextSuffix.length === 0) return;
+  const text = state.currentTextSuffix.join("\n\n");
+  state.currentTextSuffix.length = 0;
+  pushIntermediateText(state, effects, text);
+}
+
+export function extractSdkResultUsage(message: unknown): SdkResultUsageMapping | null {
+  if (!message || typeof message !== "object") return null;
+  const resultMsg = message as Record<string, unknown>;
+  if (resultMsg.type !== "result") return null;
+
+  const usage = resultMsg.usage as Record<string, unknown> | undefined;
+  const serverToolUse = usage?.server_tool_use as Record<string, number> | undefined;
+  const modelKeys = Object.keys((resultMsg as Record<string, unknown>).modelUsage ?? {});
+
+  return {
+    sessionId: typeof resultMsg.session_id === "string" ? resultMsg.session_id : "",
+    sdkCostUsd: (resultMsg.total_cost_usd as number) ?? 0,
+    durationApiMs: (resultMsg.duration_api_ms as number) ?? 0,
+    numTurns: (resultMsg.num_turns as number) ?? 0,
+    stopReason: (resultMsg.stop_reason as string) ?? null,
+    errorSubtype: resultMsg.subtype !== "success" ? ((resultMsg.subtype as string) ?? null) : null,
+    inputTokens: (usage?.input_tokens as number) ?? 0,
+    outputTokens: (usage?.output_tokens as number) ?? 0,
+    cacheReadTokens: (usage?.cache_read_input_tokens as number) ?? 0,
+    cacheCreationTokens: (usage?.cache_creation_input_tokens as number) ?? 0,
+    webSearchRequests: serverToolUse?.web_search_requests ?? 0,
+    webFetchRequests: serverToolUse?.web_fetch_requests ?? 0,
+    model: modelKeys.length > 0 ? modelKeys[0] : null,
+  };
+}
+
+/**
+ * Pure SDK-message mapping shared by the live runner and golden fixture tests.
+ * Callback delivery stays outside this function so replay tests can assert the
+ * exact event sequence without spawning the Claude Agent SDK.
+ */
+export function applySdkStreamMessageMapping(
+  state: SdkStreamMappingState,
+  message: unknown,
+  now = Date.now(),
+): SdkStreamMessageEffects {
+  const effects = emptySdkStreamMessageEffects();
+  finishPendingSdkToolCalls(state, now);
+
+  if (!message || typeof message !== "object") return effects;
+  const msg = message as Record<string, unknown>;
+
+  if (msg.type === "system" && msg.subtype === "init" && typeof msg.session_id === "string") {
+    state.sessionId = msg.session_id;
+    effects.sessionIds.push(msg.session_id);
+  }
+
+  const delta = extractAssistantTextDelta(message);
+  if (delta) {
+    effects.textDeltas.push(delta);
+  }
+
+  if (msg.type === "assistant") {
+    const inner = msg.message as Record<string, unknown> | undefined;
+    const content = inner?.content;
+    if (Array.isArray(content)) {
+      const hasToolUse = content.some(
+        (block) => block && typeof block === "object" && "type" in block && block.type === "tool_use",
+      );
+
+      if (hasToolUse) {
+        flushSdkIntermediateText(state, effects);
+        const inlineText = extractAssistantText(message);
+        if (inlineText) {
+          pushIntermediateText(state, effects, inlineText);
+        }
+
+        for (const block of content) {
+          if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_use") continue;
+
+          const toolBlock = block as { id?: unknown; name: string; input?: Record<string, unknown> };
+          const name = toolBlock.name;
+          const input = toolBlock.input ?? {};
+          const skillName = name === "Skill" && typeof input?.skill === "string" ? input.skill : null;
+          const toolUseId = typeof toolBlock.id === "string" ? toolBlock.id : null;
+          const tc: ToolCallRecord = {
+            toolName: name,
+            skillName,
+            startedAt: now,
+            endedAt: 0,
+          };
+          state.toolCalls.push(tc);
+          state.pendingToolCalls.push(tc);
+
+          const event: ToolUseProgressEvent = { kind: "tool_use", toolName: name, input };
+          state.integrationProgressEvents.push(event);
+          state.progressEvents.push(event);
+          effects.progressEvents.push(event);
+          effects.toolStarts.push({ toolUseId, toolName: name, skillName, input, startedAt: now });
+
+          if (toolUseId) {
+            state.toolUsesById.set(toolUseId, { toolName: name, input });
+          }
+        }
+      } else {
+        const text = extractAssistantText(message);
+        if (text) {
+          state.currentTextSuffix.push(text);
+        }
+      }
+    }
+  }
+
+  if (msg.type === "user") {
+    const inner = msg.message as Record<string, unknown> | undefined;
+    const content = inner?.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_result") continue;
+
+        const toolResult = block as { tool_use_id?: unknown; content?: unknown; is_error?: unknown };
+        const toolUseId = typeof toolResult.tool_use_id === "string" ? toolResult.tool_use_id : null;
+        const toolUse = toolUseId ? state.toolUsesById.get(toolUseId) : null;
+        if (!toolUse || !toolUseId) continue;
+
+        const resultEvent = {
+          kind: "tool_result",
+          toolName: toolUse.toolName,
+          input: toolUse.input,
+          output: toolResult.content,
+          isError: toolResult.is_error === true,
+        };
+        state.integrationProgressEvents.push(resultEvent);
+        effects.toolEnds.push({
+          toolUseId,
+          toolName: toolUse.toolName,
+          input: toolUse.input,
+          output: toolResult.content,
+          isError: toolResult.is_error === true,
+          endedAt: now,
+        });
+      }
+    }
+  }
+
+  const resultUsage = extractSdkResultUsage(message);
+  if (resultUsage) {
+    state.sessionId = resultUsage.sessionId;
+    state.sdkCostUsd = resultUsage.sdkCostUsd;
+    state.durationApiMs = resultUsage.durationApiMs;
+    state.numTurns = resultUsage.numTurns;
+    state.stopReason = resultUsage.stopReason;
+    state.errorSubtype = resultUsage.errorSubtype;
+    state.inputTokens = resultUsage.inputTokens;
+    state.outputTokens = resultUsage.outputTokens;
+    state.cacheReadTokens = resultUsage.cacheReadTokens;
+    state.cacheCreationTokens = resultUsage.cacheCreationTokens;
+    state.webSearchRequests = resultUsage.webSearchRequests;
+    state.webFetchRequests = resultUsage.webFetchRequests;
+    state.model = resultUsage.model;
+    effects.sessionIds.push(resultUsage.sessionId);
+    effects.resultUsage = resultUsage;
+  }
+
+  return effects;
+}
+
+export function getSdkStreamFinalText(state: SdkStreamMappingState): string | null {
+  return state.currentTextSuffix.length > 0 ? state.currentTextSuffix.join("\n\n") : null;
+}
+
+export function replaySdkStreamMessages(messages: readonly unknown[]): SdkStreamReplayResult {
+  const state = createSdkStreamMappingState();
+  const sessionIds: string[] = [];
+  const textDeltas: string[] = [];
+  const toolStarts: SdkToolStartMapping[] = [];
+  const toolEnds: SdkToolEndMapping[] = [];
+  let notifiedSessionId = "";
+  let usage: SdkResultUsageMapping | null = null;
+
+  messages.forEach((message, index) => {
+    const effects = applySdkStreamMessageMapping(state, message, index + 1);
+    for (const sessionId of effects.sessionIds) {
+      if (!sessionId || sessionId === notifiedSessionId) continue;
+      notifiedSessionId = sessionId;
+      sessionIds.push(sessionId);
+    }
+    textDeltas.push(...effects.textDeltas);
+    toolStarts.push(...effects.toolStarts);
+    toolEnds.push(...effects.toolEnds);
+    if (effects.resultUsage) {
+      usage = effects.resultUsage;
+    }
+  });
+
+  finishPendingSdkToolCalls(state, messages.length + 1);
+
+  return {
+    sessionIds,
+    textDeltas,
+    toolStarts,
+    toolEnds,
+    progressEvents: state.progressEvents,
+    integrationProgressEvents: state.integrationProgressEvents,
+    finalText: getSdkStreamFinalText(state),
+    usage,
+    toolCalls: state.toolCalls,
+  };
+}
+
 export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> {
   const { userMessage, workspaceDir, userName, logger } = params;
   const isFresh = params.sessionMode === "fresh";
@@ -338,22 +669,11 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     ? AGENT_BUILT_IN_TOOL_NAMES.filter((name) => params.agentAllowedTools?.includes(name))
     : DEFAULT_RUN_TOOLS;
 
+  const sdkStreamState = createSdkStreamMappingState();
   let sessionId = "";
-  let sdkCostUsd = 0;
-  let durationApiMs = 0;
-  let numTurns = 0;
-  let stopReason: string | null = null;
-  let errorSubtype: string | null = null;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheCreationTokens = 0;
-  let webSearchRequests = 0;
-  let webFetchRequests = 0;
-  let model: string | null = null;
-  const toolCalls: ToolCallRecord[] = [];
-  const progressEvents: ProgressEvent[] = [];
-  const currentTextSuffix: string[] = [];
+  const toolCalls = sdkStreamState.toolCalls;
+  const progressEvents = sdkStreamState.progressEvents;
+  const currentTextSuffix = sdkStreamState.currentTextSuffix;
   let notifiedSessionId = "";
 
   const attachments = params.attachments ?? [];
@@ -484,23 +804,6 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     logger.debug({ userEmail: params.userEmail }, "Integration access resolved (user context)");
   }
 
-  let pendingToolCalls: ToolCallRecord[] = [];
-  const integrationProgressEvents: IntegrationProgressEventLike[] = [];
-  const toolUsesById = new Map<string, { toolName: string; input: Record<string, unknown> }>();
-
-  const flushIntermediateText = async () => {
-    if (currentTextSuffix.length === 0) return;
-    const text = currentTextSuffix.join("\n\n");
-    currentTextSuffix.length = 0;
-    const event: IntermediateTextProgressEvent = { kind: "intermediate_text", text };
-    progressEvents.push(event);
-    try {
-      await params.onProgressEvent(event);
-    } catch (err) {
-      logger.warn({ err }, "Failed to deliver intermediate progress text");
-    }
-  };
-
   /**
    * Runs a single SDK query() pass and processes its message stream. When the
    * caller skips the org config dir (e.g. the WhatsApp fallback agent for
@@ -547,20 +850,15 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     });
 
     for await (const message of run) {
-      const now = Date.now();
-      for (const tc of pendingToolCalls) {
-        tc.endedAt = now;
-      }
-      pendingToolCalls = [];
+      const effects = applySdkStreamMessageMapping(sdkStreamState, message, Date.now());
 
-      if (message.type === "system" && message.subtype === "init") {
-        sessionId = message.session_id;
-        await notifySessionId(sessionId);
+      for (const nextSessionId of effects.sessionIds) {
+        sessionId = nextSessionId;
+        await notifySessionId(nextSessionId);
       }
 
-      if (message.type === "stream_event" && params.onTextDelta) {
-        const delta = extractAssistantTextDelta(message);
-        if (delta) {
+      if (params.onTextDelta) {
+        for (const delta of effects.textDeltas) {
           try {
             await params.onTextDelta(delta);
           } catch (err) {
@@ -569,101 +867,12 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
         }
       }
 
-      if (message.type === "assistant") {
-        const inner = (message as Record<string, unknown>).message as Record<string, unknown> | undefined;
-        const content = inner?.content;
-        if (Array.isArray(content)) {
-          const hasToolUse = content.some(
-            (block) => block && typeof block === "object" && "type" in block && block.type === "tool_use",
-          );
-
-          if (hasToolUse) {
-            await flushIntermediateText();
-            const inlineText = extractAssistantText(message);
-            if (inlineText) {
-              const textEvent: IntermediateTextProgressEvent = { kind: "intermediate_text", text: inlineText };
-              progressEvents.push(textEvent);
-              try {
-                await params.onProgressEvent(textEvent);
-              } catch (err) {
-                logger.warn({ err }, "Failed to deliver inline intermediate progress text");
-              }
-            }
-            for (const block of content) {
-              if (block && typeof block === "object" && "type" in block && block.type === "tool_use") {
-                const toolBlock = block as { id?: unknown; name: string; input?: Record<string, unknown> };
-                const name = toolBlock.name;
-                const input = toolBlock.input ?? {};
-                const tc: ToolCallRecord = {
-                  toolName: name,
-                  skillName: name === "Skill" && typeof input?.skill === "string" ? input.skill : null,
-                  startedAt: now,
-                  endedAt: 0,
-                };
-                toolCalls.push(tc);
-                pendingToolCalls.push(tc);
-                const event: ToolUseProgressEvent = { kind: "tool_use", toolName: name, input };
-                integrationProgressEvents.push(event);
-                if (typeof toolBlock.id === "string") {
-                  toolUsesById.set(toolBlock.id, { toolName: name, input });
-                }
-                progressEvents.push(event);
-                try {
-                  await params.onProgressEvent(event);
-                } catch (err) {
-                  logger.warn({ err }, "Failed to deliver tool progress");
-                }
-              }
-            }
-          } else {
-            const text = extractAssistantText(message);
-            if (text) {
-              currentTextSuffix.push(text);
-            }
-          }
+      for (const event of effects.progressEvents) {
+        try {
+          await params.onProgressEvent(event);
+        } catch (err) {
+          logger.warn({ err }, "Failed to deliver agent progress event");
         }
-      }
-
-      if (message.type === "user") {
-        const inner = (message as Record<string, unknown>).message as Record<string, unknown> | undefined;
-        const content = inner?.content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (!block || typeof block !== "object" || !("type" in block) || block.type !== "tool_result") continue;
-            const toolResult = block as { tool_use_id?: unknown; content?: unknown; is_error?: unknown };
-            const toolUse =
-              typeof toolResult.tool_use_id === "string" ? toolUsesById.get(toolResult.tool_use_id) : null;
-            if (!toolUse) continue;
-            integrationProgressEvents.push({
-              kind: "tool_result",
-              toolName: toolUse.toolName,
-              input: toolUse.input,
-              output: toolResult.content,
-              isError: toolResult.is_error === true,
-            });
-          }
-        }
-      }
-
-      if (message.type === "result") {
-        sessionId = message.session_id;
-        await notifySessionId(sessionId);
-        sdkCostUsd = message.total_cost_usd;
-        const resultMsg = message as Record<string, unknown>;
-        durationApiMs = (resultMsg.duration_api_ms as number) ?? 0;
-        numTurns = (resultMsg.num_turns as number) ?? 0;
-        stopReason = (resultMsg.stop_reason as string) ?? null;
-        errorSubtype = message.subtype !== "success" ? message.subtype : null;
-        const usage = message.usage as Record<string, unknown> | undefined;
-        inputTokens = (usage?.input_tokens as number) ?? 0;
-        outputTokens = (usage?.output_tokens as number) ?? 0;
-        cacheReadTokens = (usage?.cache_read_input_tokens as number) ?? 0;
-        cacheCreationTokens = (usage?.cache_creation_input_tokens as number) ?? 0;
-        const serverToolUse = usage?.server_tool_use as Record<string, number> | undefined;
-        webSearchRequests = serverToolUse?.web_search_requests ?? 0;
-        webFetchRequests = serverToolUse?.web_fetch_requests ?? 0;
-        const modelKeys = Object.keys((message as Record<string, unknown>).modelUsage ?? {});
-        model = modelKeys.length > 0 ? modelKeys[0] : null;
       }
     }
   };
@@ -699,6 +908,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
         resumeSessionId = undefined;
         usedExistingSession = false;
         sessionId = "";
+        sdkStreamState.sessionId = "";
         retriedFreshAfterResumeFailure = true;
       }
     }
@@ -707,10 +917,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
       await saveSessionId(params.db, params.workspaceKey, sessionId, params.threadTs);
     }
   } finally {
-    const endNow = Date.now();
-    for (const tc of pendingToolCalls) {
-      tc.endedAt = endNow;
-    }
+    finishPendingSdkToolCalls(sdkStreamState, Date.now());
     await cleanupIntegrationAccess(integrationAccess);
   }
 
@@ -729,7 +936,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
   if (params.contextType !== "scheduled_task") {
     try {
       await collectIntegrationCardsFromProgressEvents({
-        events: integrationProgressEvents,
+        events: sdkStreamState.integrationProgressEvents,
         loadIntegrationProvider: params.loadIntegrationProvider,
         collector: integrationConnectionCollector,
         userEmail: params.userEmail ?? null,
@@ -754,7 +961,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     {
       userId: userName,
       sessionId,
-      sdkCostUsd,
+      sdkCostUsd: sdkStreamState.sdkCostUsd,
       auxCostUsd,
       pendingUploads: pendingUploads.length,
       pendingIntegrationConnections: pendingIntegrationConnections.length,
@@ -762,12 +969,12 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     },
     "Agent run completed",
   );
-  const finalText = currentTextSuffix.length > 0 ? currentTextSuffix.join("\n\n") : null;
+  const finalText = getSdkStreamFinalText(sdkStreamState);
 
   return {
     messageSent: finalText !== null || pendingIntegrationConnections.length > 0 || automationArtifacts.length > 0,
     sessionId,
-    costUsd: sdkCostUsd,
+    costUsd: sdkStreamState.sdkCostUsd,
     auxCostUsd,
     pendingUploads,
     pendingIntegrationConnections,
@@ -777,17 +984,17 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
       automationArtifacts,
     },
     rawUsage: {
-      model,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheCreationTokens,
-      webSearchRequests,
-      webFetchRequests,
-      durationApiMs,
-      numTurns,
-      stopReason,
-      errorSubtype,
+      model: sdkStreamState.model,
+      inputTokens: sdkStreamState.inputTokens,
+      outputTokens: sdkStreamState.outputTokens,
+      cacheReadTokens: sdkStreamState.cacheReadTokens,
+      cacheCreationTokens: sdkStreamState.cacheCreationTokens,
+      webSearchRequests: sdkStreamState.webSearchRequests,
+      webFetchRequests: sdkStreamState.webFetchRequests,
+      durationApiMs: sdkStreamState.durationApiMs,
+      numTurns: sdkStreamState.numTurns,
+      stopReason: sdkStreamState.stopReason,
+      errorSubtype: sdkStreamState.errorSubtype,
       isResumedSession: usedExistingSession,
       totalAttachments: attachments.length,
       imageCount: images.length,
@@ -797,7 +1004,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
       promptMode: hasImages && !useVisionToolForImages ? "multimodal" : "text",
       toolCalls,
       auxLlmCalls,
-      sdkCostUsd,
+      sdkCostUsd: sdkStreamState.sdkCostUsd,
     },
   };
 }
