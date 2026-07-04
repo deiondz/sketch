@@ -19,9 +19,10 @@ async function createTestDb(): Promise<Kysely<DB>> {
     .addColumn("id", "integer", (col) => col.primaryKey().autoIncrement())
     .addColumn("workspace_key", "text", (col) => col.notNull())
     .addColumn("thread_key", "text", (col) => col.notNull().defaultTo(sql`''`))
+    .addColumn("runtime", "text", (col) => col.notNull().defaultTo("sdk"))
     .addColumn("session_id", "text", (col) => col.notNull())
     .addColumn("updated_at", "text", (col) => col.notNull().defaultTo(sql`CURRENT_TIMESTAMP`))
-    .addUniqueConstraint("chat_sessions_workspace_thread_uidx", ["workspace_key", "thread_key"])
+    .addUniqueConstraint("chat_sessions_workspace_thread_uidx", ["workspace_key", "thread_key", "runtime"])
     .execute();
 
   return db;
@@ -38,13 +39,19 @@ describe("session persistence", () => {
     await db.destroy();
   });
 
-  describe("workspace-level sessions (DMs)", () => {
-    it("saveSessionId then getSessionId returns the same ID", async () => {
-      await saveSessionId(db, "user-U1", "sess_abc123");
-      const result = await getSessionId(db, "user-U1");
+  describe("workspace and thread key shapes", () => {
+    it.each([
+      { label: "user DM", workspaceKey: "user-U1", threadKey: undefined },
+      { label: "Slack channel thread", workspaceKey: "channel-C1", threadKey: "1111.0000" },
+      { label: "WhatsApp group", workspaceKey: "wa-group-group@g.us", threadKey: undefined },
+    ])("round-trips a $label session", async ({ workspaceKey, threadKey }) => {
+      await saveSessionId(db, workspaceKey, "sess_abc123", threadKey);
+      const result = await getSessionId(db, workspaceKey, threadKey);
       expect(result).toBe("sess_abc123");
     });
+  });
 
+  describe("workspace-level sessions (DMs)", () => {
     it("getSessionId for unknown workspaceKey returns undefined", async () => {
       const result = await getSessionId(db, "user-U1");
       expect(result).toBeUndefined();
@@ -108,5 +115,26 @@ describe("session persistence", () => {
       expect(await getSessionId(db, "channel-C1", "1111.0000")).toBeUndefined();
       expect(await getSessionId(db, "channel-C1", "2222.0000")).toBe("sess_b");
     });
+  });
+
+  it("ignores non-SDK runtime rows for the same workspace and thread", async () => {
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-U1", thread_key: "", runtime: "aisdk", session_id: "sess-ai" })
+      .execute();
+    await saveSessionId(db, "user-U1", "sess-sdk");
+
+    expect(await getSessionId(db, "user-U1")).toBe("sess-sdk");
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["runtime", "session_id"])
+      .where("workspace_key", "=", "user-U1")
+      .orderBy("runtime", "asc")
+      .execute();
+    expect(rows).toEqual([
+      { runtime: "aisdk", session_id: "sess-ai" },
+      { runtime: "sdk", session_id: "sess-sdk" },
+    ]);
   });
 });

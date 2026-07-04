@@ -968,6 +968,7 @@ describe("whatsapp/adapter", () => {
       await flush();
 
       expect(sessions.deleteSessionId).toHaveBeenCalledWith(deps.db, "u1");
+      expect(deps.repos.conversations.advanceWatermarkToCurrentMax).toHaveBeenCalledWith(1);
       expect(deps.runAgent).not.toHaveBeenCalled();
       expect(mock.sendText).toHaveBeenCalledWith(
         "1234567890@s.whatsapp.net",

@@ -1,3 +1,4 @@
+import { query } from "@anthropic-ai/claude-agent-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { executeAutomation, testAutomationStep } from "./runtime";
 
@@ -284,6 +285,8 @@ describe("executeAutomation agent steps", () => {
   });
 
   it("keeps light-mode agent steps on the lightweight SDK path", async () => {
+    const queryMock = vi.mocked(query);
+    queryMock.mockClear();
     const runAgent = vi.fn();
     const limitAgentExecution = vi.fn((work: () => Promise<unknown>) => work());
     const params = makeParams({
@@ -308,6 +311,22 @@ describe("executeAutomation agent steps", () => {
 
     expect(runAgent).not.toHaveBeenCalled();
     expect(limitAgentExecution).toHaveBeenCalledTimes(1);
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    const queryCall = queryMock.mock.calls[0]?.[0];
+    if (!queryCall?.options) throw new Error("Expected query call options");
+    expect(queryCall.prompt).toContain("Summarize the open workflow-related Linear issues");
+    const { options } = queryCall;
+    expect(options).toMatchObject({
+      maxTurns: 10,
+      cwd: "/tmp/sketch-runtime-test/workspaces/user-1",
+      permissionMode: "bypassPermissions",
+      settingSources: [],
+      stderr: expect.any(Function),
+    });
+    expect(options.systemPrompt).toContain("You are a workflow step in an automation.");
+    expect(options).not.toHaveProperty("mcpServers");
+    expect(options).not.toHaveProperty("tools");
+    expect(options).not.toHaveProperty("canUseTool");
     expect(params.sendMessage).toHaveBeenCalledWith("light result");
   });
 

@@ -634,6 +634,7 @@ describe("slack/adapter", () => {
       await flush();
 
       expect(sessions.deleteSessionId).toHaveBeenCalledWith(deps.db, "u1");
+      expect(deps.repos.conversations.advanceWatermarkToCurrentMax).toHaveBeenCalledWith(1);
       expect(deps.runAgent).not.toHaveBeenCalled();
       expect(mockBotInstance.postMessage).toHaveBeenCalledWith(
         "D1",

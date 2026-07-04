@@ -13,6 +13,8 @@
 import type { Kysely } from "kysely";
 import type { DB } from "../db/schema";
 
+const SDK_RUNTIME = "sdk";
+
 export async function getSessionId(
   db: Kysely<DB>,
   workspaceKey: string,
@@ -23,6 +25,7 @@ export async function getSessionId(
     .select("session_id")
     .where("workspace_key", "=", workspaceKey)
     .where("thread_key", "=", threadKey ?? "")
+    .where("runtime", "=", SDK_RUNTIME)
     .executeTakeFirst();
   return row?.session_id;
 }
@@ -35,9 +38,9 @@ export async function saveSessionId(
 ): Promise<void> {
   await db
     .insertInto("chat_sessions")
-    .values({ workspace_key: workspaceKey, thread_key: threadKey ?? "", session_id: sessionId })
+    .values({ workspace_key: workspaceKey, thread_key: threadKey ?? "", runtime: SDK_RUNTIME, session_id: sessionId })
     .onConflict((oc) =>
-      oc.columns(["workspace_key", "thread_key"]).doUpdateSet({
+      oc.columns(["workspace_key", "thread_key", "runtime"]).doUpdateSet({
         session_id: sessionId,
       }),
     )
@@ -49,5 +52,6 @@ export async function deleteSessionId(db: Kysely<DB>, workspaceKey: string, thre
     .deleteFrom("chat_sessions")
     .where("workspace_key", "=", workspaceKey)
     .where("thread_key", "=", threadKey ?? "")
+    .where("runtime", "=", SDK_RUNTIME)
     .execute();
 }

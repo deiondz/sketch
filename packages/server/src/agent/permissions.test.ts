@@ -1,3 +1,6 @@
+import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createTestLogger } from "../test-utils";
@@ -98,6 +101,12 @@ describe("createCanUseTool", () => {
       expect(result.message).toContain("outside your workspace");
     });
 
+    it("denies relative path traversal from the process cwd", async () => {
+      const result = await canUseTool("Read", { file_path: "../secrets.txt" });
+      expectDeny(result);
+      expect(result.message).toContain("outside your workspace");
+    });
+
     it("allows when no path provided (defaults to workspace)", async () => {
       const result = await canUseTool("Grep", {});
       expect(result.behavior).toBe("allow");
@@ -112,6 +121,27 @@ describe("createCanUseTool", () => {
       const result = await canUseTool("Read", { file_path: `${WORKSPACE}-evil/secrets.txt` });
       expectDeny(result);
       expect(result.message).toContain("outside your workspace");
+    });
+
+    /**
+     * Current behavior gap: file tool validation uses path.resolve() but not realpath(), so a symlink inside the
+     * workspace that points outside the workspace is still allowed by canUseTool.
+     */
+    it("allows a symlink inside the workspace even when it points outside", async () => {
+      const workspace = await mkdtemp(join(tmpdir(), "sketch-permissions-workspace-"));
+      const outside = await mkdtemp(join(tmpdir(), "sketch-permissions-outside-"));
+      try {
+        await symlink(outside, join(workspace, "escape"));
+        const logger = createTestLogger();
+        const agentTool = createCanUseTool(workspace, logger, undefined);
+
+        const result = await agentTool("Read", { file_path: join(workspace, "escape", "secret.txt") });
+
+        expect(result.behavior).toBe("allow");
+      } finally {
+        await rm(workspace, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+      }
     });
 
     it("denies Read for blocked attachment paths", async () => {
@@ -328,6 +358,12 @@ describe("createCanUseTool", () => {
 
     it("denies command with /data/ prefix outside workspace and claude dir", async () => {
       const result = await canUseTool("Bash", { command: "ls /data/shared" });
+      expectDeny(result);
+      expect(result.message).toContain("must operate within your workspace");
+    });
+
+    it("denies chained commands that reference absolute paths outside the workspace", async () => {
+      const result = await canUseTool("Bash", { command: "echo ok && cat /etc/passwd" });
       expectDeny(result);
       expect(result.message).toContain("must operate within your workspace");
     });

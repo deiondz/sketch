@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
 
-const EXPECTED_MIGRATION_COUNT = 114;
+const EXPECTED_MIGRATION_COUNT = 116;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({
@@ -170,6 +170,8 @@ describe("runMigrations — full sequence", () => {
     expect(names[111]).toBe("116-connector-credential-source");
     expect(names[112]).toBe("117-conversation-message-window-index");
     expect(names[113]).toBe("118-whatsapp-window-keepalives");
+    expect(names[114]).toBe("119-agent-messages");
+    expect(names[115]).toBe("120-chat-session-runtime");
   });
 
   it("creates the entity merge ledger tombstone schema", async () => {
@@ -496,6 +498,51 @@ describe("runMigrations — full sequence", () => {
     }
   });
 
+  it("creates agent_messages and evolves chat_sessions for runtime-scoped sessions", async () => {
+    await runMigrations(db, { quiet: true });
+
+    const agentMessageColumns = await sql<{ name: string; notnull: number }>`PRAGMA table_info(agent_messages)`.execute(
+      db,
+    );
+    expect(agentMessageColumns.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "id", notnull: 0 }),
+        expect.objectContaining({ name: "session_id", notnull: 1 }),
+        expect.objectContaining({ name: "seq", notnull: 1 }),
+        expect.objectContaining({ name: "role", notnull: 1 }),
+        expect.objectContaining({ name: "content", notnull: 1 }),
+        expect.objectContaining({ name: "created_at", notnull: 1 }),
+      ]),
+    );
+
+    const chatSessionColumns = await sql<{ name: string; notnull: number; dflt_value: string | null }>`
+      PRAGMA table_info(chat_sessions)
+    `.execute(db);
+    expect(chatSessionColumns.rows).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "runtime", notnull: 1, dflt_value: "'sdk'" })]),
+    );
+
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "workspace-1", thread_key: "", runtime: "sdk", session_id: "sess-sdk" })
+      .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "workspace-1", thread_key: "", runtime: "aisdk", session_id: "sess-ai" })
+      .execute();
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["runtime", "session_id"])
+      .where("workspace_key", "=", "workspace-1")
+      .orderBy("runtime", "asc")
+      .execute();
+    expect(rows).toEqual([
+      { runtime: "aisdk", session_id: "sess-ai" },
+      { runtime: "sdk", session_id: "sess-sdk" },
+    ]);
+  });
+
   it("running migrations twice is idempotent (only applies each migration once)", async () => {
     await runMigrations(db, { quiet: true });
     await runMigrations(db, { quiet: true });
@@ -566,7 +613,9 @@ describe("runMigrations — incremental upgrade", () => {
         '115-whatsapp-template-mappings-and-provider-events',
         '116-connector-credential-source',
         '117-conversation-message-window-index',
-        '118-whatsapp-window-keepalives'
+        '118-whatsapp-window-keepalives',
+        '119-agent-messages',
+        '120-chat-session-runtime'
       )
     `.execute(db);
     await sql`DROP TABLE agent_output_deliveries`.execute(db);
@@ -574,6 +623,20 @@ describe("runMigrations — incremental upgrade", () => {
     await sql`DROP TABLE whatsapp_provider_events`.execute(db);
     await sql`DROP INDEX idx_conversation_messages_window`.execute(db);
     await sql`DROP TABLE whatsapp_window_keepalives`.execute(db);
+    await sql`DROP TABLE agent_messages`.execute(db);
+    await sql`CREATE TABLE chat_sessions_pre_runtime (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      workspace_key TEXT NOT NULL,
+      thread_key TEXT NOT NULL DEFAULT '',
+      session_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+      UNIQUE(workspace_key, thread_key)
+    )`.execute(db);
+    await sql`INSERT INTO chat_sessions_pre_runtime (id, workspace_key, thread_key, session_id, updated_at)
+      SELECT id, workspace_key, thread_key, session_id, updated_at FROM chat_sessions
+      WHERE runtime = 'sdk'`.execute(db);
+    await sql`DROP TABLE chat_sessions`.execute(db);
+    await sql`ALTER TABLE chat_sessions_pre_runtime RENAME TO chat_sessions`.execute(db);
 
     await expect(runMigrations(db, { quiet: true })).resolves.not.toThrow();
 
@@ -591,7 +654,9 @@ describe("runMigrations — incremental upgrade", () => {
         '115-whatsapp-template-mappings-and-provider-events',
         '116-connector-credential-source',
         '117-conversation-message-window-index',
-        '118-whatsapp-window-keepalives'
+        '118-whatsapp-window-keepalives',
+        '119-agent-messages',
+        '120-chat-session-runtime'
       )
       ORDER BY name ASC
     `.execute(db);
@@ -608,6 +673,8 @@ describe("runMigrations — incremental upgrade", () => {
       { name: "116-connector-credential-source" },
       { name: "117-conversation-message-window-index" },
       { name: "118-whatsapp-window-keepalives" },
+      { name: "119-agent-messages" },
+      { name: "120-chat-session-runtime" },
     ]);
   });
 });

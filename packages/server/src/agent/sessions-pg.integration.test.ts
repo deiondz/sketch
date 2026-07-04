@@ -28,6 +28,16 @@ describe("session persistence on Postgres", () => {
   });
 
   describe("workspace-level sessions (empty string thread_key sentinel)", () => {
+    it.each([
+      { label: "user DM", workspaceKey: "user-U1", threadKey: undefined },
+      { label: "Slack channel thread", workspaceKey: "channel-C1", threadKey: "1111.0000" },
+      { label: "WhatsApp group", workspaceKey: "wa-group-group@g.us", threadKey: undefined },
+    ])("round-trips a $label session", async ({ workspaceKey, threadKey }) => {
+      await saveSessionId(db, workspaceKey, "sess_abc123", threadKey);
+      const result = await getSessionId(db, workspaceKey, threadKey);
+      expect(result).toBe("sess_abc123");
+    });
+
     it("saveSessionId inserts a new session", async () => {
       await saveSessionId(db, "user-U1", "sess_abc123");
       const result = await getSessionId(db, "user-U1");

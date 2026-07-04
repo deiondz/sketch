@@ -18,7 +18,7 @@ import { createTestPgDb, getSharedPgDb } from "../../test-utils";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
 
-const EXPECTED_MIGRATION_COUNT = 114;
+const EXPECTED_MIGRATION_COUNT = 116;
 
 describe("runMigrations on Postgres — full sequence", () => {
   let db!: Kysely<DB>;
@@ -147,6 +147,8 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[111]).toBe("116-connector-credential-source");
     expect(names[112]).toBe("117-conversation-message-window-index");
     expect(names[113]).toBe("118-whatsapp-window-keepalives");
+    expect(names[114]).toBe("119-agent-messages");
+    expect(names[115]).toBe("120-chat-session-runtime");
   });
 
   it("running migrations twice is idempotent", async () => {
@@ -418,10 +420,11 @@ describe("runMigrations on Postgres — full sequence", () => {
     }
   });
 
-  it("creates mcp_servers, chat_sessions, scheduled_tasks, inbox_messages, and conversation tables", async () => {
+  it("creates mcp_servers, chat_sessions, agent_messages, scheduled_tasks, inbox_messages, and conversation tables", async () => {
     for (const table of [
       "mcp_servers",
       "chat_sessions",
+      "agent_messages",
       "scheduled_tasks",
       "inbox_messages",
       "conversations",
@@ -649,6 +652,20 @@ describe("runMigrations on Postgres — chat_sessions schema", () => {
     expect(result.rows[0].column_default).toContain("''");
   });
 
+  it("chat_sessions has runtime NOT NULL with default sdk", async () => {
+    const result = await sql<{ column_name: string; is_nullable: string; column_default: string }>`
+      SELECT column_name, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'chat_sessions'
+        AND column_name = 'runtime'
+    `.execute(db);
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].is_nullable).toBe("NO");
+    expect(result.rows[0].column_default).toContain("'sdk'");
+  });
+
   it("chat_sessions has id as auto-incrementing integer primary key", async () => {
     const result = await sql<{ column_name: string; data_type: string; column_default: string }>`
       SELECT column_name, data_type, column_default
@@ -664,18 +681,18 @@ describe("runMigrations on Postgres — chat_sessions schema", () => {
     expect(result.rows[0].column_default).toMatch(/nextval/i);
   });
 
-  it("UNIQUE constraint on (workspace_key, thread_key) exists", async () => {
+  it("UNIQUE constraint on (workspace_key, thread_key, runtime) exists", async () => {
     const result = await sql<{ constraint_name: string; constraint_type: string }>`
       SELECT tc.constraint_name, tc.constraint_type
       FROM information_schema.table_constraints tc
       WHERE tc.table_schema = 'public'
         AND tc.table_name = 'chat_sessions'
         AND tc.constraint_type = 'UNIQUE'
+        AND tc.constraint_name = 'chat_sessions_workspace_thread_uidx'
     `.execute(db);
 
-    expect(result.rows.length).toBeGreaterThanOrEqual(1);
+    expect(result.rows).toHaveLength(1);
 
-    // Verify the unique constraint covers workspace_key and thread_key
     const constraintName = result.rows[0].constraint_name;
     const columns = await sql<{ column_name: string }>`
       SELECT kcu.column_name
@@ -687,8 +704,7 @@ describe("runMigrations on Postgres — chat_sessions schema", () => {
     `.execute(db);
 
     const colNames = columns.rows.map((r) => r.column_name);
-    expect(colNames).toContain("workspace_key");
-    expect(colNames).toContain("thread_key");
+    expect(colNames).toEqual(["workspace_key", "thread_key", "runtime"]);
   });
 
   it("chat_sessions allows inserting a row with empty string thread_key", async () => {
@@ -705,5 +721,28 @@ describe("runMigrations on Postgres — chat_sessions schema", () => {
 
     expect(row?.thread_key).toBe("");
     expect(row?.session_id).toBe("sess-001");
+  });
+
+  it("chat_sessions allows the same workspace and thread for different runtimes", async () => {
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "runtime-workspace", thread_key: "", runtime: "sdk", session_id: "sess-sdk" })
+      .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "runtime-workspace", thread_key: "", runtime: "aisdk", session_id: "sess-ai" })
+      .execute();
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["runtime", "session_id"])
+      .where("workspace_key", "=", "runtime-workspace")
+      .orderBy("runtime", "asc")
+      .execute();
+
+    expect(rows).toEqual([
+      { runtime: "aisdk", session_id: "sess-ai" },
+      { runtime: "sdk", session_id: "sess-sdk" },
+    ]);
   });
 });
