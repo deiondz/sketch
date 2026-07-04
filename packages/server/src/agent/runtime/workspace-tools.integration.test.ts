@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelMessage, ToolSet } from "ai";
@@ -45,12 +45,17 @@ describe("agent runtime Bash workspace tool", () => {
   });
 
   it("runs scoped commands, blocks out-of-root absolute paths, and truncates output", async () => {
+    await writeFile(join(workspace, "notes.txt"), "notes");
     const tools = createAgentRuntimeWorkspaceTools({ scope });
 
     await expect(executeTool(tools, "Bash", { command: "printf scoped" })).resolves.toMatchObject({
       stdout: "scoped",
       exitCode: 0,
       timedOut: false,
+    });
+    await expect(executeTool(tools, "Bash", { command: "cat ./notes.txt" })).resolves.toMatchObject({
+      stdout: "notes",
+      exitCode: 0,
     });
     await expect(executeTool(tools, "Bash", { command: "cat /etc/passwd" })).rejects.toThrow("allowed workspace roots");
     await expect(
@@ -61,6 +66,20 @@ describe("agent runtime Bash workspace tool", () => {
     ).resolves.toMatchObject({
       stdout: `1234${AGENT_RUNTIME_BASH_TRUNCATION_MARKER}`,
     });
+  });
+
+  it("denies Bash relative traversal before the shell can read outside the workspace", async () => {
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "secret.txt"), "secret");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Bash", { command: "cat ../outside/secret.txt" })).rejects.toThrow(
+      "allowed workspace roots",
+    );
+    await expect(executeTool(tools, "Bash", { command: "cat ../../etc/passwd" })).rejects.toThrow(
+      "allowed workspace roots",
+    );
   });
 
   it("terminates commands that exceed the configured timeout", async () => {

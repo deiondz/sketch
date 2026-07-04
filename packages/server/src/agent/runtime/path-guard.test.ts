@@ -101,6 +101,24 @@ describe("agent runtime path guard", () => {
     });
   });
 
+  it("denies missing-segment parent traversal before a symlink escape", async () => {
+    const outsideDir = join(root, "outside-missing-repro");
+    await mkdir(outsideDir);
+    await symlink(outsideDir, join(workspace, "link"), "dir");
+    const outsideDirRealpath = await realpath(outsideDir);
+
+    const decision = await decideRuntimePathContainment({
+      path: `${workspace}/missing/../link/new.txt`,
+      scope,
+    });
+
+    expect(decision).toMatchObject({
+      behavior: "deny",
+      reason: "outside_allowed_roots",
+      targetRealpath: join(outsideDirRealpath, "new.txt"),
+    });
+  });
+
   it("fails closed on dangling symlinks", async () => {
     await symlink(join(root, "missing-target"), join(workspace, "dangling"));
 
@@ -154,12 +172,39 @@ describe("agent runtime path guard", () => {
   });
 
   it("blocks Bash commands that reference absolute paths outside allowed roots", async () => {
+    await writeFile(join(workspace, "notes.txt"), "notes");
+
     await expect(scanRuntimeBashCommand({ command: `cat ${workspace}/notes.txt`, scope })).resolves.toMatchObject({
       behavior: "allow",
     });
     await expect(scanRuntimeBashCommand({ command: "echo ok && cat /etc/passwd", scope })).resolves.toMatchObject({
       behavior: "deny",
       blockedPath: "/etc/passwd",
+    });
+  });
+
+  it("blocks Bash commands that reference relative paths outside allowed roots", async () => {
+    const outsideDir = join(root, "outside");
+    await mkdir(outsideDir);
+    await writeFile(join(outsideDir, "secret.txt"), "secret");
+    await writeFile(join(workspace, "notes.txt"), "notes");
+
+    await expect(scanRuntimeBashCommand({ command: "cat ./notes.txt", scope })).resolves.toMatchObject({
+      behavior: "allow",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat ../outside/secret.txt", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "../outside/secret.txt",
+    });
+    await expect(scanRuntimeBashCommand({ command: "cat ../../etc/passwd", scope })).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "../../etc/passwd",
+    });
+    await expect(
+      scanRuntimeBashCommand({ command: "printf leak > ../outside/leak.txt", scope }),
+    ).resolves.toMatchObject({
+      behavior: "deny",
+      blockedPath: "../outside/leak.txt",
     });
   });
 

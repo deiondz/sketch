@@ -94,6 +94,19 @@ describe("agent runtime workspace tools", () => {
     ).rejects.toThrow("outside the allowed workspace roots");
   });
 
+  it("denies Write through missing-segment traversal before a symlink escape", async () => {
+    const outside = join(root, "outside-missing");
+    const escapedFile = join(outside, "new.txt");
+    await mkdir(outside);
+    await symlink(outside, join(workspace, "link"), "dir");
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Write", { file_path: `${workspace}/missing/../link/new.txt`, content: "escaped" }),
+    ).rejects.toThrow("outside the allowed workspace roots");
+    await expect(readFile(escapedFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("globs and greps only within validated roots", async () => {
     await mkdir(join(workspace, "src"));
     const tsFile = join(workspace, "src", "a.ts");

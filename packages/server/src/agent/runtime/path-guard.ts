@@ -27,6 +27,7 @@ export interface AgentRuntimeBashPathScanResult {
 }
 
 const ABSOLUTE_PATH_PATTERN = /(?:^|[\s"'=:(])((?:\/[^\s"'`$|&;<>)]*)+)/g;
+const SHELL_TOKEN_PATTERN = /'([^']*)'|"([^"]*)"|([^\s|&;<>]+)/g;
 const GLOB_SYNTAX_PATTERN = /[*?[\]{}]/;
 
 function isInsideDir(filePath: string, dir: string): boolean {
@@ -53,8 +54,7 @@ export async function resolveRealpathWithExistingAncestor(filePath: string): Pro
   let currentPath: string = sep;
   const segments = filePath.split(/[\\/]+/).filter((segment) => segment.length > 0);
 
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index];
+  for (const segment of segments) {
     if (!segment || segment === ".") continue;
     if (segment === "..") {
       currentPath = dirname(currentPath);
@@ -62,20 +62,29 @@ export async function resolveRealpathWithExistingAncestor(filePath: string): Pro
     }
 
     const candidate = currentPath === sep ? `${sep}${segment}` : join(currentPath, segment);
+    let stat: Awaited<ReturnType<typeof lstat>>;
     try {
-      await lstat(candidate);
+      stat = await lstat(candidate);
     } catch (error) {
       if (!(error instanceof Error) || !("code" in error)) return null;
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return resolve(currentPath, segment, ...segments.slice(index + 1));
+      if (code === "ENOENT") {
+        currentPath = candidate;
+        continue;
+      }
       return null;
     }
 
-    try {
-      currentPath = await realpath(candidate);
-    } catch {
-      return null;
+    if (stat.isSymbolicLink()) {
+      try {
+        currentPath = await realpath(candidate);
+      } catch {
+        return null;
+      }
+      continue;
     }
+
+    currentPath = candidate;
   }
 
   return currentPath;
@@ -220,6 +229,39 @@ function extractAbsolutePaths(command: string): string[] {
   return Array.from(paths);
 }
 
+/**
+ * Extracts simple shell path tokens for defense-in-depth relative traversal checks.
+ * This intentionally is not a complete shell parser: it does not expand variables,
+ * command substitutions, eval-generated strings, aliases, functions, or structured
+ * data embedded inside another token. It covers bare and simply quoted argv-style
+ * tokens plus redirection targets, which catches common file commands such as cat,
+ * ls, cp, mv, rm, head, tail, grep, and shell redirects before the workspace shell
+ * can resolve `..` outside the runtime cwd.
+ */
+function extractRelativePathTokens(command: string): string[] {
+  const paths = new Set<string>();
+
+  for (const match of command.matchAll(SHELL_TOKEN_PATTERN)) {
+    const rawToken = match[1] ?? match[2] ?? match[3];
+    if (!rawToken) continue;
+
+    const assignmentValueIndex = rawToken.indexOf("=");
+    const token = (assignmentValueIndex > 0 ? rawToken.slice(assignmentValueIndex + 1) : rawToken).replace(
+      /[),.]+$/,
+      "",
+    );
+    if (!token || token.startsWith("-") || token.startsWith("$") || token.includes("$(") || token.includes("`")) {
+      continue;
+    }
+    if (isAbsolute(token)) continue;
+    if (token === "." || token === ".." || token.startsWith("./") || token.startsWith("../") || token.includes("/")) {
+      paths.add(token);
+    }
+  }
+
+  return Array.from(paths);
+}
+
 export async function scanRuntimeBashCommand(params: {
   command: string;
   scope: AgentRuntimeWorkspaceToolScopePolicy;
@@ -253,6 +295,28 @@ export async function scanRuntimeBashCommand(params: {
         behavior: "deny",
         blockedPath: absolutePath,
         message: `Use visual analysis with this path instead of Bash: ${absolutePath}`,
+      };
+    }
+  }
+
+  for (const relativePath of extractRelativePathTokens(params.command)) {
+    const decision = await decideRuntimePathContainment({
+      path: relativePath,
+      cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+      scope: params.scope,
+    });
+    if (decision.behavior === "deny") {
+      return {
+        behavior: "deny",
+        blockedPath: relativePath,
+        message: `Access denied: Bash commands must operate within the allowed workspace roots: ${relativePath}`,
+      };
+    }
+    if (params.scope.blockedReadPaths.includes(decision.targetRealpath)) {
+      return {
+        behavior: "deny",
+        blockedPath: relativePath,
+        message: `Use visual analysis with this path instead of Bash: ${relativePath}`,
       };
     }
   }
