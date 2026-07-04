@@ -1,0 +1,207 @@
+import { randomUUID } from "node:crypto";
+import { stepCountIs, ToolLoopAgent, type FinishReason, type LanguageModelUsage, type StepResult, type ToolSet } from "ai";
+import type {
+  AgentRuntimeCostSummary,
+  AgentRuntimeEvents,
+  AgentRuntimeMessage,
+  AgentRuntimeResult,
+  AgentRuntimeSessionStore,
+  AgentRuntimeStopReason,
+  AgentRuntimeUsage,
+} from "./contracts";
+import { AgentRuntimeProviderError, isRuntimeAbortError } from "./errors";
+import { computeRuntimeCost } from "./pricing";
+import type { AgentRuntimeProvider } from "./provider";
+import { emptyRuntimeUsage, extractRuntimeModelUsage, mergeRuntimeUsageByModel, usageForModel } from "./usage";
+
+export interface RunAgentRuntimeCoreParams {
+  provider: AgentRuntimeProvider;
+  prompt: string;
+  systemPrompt: string;
+  tools?: ToolSet;
+  maxTurns: number;
+  abortSignal?: AbortSignal;
+  events?: AgentRuntimeEvents;
+  sessionId?: string;
+  sessionStore?: AgentRuntimeSessionStore;
+  persistSession: false;
+  cacheBreakpoints?: boolean;
+}
+
+export const NOOP_AGENT_RUNTIME_SESSION_STORE: AgentRuntimeSessionStore = {
+  async load(): Promise<AgentRuntimeMessage[]> {
+    return [];
+  },
+  async appendTransactional(): Promise<void> {},
+  async reset(): Promise<void> {},
+};
+
+function mapFinishReason(reason: FinishReason | undefined): AgentRuntimeStopReason {
+  if (reason === "stop") return "end_turn";
+  if (reason === "length") return "max_tokens";
+  if (reason === "tool-calls") return "tool_use";
+  if (reason === "error" || reason === "content-filter") return "error";
+  return "unknown";
+}
+
+function objectInput(input: unknown): Record<string, unknown> {
+  return input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function errorName(error: unknown): string | undefined {
+  return error instanceof Error ? error.name : undefined;
+}
+
+async function usageFromResult(params: {
+  provider: AgentRuntimeProvider;
+  resultUsage?: PromiseLike<LanguageModelUsage>;
+  steps?: Array<StepResult<ToolSet>>;
+}): Promise<AgentRuntimeUsage> {
+  if (params.steps && params.steps.length > 0) {
+    return mergeRuntimeUsageByModel(
+      params.steps.map((step) => usageForModel(step.model.modelId, extractRuntimeModelUsage(step.usage))),
+    );
+  }
+
+  if (params.resultUsage) {
+    try {
+      return usageForModel(params.provider.modelId, extractRuntimeModelUsage(await params.resultUsage));
+    } catch {
+      return emptyRuntimeUsage(params.provider.modelId);
+    }
+  }
+
+  return emptyRuntimeUsage(params.provider.modelId);
+}
+
+function costFromUsage(provider: AgentRuntimeProvider, usage: AgentRuntimeUsage): AgentRuntimeCostSummary {
+  return computeRuntimeCost({ provider: provider.provider, usage, costTable: provider.costTable });
+}
+
+async function settleSteps(
+  streamResult: Awaited<ReturnType<ToolLoopAgent["stream"]>> | undefined,
+): Promise<Array<StepResult<ToolSet>>> {
+  if (!streamResult) return [];
+  try {
+    return await streamResult.steps;
+  } catch {
+    return [];
+  }
+}
+
+async function settleFinishReason(
+  streamResult: Awaited<ReturnType<ToolLoopAgent["stream"]>> | undefined,
+): Promise<FinishReason | undefined> {
+  if (!streamResult) return undefined;
+  try {
+    return await streamResult.finishReason;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Promise<AgentRuntimeResult> {
+  const startedAt = Date.now();
+  const sessionId = params.sessionId ?? `aisdk-${randomUUID()}`;
+  await params.events?.onSessionId?.(sessionId);
+
+  let finalText = "";
+  let sawAbort = false;
+  let providerMs = 0;
+  let observedTurns = 0;
+  const preparedPrompt = params.provider.preparePrompt({
+    systemPrompt: params.systemPrompt,
+    prompt: params.prompt,
+    cacheBreakpoints: params.cacheBreakpoints ?? true,
+  });
+  const agent = new ToolLoopAgent({
+    model: params.provider.model,
+    tools: params.tools ?? {},
+    instructions: preparedPrompt.instructions,
+    stopWhen: stepCountIs(params.maxTurns),
+    onToolExecutionStart: async (event) => {
+      await params.events?.onToolStart?.({
+        name: event.toolCall.toolName,
+        input: objectInput(event.toolCall.input),
+      });
+    },
+    onToolExecutionEnd: async (event) => {
+      const toolOutput = event.toolOutput;
+      const toolError = toolOutput.type === "tool-error" ? toolOutput.error : undefined;
+      await params.events?.onToolEnd?.({
+        name: event.toolCall.toolName,
+        input: objectInput(event.toolCall.input),
+        result: toolOutput.type === "tool-result" ? toolOutput.output : undefined,
+        durationMs: event.toolExecutionMs,
+        ...(toolError === undefined
+          ? {}
+          : {
+              error: {
+                message: errorMessage(toolError),
+                name: errorName(toolError),
+              },
+            }),
+      });
+    },
+    onStepEnd: (step) => {
+      observedTurns = Math.max(observedTurns, step.stepNumber + 1);
+      providerMs += step.performance.responseTimeMs;
+    },
+  });
+
+  let streamResult: Awaited<ReturnType<typeof agent.stream>> | undefined;
+
+  try {
+    streamResult = await agent.stream({
+      messages: preparedPrompt.messages,
+      abortSignal: params.abortSignal,
+    });
+
+    for await (const part of streamResult.stream) {
+      if (part.type === "text-delta") {
+        finalText += part.text;
+        await params.events?.onTextDelta?.(part.text);
+      } else if (part.type === "abort") {
+        sawAbort = true;
+      } else if (part.type === "error") {
+        throw part.error;
+      }
+    }
+  } catch (error) {
+    if (!isRuntimeAbortError(error, params.abortSignal)) {
+      throw new AgentRuntimeProviderError({
+        provider: params.provider.provider,
+        modelId: params.provider.modelId,
+        message: `Agent runtime provider failed for ${params.provider.provider}:${params.provider.modelId}`,
+        cause: error,
+      });
+    }
+    sawAbort = true;
+  }
+
+  const steps = await settleSteps(streamResult);
+  const usage = await usageFromResult({
+    provider: params.provider,
+    resultUsage: streamResult?.usage,
+    steps,
+  });
+  const finishReason = await settleFinishReason(streamResult);
+  const stopReason = sawAbort || params.abortSignal?.aborted ? "aborted" : mapFinishReason(finishReason);
+
+  return {
+    sessionId,
+    finalText,
+    stopReason,
+    num_turns: Math.max(observedTurns, steps.length),
+    durations: {
+      totalMs: Date.now() - startedAt,
+      providerMs,
+    },
+    usage,
+    cost: costFromUsage(params.provider, usage),
+  };
+}
