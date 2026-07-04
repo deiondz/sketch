@@ -49,14 +49,20 @@ function realpathExistingPath(filePath: string): string | null {
   }
 }
 
+function rawAbsolutePath(filePath: string): string {
+  if (isAbsolute(filePath)) return filePath;
+  return `${process.cwd()}/${filePath}`;
+}
+
 /**
  * Resolves symlinks in the deepest existing ancestor, then appends any missing
- * tail so Write can still target a new file. Dangling symlinks and permission
- * errors return null so callers deny the tool call.
+ * tail so Write can still target a new file. The input must be raw and absolute:
+ * lexical dot segments are intentionally preserved until after the real ancestor
+ * has resolved, so symlink components are seen before `..` is applied.
  */
 function resolveRealPathWithExistingAncestor(filePath: string): string | null {
   const tail: string[] = [];
-  let currentPath = resolve(filePath);
+  let currentPath = filePath;
 
   while (true) {
     try {
@@ -92,6 +98,22 @@ function commandWords(command: string): string[] {
 
 function hasGlobSyntax(value: string): boolean {
   return /[*?[\]{}]/.test(value);
+}
+
+function hasParentSegment(value: string): boolean {
+  return value.split(/[\\/]+/).includes("..");
+}
+
+function absoluteGlobBase(pattern: string): string {
+  const segments = pattern.split("/");
+  const baseSegments = [""];
+
+  for (const segment of segments.slice(1)) {
+    if (hasGlobSyntax(segment)) break;
+    baseSegments.push(segment);
+  }
+
+  return baseSegments.length === 1 ? "/" : baseSegments.join("/");
 }
 
 function isImageFilePath(filePath: string): boolean {
@@ -133,7 +155,13 @@ export function createCanUseTool(
   const absClaudeDir = claudeDir ? resolve(claudeDir) : null;
   const realAbsWorkspace = realpathExistingPath(resolve(absWorkspace));
   const realAbsClaudeDir = absClaudeDir ? realpathExistingPath(absClaudeDir) : null;
-  const blockedReadPaths = new Set(Array.from(options.blockedReadPaths ?? [], (path) => resolve(path)));
+  const configuredBlockedReadPaths = Array.from(options.blockedReadPaths ?? []);
+  const blockedReadPaths = new Set(configuredBlockedReadPaths.map((path) => resolve(path)));
+  const realBlockedReadPaths = new Set(
+    configuredBlockedReadPaths
+      .map((path) => resolveRealPathWithExistingAncestor(rawAbsolutePath(path)))
+      .filter((path): path is string => path !== null),
+  );
   /**
    * NULL/undefined = no allowlist (legacy or non-agent run). Empty array =
    * deny every tool. Non-empty array = the canonical allowlist. Distinguishing
@@ -157,7 +185,7 @@ export function createCanUseTool(
     if (FILE_TOOLS.includes(toolName)) {
       const rawPath = (input.file_path as string) || (input.path as string) || absWorkspace;
       const filePath = resolve(rawPath);
-      const realFilePath = resolveRealPathWithExistingAncestor(filePath);
+      const realFilePath = resolveRealPathWithExistingAncestor(rawAbsolutePath(rawPath));
       const isInsideWorkspace =
         realFilePath !== null && realAbsWorkspace !== null && isInsideDir(realFilePath, realAbsWorkspace);
       const isInsideClaudeDir =
@@ -171,9 +199,40 @@ export function createCanUseTool(
         };
       }
 
+      if (toolName === "Glob") {
+        const pattern = input.pattern;
+        if (typeof pattern === "string" && hasParentSegment(pattern)) {
+          logger.warn({ toolName, pattern }, "Blocked Glob pattern with parent directory segment");
+          return {
+            behavior: "deny",
+            message: `Access denied: Glob patterns must stay within your workspace ${absWorkspace}`,
+          };
+        }
+
+        if (typeof pattern === "string" && isAbsolute(pattern)) {
+          const patternBase = absoluteGlobBase(pattern);
+          const realPatternBase = resolveRealPathWithExistingAncestor(rawAbsolutePath(patternBase));
+          const patternBaseInsideWorkspace =
+            realPatternBase !== null && realAbsWorkspace !== null && isInsideDir(realPatternBase, realAbsWorkspace);
+          const patternBaseInsideClaudeDir =
+            realPatternBase !== null && realAbsClaudeDir !== null && isInsideDir(realPatternBase, realAbsClaudeDir);
+
+          if (!patternBaseInsideWorkspace && !patternBaseInsideClaudeDir) {
+            logger.warn({ toolName, pattern, patternBase, realPatternBase }, "Blocked Glob pattern outside workspace");
+            return {
+              behavior: "deny",
+              message: `Access denied: Glob patterns must stay within your workspace ${absWorkspace}`,
+            };
+          }
+        }
+      }
+
       if (
         toolName === "Read" &&
-        (blockedReadPaths.has(filePath) || (options.blockImageReads && isImageFilePath(filePath)))
+        (blockedReadPaths.has(filePath) ||
+          (realFilePath !== null && realBlockedReadPaths.has(realFilePath)) ||
+          (options.blockImageReads &&
+            (isImageFilePath(filePath) || (realFilePath !== null && isImageFilePath(realFilePath)))))
       ) {
         logger.warn({ toolName, filePath }, "Blocked Read on attachment that requires VisualAnalysis");
         return {

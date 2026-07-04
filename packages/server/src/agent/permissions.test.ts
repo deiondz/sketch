@@ -99,6 +99,23 @@ describe("createCanUseTool", () => {
       expect(result.behavior).toBe("allow");
     });
 
+    it("allows a relative Glob pattern without parent directory segments", async () => {
+      const result = await canUseTool("Glob", { pattern: "src/**/*.ts" });
+      expect(result.behavior).toBe("allow");
+    });
+
+    it("denies an absolute Glob pattern outside the workspace", async () => {
+      const result = await canUseTool("Glob", { pattern: `${tempRoot}/outside/**/*.ts` });
+      expectDeny(result);
+      expect(result.message).toContain("Glob patterns must stay within your workspace");
+    });
+
+    it("denies a Glob pattern with parent directory segments", async () => {
+      const result = await canUseTool("Glob", { pattern: "../*.ts" });
+      expectDeny(result);
+      expect(result.message).toContain("Glob patterns must stay within your workspace");
+    });
+
     it("denies file_path outside workspace", async () => {
       const result = await canUseTool("Read", { file_path: "/etc/passwd" });
       expectDeny(result);
@@ -166,6 +183,20 @@ describe("createCanUseTool", () => {
       await symlink(outsideDir, join(workspace, "escape"), "dir");
 
       const result = await canUseTool("Read", { file_path: join(workspace, "escape", "secret.txt") });
+
+      expectDeny(result);
+      expect(result.message).toContain("outside your workspace");
+    });
+
+    it("denies parent traversal after a symlinked directory component resolves outside", async () => {
+      const outsideDir = join(tempRoot, "outside-repro");
+      const linkPath = join(workspace, "link");
+      const outsideFile = join(tempRoot, "secret.txt");
+      await mkdir(outsideDir);
+      await writeFile(outsideFile, "secret");
+      await symlink(outsideDir, linkPath, "dir");
+
+      const result = await canUseTool("Read", { file_path: `${linkPath}/../secret.txt` });
 
       expectDeny(result);
       expect(result.message).toContain("outside your workspace");
@@ -297,6 +328,25 @@ describe("createCanUseTool", () => {
       const agentTool = createCanUseTool(workspace, logger, claudeDir, { blockedReadPaths: [blockedPath] });
 
       const result = await agentTool("Read", { file_path: `${workspace}/attachments/../attachments/image.png` });
+
+      expectDeny(result);
+      expect(result.message).toContain("Use mcp__sketch__VisualAnalysis");
+    });
+
+    it("denies Read through a symlink to a blocked image path", async () => {
+      const logger = createTestLogger();
+      const attachmentsDir = join(workspace, "attachments");
+      const blockedPath = join(attachmentsDir, "image.png");
+      const linkPath = join(workspace, "image-link");
+      await mkdir(attachmentsDir);
+      await writeFile(blockedPath, "image");
+      await symlink(blockedPath, linkPath);
+      const agentTool = createCanUseTool(workspace, logger, claudeDir, {
+        blockedReadPaths: [blockedPath],
+        blockImageReads: true,
+      });
+
+      const result = await agentTool("Read", { file_path: linkPath });
 
       expectDeny(result);
       expect(result.message).toContain("Use mcp__sketch__VisualAnalysis");
