@@ -73,6 +73,7 @@ describe("runAgent AI SDK runtime path", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     await db.destroy();
     await rm(workspace, { recursive: true, force: true });
   });
@@ -238,7 +239,34 @@ describe("runAgent AI SDK runtime path", () => {
 
     await runAgent(makeRunParams(model, { agentAllowedTools: null }));
 
-    expect(calledToolNames(model)).toEqual(["Bash", "Edit", "Glob", "Grep", "Read", "Write"]);
+    expect(calledToolNames(model)).toEqual([
+      "Bash",
+      "Edit",
+      "Glob",
+      "Grep",
+      "Read",
+      "Write",
+      "mcp__sketch__GetEntityContext",
+      "mcp__sketch__GetFileContent",
+      "mcp__sketch__GetTeamDirectory",
+      "mcp__sketch__ManageScheduledTasks",
+      "mcp__sketch__ReadChatHistory",
+      "mcp__sketch__ResolveInboxWorkflow",
+      "mcp__sketch__Search",
+      "mcp__sketch__SearchChatHistory",
+      "mcp__sketch__SearchDeliveryTargets",
+      "mcp__sketch__SearchEntities",
+      "mcp__sketch__SearchUsers",
+      "mcp__sketch__SendFileToChat",
+      "mcp__sketch__SendMessageToUser",
+      "mcp__sketch__SendMessageToUsers",
+      "mcp__sketch__SetUserTimezone",
+      "mcp__sketch__UpdateInboxWorkflow",
+      "mcp__sketch__WriteAgentOutput",
+      "mcp__sketch__getProviderConfig",
+      "mcp__sketch__local_claude_session",
+      "mcp__sketch__local_run_command",
+    ]);
   });
 
   it("exposes only explicit allowlist tools that exist in the AI SDK runtime", async () => {
@@ -257,29 +285,209 @@ describe("runAgent AI SDK runtime path", () => {
     expect(calledToolNames(model)).toEqual(["Edit", "Glob", "Grep", "Read", "Write"]);
   });
 
-  it("rejects VisualAnalysis image handling instead of sending native image parts in the AI SDK runtime", async () => {
-    const imagePath = join(workspace, "diagram.png");
-    await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  it("applies the persona allowlist to custom Sketch tools", async () => {
+    const model = textModel();
 
-    await expect(
-      runAgent(
-        makeRunParams(textModel(), {
-          attachments: [
-            {
-              originalName: "diagram.png",
-              mimeType: "image/png",
-              localPath: imagePath,
-              sizeBytes: 4,
-            },
-          ],
-          visionConfig: {
-            apiKey: "sk-or-vision",
-            model: "xiaomi/mimo-v2.5",
-            source: "env",
-            providerMode: "env",
+    await runAgent(makeRunParams(model, { agentAllowedTools: ["mcp__sketch__Search", "mcp__sketch__SendFileToChat"] }));
+
+    expect(calledToolNames(model)).toEqual(["mcp__sketch__Search", "mcp__sketch__SendFileToChat"]);
+  });
+
+  it("drains SendFileToChat uploads from the custom tool collector", async () => {
+    const uploadPath = join(workspace, "report.txt");
+    await writeFile(uploadPath, "ready");
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: "tool-upload",
+                toolName: "mcp__sketch__SendFileToChat",
+                input: JSON.stringify({ file_path: uploadPath }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: undefined },
+                usage: usage(20, 1),
+              },
+            ],
+          }),
+        },
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "text-1" },
+              { type: "text-delta", id: "text-1", delta: "uploaded" },
+              { type: "text-end", id: "text-1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: undefined },
+                usage: usage(10, 2),
+              },
+            ],
+          }),
+        },
+      ],
+    });
+
+    const result = await runAgent(makeRunParams(model));
+
+    expect(result.pendingUploads).toEqual([uploadPath]);
+    expect(result.trace.progressEvents).toContainEqual({
+      kind: "tool_use",
+      toolName: "mcp__sketch__SendFileToChat",
+      input: { file_path: uploadPath },
+    });
+  });
+
+  it("captures integration cards from AI SDK lifecycle tool events", async () => {
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: "tool-bash",
+                toolName: "Bash",
+                input: JSON.stringify({ command: "$CANVAS_CLI search-apps --queries=github --output json" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: undefined },
+                usage: usage(20, 1),
+              },
+            ],
+          }),
+        },
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "text-1" },
+              { type: "text-delta", id: "text-1", delta: "connect github" },
+              { type: "text-end", id: "text-1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: undefined },
+                usage: usage(10, 2),
+              },
+            ],
+          }),
+        },
+      ],
+    });
+    const provider = {
+      type: "canvas",
+      listConnections: vi.fn().mockResolvedValue([]),
+      listApps: vi.fn().mockResolvedValue({
+        apps: [{ id: "github", name: "GitHub", description: "Code hosting" }],
+        pageInfo: { endCursor: null, hasMore: false },
+      }),
+      initiateConnection: vi.fn(),
+      removeConnection: vi.fn(),
+      isBrokerCapable: () => false,
+      getBrokerSpec: () => null,
+    };
+
+    const result = await runAgent(
+      makeRunParams(model, {
+        userEmail: "alice@example.com",
+        loadIntegrationProvider: vi.fn().mockResolvedValue(provider),
+        agentEnv: { CANVAS_CLI: "missing-canvas-cli" },
+      }),
+    );
+
+    expect(provider.listApps).toHaveBeenCalledWith("github", 5, undefined);
+    expect(result.pendingIntegrationConnections).toMatchObject([
+      { appId: "github", appName: "GitHub", state: "connect" },
+    ]);
+  });
+
+  it("uses VisualAnalysis for image handling in the AI SDK runtime when configured", async () => {
+    const imagePath = join(workspace, "diagram.png");
+    await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: "diagram text" } }],
+        usage: { prompt_tokens: 80, completion_tokens: 12, cost: 0.002 },
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const model = new MockLanguageModelV4({
+      provider: "mock-anthropic",
+      modelId: "claude-sonnet-4-6",
+      doStream: [
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: "tool-vision",
+                toolName: "mcp__sketch__VisualAnalysis",
+                input: JSON.stringify({ file_path: imagePath, question: "What is shown?" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: undefined },
+                usage: usage(20, 1),
+              },
+            ],
+          }),
+        },
+        {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "text-1" },
+              { type: "text-delta", id: "text-1", delta: "saw diagram text" },
+              { type: "text-end", id: "text-1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: undefined },
+                usage: usage(10, 2),
+              },
+            ],
+          }),
+        },
+      ],
+    });
+
+    const result = await runAgent(
+      makeRunParams(model, {
+        attachments: [
+          {
+            originalName: "diagram.png",
+            mimeType: "image/png",
+            localPath: imagePath,
+            sizeBytes: 8,
           },
-        }),
-      ),
-    ).rejects.toThrow("AI SDK runtime does not support VisualAnalysis yet");
+        ],
+        visionConfig: {
+          apiKey: "sk-or-vision",
+          model: "xiaomi/mimo-v2.5",
+          source: "env",
+          providerMode: "env",
+        },
+      }),
+    );
+
+    expect(calledToolNames(model)).toContain("mcp__sketch__VisualAnalysis");
+    expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).toContain("mcp__sketch__VisualAnalysis");
+    expect(result.trace.finalText).toBe("saw diagram text");
+    expect(result.auxCostUsd).toBe(0.002);
+    expect(result.rawUsage.auxLlmCalls).toContainEqual(
+      expect.objectContaining({
+        op: "vision",
+        model: "xiaomi/mimo-v2.5",
+        costUsd: 0.002,
+        source: "openrouter",
+      }),
+    );
   });
 });

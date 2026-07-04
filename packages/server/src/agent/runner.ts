@@ -48,6 +48,7 @@ import type {
   AgentRuntimeWorkspaceToolName,
 } from "./runtime/contracts";
 import { runAgentRuntimeCore } from "./runtime/core";
+import { createAgentRuntimeCustomToolEffects, createDefaultAgentRuntimeCustomToolProvider } from "./runtime/custom-tools";
 import { createAgentRuntimeSessionId } from "./runtime/ids";
 import { buildAgentRuntimeUserContent } from "./runtime/messages";
 import { createAgentRuntimeWorkspaceToolScopePolicy } from "./runtime/path-guard";
@@ -375,23 +376,6 @@ export function canUseVisualAnalysisTool(
 }
 
 /**
- * Phase 3a does not expose the SDK VisualAnalysis MCP tool in the AI SDK runtime.
- * The SDK path also avoids native multimodal image parts whenever a vision provider
- * is configured, so this branch either uses text attachment hints or fails clearly
- * instead of sending images through a different model surface.
- */
-function assertAiSdkImageHandlingSupported(params: {
-  hasImages: boolean;
-  visionConfig: VisionConfig | null;
-  visualAnalysisAllowed: boolean;
-}): void {
-  if (!params.hasImages || !params.visionConfig || !params.visualAnalysisAllowed) return;
-  throw new Error(
-    "AI SDK runtime does not support VisualAnalysis yet; disable vision analysis or use the Claude SDK runtime for image attachments.",
-  );
-}
-
-/**
  * Extracts text content from an SDK assistant message. Returns null if the
  * message isn't an assistant message, has no text blocks, or text is only
  * whitespace. Multiple text blocks (rare) are concatenated with newlines.
@@ -686,7 +670,7 @@ export function replaySdkStreamMessages(messages: readonly unknown[]): SdkStream
 
 function hasAgentRuntimeExtensions(extensions?: AgentRuntimeHarnessExtensions): boolean {
   if (!extensions) return false;
-  return Boolean(extensions.customTools || extensions.mcpTools || extensions.skills || extensions.compaction);
+  return Boolean(extensions.skills || extensions.compaction);
 }
 
 async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult> {
@@ -724,16 +708,12 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         return null;
       })
     : null;
+  const transcriptionConfig = resolveTranscriptionConfig(transcriptionSettings);
   const visionConfig = params.visionConfig ?? resolveVisionConfig(process.env, transcriptionSettings);
   const visualAnalysisAllowed = canUseVisualAnalysisTool(visionConfig, params.agentAllowedTools);
   const attachments = params.attachments ?? [];
   const images = attachments.filter(isImageAttachment);
   const nonImages = attachments.filter((attachment) => !isImageAttachment(attachment));
-  assertAiSdkImageHandlingSupported({
-    hasImages: images.length > 0,
-    visionConfig,
-    visualAnalysisAllowed,
-  });
   const systemAppend = buildSystemContext({
     platform: params.responseSurface ?? params.platform,
     deliveryPlatform: params.responseSurface === "web" && params.taskContext ? params.platform : undefined,
@@ -742,12 +722,12 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     botName: params.botName,
     indexedSources,
     agentInstructions: params.agentInstructions,
-    visionAnalysisEnabled: false,
+    visionAnalysisEnabled: visualAnalysisAllowed,
   });
 
   const promptContent =
     images.length > 0 && visionConfig
-      ? userMessage + formatAttachmentsForPrompt(attachments, { visionAnalysisEnabled: false })
+      ? userMessage + formatAttachmentsForPrompt(attachments, { visionAnalysisEnabled: visualAnalysisAllowed })
       : await buildAgentRuntimeUserContent(userMessage, attachments);
   const promptMode = Array.isArray(promptContent) ? "multimodal" : "text";
 
@@ -774,16 +754,34 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
       modelId: params.model ?? providerConfig.modelId,
     });
   }
+  const blockedReadPaths = new Set(params.blockedReadPaths ?? []);
+  if (images.length > 0 && visionConfig && visualAnalysisAllowed) {
+    for (const image of images) {
+      blockedReadPaths.add(image.localPath);
+    }
+  }
+
   const scope = await createAgentRuntimeWorkspaceToolScopePolicy({
     workspaceRoot: absWorkspace,
     orgClaudeDir: params.claudeConfigDir,
-    blockedReadPaths: params.blockedReadPaths ?? [],
+    blockedReadPaths: Array.from(blockedReadPaths),
   });
-  const tools = createAgentRuntimeWorkspaceTools({
+  const workspaceTools = createAgentRuntimeWorkspaceTools({
     scope,
     env: params.agentEnv,
     toolNames: resolveAgentRuntimeWorkspaceToolNames(params.agentAllowedTools),
   });
+  const customToolEffects = createAgentRuntimeCustomToolEffects();
+  const customToolsProvider =
+    params.agentRuntimeExtensions?.customTools ??
+    createDefaultAgentRuntimeCustomToolProvider({
+      effects: customToolEffects,
+      transcriptionEnabled: Boolean(transcriptionConfig),
+      visionAnalysisEnabled: visualAnalysisAllowed,
+      visionConfig,
+    });
+  const customTools = await customToolsProvider.createTools(params);
+  const tools = { ...workspaceTools, ...customTools };
   const baseSessionStore = createDbAgentRuntimeSessionStore(params.db);
   const sessionStore = {
     ...baseSessionStore,
@@ -850,11 +848,12 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         }
       },
       onToolStart: async (event) => {
+        customToolEffects.onToolStart(event);
         await flushIntermediateText();
         const startedAt = Date.now();
         const toolCall: ToolCallRecord = {
           toolName: event.name,
-          skillName: null,
+          skillName: event.name === "Skill" && typeof event.input.skill === "string" ? event.input.skill : null,
           startedAt,
           endedAt: 0,
         };
@@ -868,6 +867,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         }
       },
       onToolEnd: async (event) => {
+        customToolEffects.onToolEnd(event);
         for (let index = toolCalls.length - 1; index >= 0; index -= 1) {
           const toolCall = toolCalls[index];
           if (toolCall.toolName !== event.name || toolCall.endedAt !== 0) continue;
@@ -883,7 +883,13 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   }
 
   const finalText = trailingText.trim() ? trailingText : null;
-  const auxLlmCalls = params.seedAuxCalls ?? [];
+  try {
+    await customToolEffects.collectIntegrationCards(params);
+  } catch (err) {
+    logger.warn({ err }, "Failed to resolve integration cards from agent progress");
+  }
+  const drainedToolEffects = customToolEffects.drain(params);
+  const auxLlmCalls = [...(params.seedAuxCalls ?? []), ...drainedToolEffects.auxLlmCalls];
   const auxCostUsd = sumAuxCost(auxLlmCalls);
   const firstModel = Object.keys(runtimeResult.usage.byModel)[0] ?? provider.modelId;
 
@@ -893,25 +899,28 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
       sessionId,
       sdkCostUsd: runtimeResult.cost.totalUsd,
       auxCostUsd,
-      pendingUploads: 0,
-      pendingIntegrationConnections: 0,
-      automationArtifacts: 0,
+      pendingUploads: drainedToolEffects.pendingUploads.length,
+      pendingIntegrationConnections: drainedToolEffects.pendingIntegrationConnections.length,
+      automationArtifacts: drainedToolEffects.automationArtifacts.length,
       runtime: "aisdk",
     },
     "Agent run completed",
   );
 
   return {
-    messageSent: finalText !== null,
+    messageSent:
+      finalText !== null ||
+      drainedToolEffects.pendingIntegrationConnections.length > 0 ||
+      drainedToolEffects.automationArtifacts.length > 0,
     sessionId,
     costUsd: runtimeResult.cost.totalUsd,
     auxCostUsd,
-    pendingUploads: [],
-    pendingIntegrationConnections: [],
+    pendingUploads: drainedToolEffects.pendingUploads,
+    pendingIntegrationConnections: drainedToolEffects.pendingIntegrationConnections,
     trace: {
       progressEvents,
       finalText,
-      automationArtifacts: [],
+      automationArtifacts: drainedToolEffects.automationArtifacts,
     },
     rawUsage: {
       model: firstModel,
