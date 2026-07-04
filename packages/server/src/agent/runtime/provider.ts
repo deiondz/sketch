@@ -2,14 +2,15 @@ import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleVertex } from "@ai-sdk/google-vertex";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import type { Instructions, ModelMessage, SystemModelMessage, UserModelMessage } from "ai";
+import type { Instructions, ModelMessage, SystemModelMessage, UserContent, UserModelMessage } from "ai";
 import type { SettingsTable } from "../../db/schema";
 import type { AgentRuntimeCostTable, AgentRuntimeProviderFactoryConfig, AgentRuntimeProviderKind } from "./contracts";
 import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "./pricing";
 
 export interface AgentRuntimePromptInput {
   systemPrompt: string;
-  prompt: string;
+  prompt: string | UserContent;
+  messages?: ModelMessage[];
   cacheBreakpoints?: boolean;
 }
 
@@ -80,30 +81,31 @@ function preparePromptWithCache(
   input: AgentRuntimePromptInput,
 ): AgentRuntimePreparedPrompt {
   const promptMessage: UserModelMessage = { role: "user", content: input.prompt };
+  const messages = input.messages ?? [promptMessage];
   if (!input.cacheBreakpoints) {
     return {
       instructions: input.systemPrompt,
-      messages: [promptMessage],
+      messages,
     };
   }
 
   if (provider === "bedrock") {
     return {
       instructions: cachedInstructions("bedrock", input.systemPrompt),
-      messages: withLastMessageCacheControl([promptMessage], provider),
+      messages: withLastMessageCacheControl(messages, provider),
     };
   }
 
   if (provider === "anthropic") {
     return {
       instructions: cachedInstructions("anthropic", input.systemPrompt),
-      messages: withLastMessageCacheControl([promptMessage], provider),
+      messages: withLastMessageCacheControl(messages, provider),
     };
   }
 
   return {
     instructions: input.systemPrompt,
-    messages: [promptMessage],
+    messages,
   };
 }
 

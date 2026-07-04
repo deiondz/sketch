@@ -1,3 +1,4 @@
+import type { ToolSet } from "ai";
 import type { RunAgentParams } from "../runner";
 
 /** Runtime persisted in chat_sessions.runtime. */
@@ -153,6 +154,30 @@ export interface AgentRuntimeSessionStore {
     threadKey?: string;
     runtime: AgentRuntimeKind;
   }): Promise<void>;
+}
+
+export interface AgentRuntimeCustomToolProvider {
+  createTools(params: RunAgentParams): Promise<ToolSet>;
+}
+
+export interface AgentRuntimeMcpToolProvider {
+  createTools(params: RunAgentParams): Promise<ToolSet>;
+}
+
+export interface AgentRuntimeSkillsProvider {
+  createSkillTool(params: RunAgentParams): Promise<ToolSet>;
+}
+
+export interface AgentRuntimeCompactionProvider {
+  compact(params: { sessionId: string; messages: readonly AgentRuntimeMessage[] }): Promise<AgentRuntimeMessage[]>;
+}
+
+/** Phase 3b/4 additive capability seam; Phase 3a does not install silent placeholder tools. */
+export interface AgentRuntimeHarnessExtensions {
+  customTools?: AgentRuntimeCustomToolProvider;
+  mcpTools?: AgentRuntimeMcpToolProvider;
+  skills?: AgentRuntimeSkillsProvider;
+  compaction?: AgentRuntimeCompactionProvider;
 }
 
 /** Explicit provider construction input resolved from settings/env before the runtime starts. */

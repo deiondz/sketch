@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
 import {
   type FinishReason,
   type LanguageModelUsage,
+  type ModelMessage,
   type StepResult,
   ToolLoopAgent,
   type ToolSet,
+  type UserContent,
   stepCountIs,
 } from "ai";
 import type {
@@ -17,13 +18,14 @@ import type {
   AgentRuntimeUsage,
 } from "./contracts";
 import { AgentRuntimeProviderError, isRuntimeAbortError } from "./errors";
+import { createAgentRuntimeSessionId } from "./ids";
 import { computeRuntimeCost } from "./pricing";
 import type { AgentRuntimeProvider } from "./provider";
 import { emptyRuntimeUsage, extractRuntimeModelUsage, mergeRuntimeUsageByModel, usageForModel } from "./usage";
 
 export interface RunAgentRuntimeCoreParams {
   provider: AgentRuntimeProvider;
-  prompt: string;
+  prompt: string | UserContent;
   systemPrompt: string;
   tools?: ToolSet;
   maxTurns: number;
@@ -31,7 +33,7 @@ export interface RunAgentRuntimeCoreParams {
   events?: AgentRuntimeEvents;
   sessionId?: string;
   sessionStore?: AgentRuntimeSessionStore;
-  persistSession: false;
+  persistSession: boolean;
   cacheBreakpoints?: boolean;
 }
 
@@ -61,6 +63,24 @@ function errorMessage(error: unknown): string {
 
 function errorName(error: unknown): string | undefined {
   return error instanceof Error ? error.name : undefined;
+}
+
+function isPersistableModelMessage(value: unknown): value is ModelMessage {
+  if (!value || typeof value !== "object") return false;
+  const role = (value as { role?: unknown }).role;
+  return role === "system" || role === "user" || role === "assistant" || role === "tool";
+}
+
+function toPersistedMessages(params: {
+  nextSeq: number;
+  currentUserMessage: ModelMessage;
+  responseMessages: readonly ModelMessage[];
+}): AgentRuntimeMessage[] {
+  return [params.currentUserMessage, ...params.responseMessages].map((message, index) => ({
+    seq: params.nextSeq + index,
+    role: message.role,
+    content: message,
+  }));
 }
 
 async function usageFromResult(params: {
@@ -113,16 +133,32 @@ async function settleFinishReason(
 
 export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Promise<AgentRuntimeResult> {
   const startedAt = Date.now();
-  const sessionId = params.sessionId ?? `aisdk-${randomUUID()}`;
+  const sessionId = params.sessionId ?? createAgentRuntimeSessionId();
+  if (params.persistSession && !params.sessionStore) {
+    throw new Error("AI SDK session persistence requires an AgentRuntimeSessionStore");
+  }
   await params.events?.onSessionId?.(sessionId);
 
   let finalText = "";
   let sawAbort = false;
   let providerMs = 0;
   let observedTurns = 0;
+  let persistedHistory: AgentRuntimeMessage[] = [];
+  if (params.persistSession && params.sessionStore) {
+    try {
+      persistedHistory = await params.sessionStore.load(sessionId);
+    } catch {
+      persistedHistory = [];
+    }
+  }
+
+  const historyMessages = persistedHistory.map((message) => message.content).filter(isPersistableModelMessage);
+  const nextSeq = persistedHistory.reduce((max, message) => Math.max(max, message.seq), 0) + 1;
+  const currentUserMessage: ModelMessage = { role: "user", content: params.prompt };
   const preparedPrompt = params.provider.preparePrompt({
     systemPrompt: params.systemPrompt,
     prompt: params.prompt,
+    messages: [...historyMessages, currentUserMessage],
     cacheBreakpoints: params.cacheBreakpoints ?? true,
   });
   const agent = new ToolLoopAgent({
@@ -191,6 +227,13 @@ export async function runAgentRuntimeCore(params: RunAgentRuntimeCoreParams): Pr
   }
 
   const steps = await settleSteps(streamResult);
+  const responseMessages = steps.flatMap((step) => step.response.messages).filter(isPersistableModelMessage);
+  if (params.persistSession && params.sessionStore && responseMessages.length > 0) {
+    await params.sessionStore.appendTransactional(
+      sessionId,
+      toPersistedMessages({ nextSeq, currentUserMessage, responseMessages }),
+    );
+  }
   const usage = await usageFromResult({
     provider: params.provider,
     resultUsage: streamResult?.usage,
