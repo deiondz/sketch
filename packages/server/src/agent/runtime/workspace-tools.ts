@@ -282,7 +282,12 @@ async function executeGlob(params: GlobInput & { scope: AgentRuntimeWorkspaceToo
       ? matchesGlob(file.path, params.pattern)
       : matchesGlob(relative(basePath, file.path), params.pattern);
     if (!matches) continue;
-    const guarded = await guardRuntimePath({ path: file.path, scope: params.scope });
+    let guarded: AgentRuntimeGuardedPath;
+    try {
+      guarded = await guardRuntimePath({ path: file.path, scope: params.scope });
+    } catch {
+      continue;
+    }
     filenames.push(guarded.realpath);
   }
   const limited = filenames.slice(0, 100);

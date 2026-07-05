@@ -261,6 +261,24 @@ describe("agent runtime workspace tools", () => {
     await expect(executeTool(tools, "Glob", { pattern: "../*.ts" })).rejects.toThrow("parent directory segments");
   });
 
+  it("Glob skips a symlink resolving outside the workspace instead of failing the whole match", async () => {
+    await mkdir(join(workspace, "src"));
+    const tsFile = join(workspace, "src", "a.ts");
+    await writeFile(tsFile, "export const a = 1;\n");
+    const outside = join(root, "outside-glob");
+    await mkdir(outside);
+    await writeFile(join(outside, "leaked.ts"), "export const leaked = 1;\n");
+    await symlink(join(outside, "leaked.ts"), join(workspace, "src", "escape.ts"));
+    const tsFileRealpath = await realpath(tsFile);
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Glob", { pattern: "src/**/*.ts" })).resolves.toMatchObject({
+      filenames: [tsFileRealpath],
+      numFiles: 1,
+      truncated: false,
+    });
+  });
+
   it("uses SDK workspace tool schema field names", () => {
     const tools = createAgentRuntimeWorkspaceTools({ scope });
     const shapes = Object.fromEntries(
