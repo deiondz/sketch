@@ -25,6 +25,10 @@ async function executeTool(tools: ToolSet, name: string, input: unknown): Promis
   });
 }
 
+interface SmokeTool {
+  toModelOutput?: (options: { toolCallId: string; input: unknown; output: unknown }) => unknown;
+}
+
 describe("agent runtime workspace tools", () => {
   let root: string;
   let workspace: string;
@@ -156,7 +160,13 @@ describe("agent runtime workspace tools", () => {
     ).rejects.toThrow(readBlockedMessage);
     await expect(
       executeTool(tools, "Grep", { pattern: "needle", path: attachmentsDir, output_mode: "content" }),
-    ).rejects.toThrow(readBlockedMessage);
+    ).resolves.toMatchObject({
+      mode: "content",
+      filenames: [],
+      content: "",
+      numFiles: 0,
+      numLines: 0,
+    });
   });
 
   it("blocks image-extension content reads when visual analysis should handle images", async () => {
@@ -175,12 +185,18 @@ describe("agent runtime workspace tools", () => {
     ).rejects.toThrow("VisualAnalysis");
     await expect(
       executeTool(tools, "Grep", { pattern: "needle", path: workspace, output_mode: "content" }),
-    ).rejects.toThrow("VisualAnalysis");
+    ).resolves.toMatchObject({
+      mode: "content",
+      filenames: [],
+      content: "",
+      numFiles: 0,
+    });
   });
 
-  it("allows image-extension reads when visual analysis is not routing images", async () => {
+  it("returns image blocks when native image reads are allowed", async () => {
     const imagePath = join(workspace, "foo.png");
-    await writeFile(imagePath, "image-as-text");
+    const imageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    await writeFile(imagePath, imageBytes);
     const imageAllowedScope = await createAgentRuntimeWorkspaceToolScopePolicy({
       workspaceRoot: workspace,
       orgClaudeDir,
@@ -188,8 +204,20 @@ describe("agent runtime workspace tools", () => {
     });
     const tools = createAgentRuntimeWorkspaceTools({ scope: imageAllowedScope });
 
-    await expect(executeTool(tools, "Read", { file_path: imagePath })).resolves.toMatchObject({
-      file: { content: "     1→image-as-text" },
+    const output = await executeTool(tools, "Read", { file_path: imagePath });
+    expect(output).toEqual({
+      type: "image",
+      file: { base64: imageBytes.toString("base64"), type: "image/png", originalSize: imageBytes.byteLength },
+    });
+    expect((tools.Read as SmokeTool).toModelOutput?.({ toolCallId: "read-image", input: {}, output })).toEqual({
+      type: "content",
+      value: [
+        {
+          type: "file",
+          mediaType: "image/png",
+          data: { type: "data", data: imageBytes.toString("base64") },
+        },
+      ],
     });
   });
 
@@ -206,6 +234,28 @@ describe("agent runtime workspace tools", () => {
     await expect(executeTool(tools, "Read", { file_path: textPath })).resolves.toMatchObject({
       file: { content: "     1→plain text" },
     });
+  });
+
+  it("caps default Read output and truncates very long lines without inflating total lines", async () => {
+    const longLine = "x".repeat(2_100);
+    const filePath = join(workspace, "large.txt");
+    await writeFile(
+      filePath,
+      `${["first", longLine, ...Array.from({ length: 2_000 }, (_, index) => `line-${index}`)].join("\n")}\n`,
+    );
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    const result = await executeTool(tools, "Read", { file_path: filePath });
+
+    expect(result).toMatchObject({
+      type: "text",
+      file: {
+        numLines: 2_000,
+        totalLines: 2_002,
+      },
+    });
+    expect((result as { file: { content: string } }).file.content).toContain("[sketch runtime line truncated]");
+    expect((result as { file: { content: string } }).file.content).not.toContain("line-1999");
   });
 
   it("denies file tools through symlink escapes", async () => {
@@ -276,6 +326,140 @@ describe("agent runtime workspace tools", () => {
       filenames: [tsFileRealpath],
       numFiles: 1,
       truncated: false,
+    });
+  });
+
+  it("does not leak out-of-root symlinks through rg-backed Grep or Glob", async () => {
+    await mkdir(join(workspace, "src"));
+    await writeFile(join(workspace, "src", "safe.txt"), "needle safe\n");
+    const outside = join(root, "outside-rg");
+    await mkdir(outside);
+    await writeFile(join(outside, "secret.txt"), "needle secret\n");
+    await symlink(outside, join(workspace, "src", "outside-dir"), "dir");
+    await symlink(join(outside, "secret.txt"), join(workspace, "src", "outside-file.txt"));
+    const safeRealpath = await realpath(join(workspace, "src", "safe.txt"));
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Grep", { pattern: "needle", path: "src", output_mode: "content" }),
+    ).resolves.toMatchObject({
+      mode: "content",
+      filenames: [safeRealpath],
+      content: `${safeRealpath}:1:needle safe`,
+      numFiles: 1,
+    });
+    await expect(executeTool(tools, "Glob", { pattern: "src/**/*.txt" })).resolves.toMatchObject({
+      filenames: [safeRealpath],
+      numFiles: 1,
+    });
+  });
+
+  it("filters blocked and image files from all rg-backed Grep modes and Glob", async () => {
+    const attachmentsDir = join(workspace, "attachments");
+    await mkdir(attachmentsDir);
+    const safePath = join(attachmentsDir, "safe.txt");
+    const blockedPath = join(attachmentsDir, "blocked.txt");
+    const imagePath = join(attachmentsDir, "chart.png");
+    await writeFile(safePath, "needle safe\n");
+    await writeFile(blockedPath, "needle blocked\n");
+    await writeFile(imagePath, "needle image\n");
+    const safeRealpath = await realpath(safePath);
+    const filteredScope = await createAgentRuntimeWorkspaceToolScopePolicy({
+      workspaceRoot: workspace,
+      orgClaudeDir,
+      blockedReadPaths: [blockedPath],
+      blockImageReads: true,
+    });
+    const tools = createAgentRuntimeWorkspaceTools({ scope: filteredScope });
+
+    await expect(executeTool(tools, "Grep", { pattern: "needle", path: attachmentsDir })).resolves.toMatchObject({
+      mode: "files_with_matches",
+      filenames: [safeRealpath],
+      numFiles: 1,
+    });
+    await expect(
+      executeTool(tools, "Grep", { pattern: "needle", path: attachmentsDir, output_mode: "content" }),
+    ).resolves.toMatchObject({
+      mode: "content",
+      filenames: [safeRealpath],
+      content: `${safeRealpath}:1:needle safe`,
+      numFiles: 1,
+    });
+    await expect(
+      executeTool(tools, "Grep", { pattern: "needle", path: attachmentsDir, output_mode: "count" }),
+    ).resolves.toMatchObject({
+      mode: "count",
+      filenames: [safeRealpath],
+      content: `${safeRealpath}:1`,
+      numFiles: 1,
+      numMatches: 1,
+    });
+    await expect(executeTool(tools, "Glob", { pattern: "attachments/*" })).resolves.toMatchObject({
+      filenames: [safeRealpath],
+      numFiles: 1,
+    });
+  });
+
+  it("matches ripgrep parity cases for type, multiline, ignores, regex errors, windows, and counts", async () => {
+    await mkdir(join(workspace, "src"), { recursive: true });
+    await mkdir(join(workspace, "node_modules", "pkg"), { recursive: true });
+    await mkdir(join(workspace, ".git"));
+    await writeFile(join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+    await writeFile(join(workspace, ".gitignore"), "ignored.rs\n");
+    const rustPath = join(workspace, "src", "lib.rs");
+    const ignoredPath = join(workspace, "ignored.rs");
+    const nodeModulePath = join(workspace, "node_modules", "pkg", "lib.rs");
+    const multilinePath = join(workspace, "src", "multi.txt");
+    const countsPath = join(workspace, "src", "counts.txt");
+    await writeFile(rustPath, "fn main() {}\n");
+    await writeFile(ignoredPath, "fn ignored() {}\n");
+    await writeFile(nodeModulePath, "fn module() {}\n");
+    await writeFile(multilinePath, "alpha\nbeta\n");
+    await writeFile(countsPath, "needle one\nnope\nneedle two\n");
+    const rustRealpath = await realpath(rustPath);
+    const multilineRealpath = await realpath(multilinePath);
+    const countsRealpath = await realpath(countsPath);
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Grep", { pattern: "fn main", type: "rust" })).resolves.toMatchObject({
+      filenames: [rustRealpath],
+      numFiles: 1,
+    });
+    await expect(
+      executeTool(tools, "Grep", { pattern: "alpha.*beta", path: "src", multiline: true, output_mode: "content" }),
+    ).resolves.toMatchObject({
+      filenames: [multilineRealpath],
+      content: expect.stringContaining("alpha"),
+      numFiles: 1,
+    });
+    await expect(executeTool(tools, "Grep", { pattern: "fn", type: "rust" })).resolves.toMatchObject({
+      filenames: [rustRealpath],
+      numFiles: 1,
+    });
+    await expect(executeTool(tools, "Grep", { pattern: "(?<=needle) one", path: "src" })).rejects.toThrow(
+      "look-around",
+    );
+    await expect(
+      executeTool(tools, "Grep", {
+        pattern: "needle",
+        path: "src",
+        output_mode: "content",
+        head_limit: 1,
+        offset: 1,
+      }),
+    ).resolves.toMatchObject({
+      mode: "content",
+      content: `${countsRealpath}:3:needle two`,
+      numLines: 1,
+      appliedLimit: 1,
+      appliedOffset: 1,
+    });
+    await expect(
+      executeTool(tools, "Grep", { pattern: "needle", path: "src", output_mode: "count" }),
+    ).resolves.toMatchObject({
+      mode: "count",
+      content: `${countsRealpath}:2`,
+      numMatches: 2,
     });
   });
 

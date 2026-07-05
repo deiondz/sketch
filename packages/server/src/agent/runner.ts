@@ -843,6 +843,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
         ...params.agentEnv,
       },
       toolNames: resolveAgentRuntimeWorkspaceToolNames(params.agentAllowedTools),
+      logger,
     });
     const customToolEffects = createAgentRuntimeCustomToolEffects();
     const customToolsProvider =

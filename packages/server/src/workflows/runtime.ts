@@ -992,7 +992,7 @@ async function executeAiSdkLightAgentStep(params: AgentStepParams): Promise<unkn
     workspaceRoot: workspaceDir,
     orgClaudeDir: params.config.CLAUDE_CONFIG_DIR,
   });
-  const tools = createAgentRuntimeWorkspaceTools({ scope });
+  const tools = createAgentRuntimeWorkspaceTools({ scope, logger });
   const limitAgentExecution = params.limitAgentExecution ?? (<T>(work: () => Promise<T>) => work());
 
   const result = await limitAgentExecution(() =>

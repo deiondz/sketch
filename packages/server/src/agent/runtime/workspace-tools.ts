@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdir, opendir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, matchesGlob, relative } from "node:path";
+import { accessSync } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 import type {
   BashInput,
   BashOutput,
@@ -16,8 +17,10 @@ import type {
   GrepOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
 import { VISUAL_ANALYSIS_AGENT_TOOL_NAME } from "@sketch/shared";
-import { type ToolSet, tool } from "ai";
+import { rgPath } from "@vscode/ripgrep";
+import { type JSONValue, type Tool, type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
+import type { Logger } from "../../logger";
 import { isImageFilePath } from "../permissions";
 import type { AgentRuntimeWorkspaceToolName, AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
 import {
@@ -32,39 +35,39 @@ export interface AgentRuntimeWorkspaceToolDeps {
   scope: AgentRuntimeWorkspaceToolScopePolicy;
   toolNames?: readonly AgentRuntimeWorkspaceToolName[];
   env?: NodeJS.ProcessEnv;
+  logger?: Pick<Logger, "debug">;
 }
 
-interface CollectedFile {
-  path: string;
-  mtimeMs: number;
-}
+type ToolToModelOutput = NonNullable<Tool["toModelOutput"]>;
 
 const DEFAULT_TOOL_NAMES: readonly AgentRuntimeWorkspaceToolName[] = ["Bash", "Read", "Write", "Edit", "Glob", "Grep"];
 const DEFAULT_BASH_TIMEOUT_MS = 120_000;
 const DEFAULT_BASH_OUTPUT_LIMIT_BYTES = 24_000;
+const MAX_LIVE_OUTPUT_BUFFER_BYTES = DEFAULT_BASH_OUTPUT_LIMIT_BYTES * 8;
 const DEFAULT_GREP_HEAD_LIMIT = 250;
+const DEFAULT_READ_LINE_LIMIT = 2_000;
+const DEFAULT_READ_LINE_CHAR_LIMIT = 2_000;
+const DEFAULT_RG_TIMEOUT_MS = 120_000;
+const PROCESS_KILL_GRACE_MS = 2_000;
+const LONG_LINE_TRUNCATION_MARKER = "[sketch runtime line truncated]";
 export const AGENT_RUNTIME_BASH_TRUNCATION_MARKER = "\n[sketch runtime output truncated]\n";
 export const AGENT_RUNTIME_WORKSPACE_TOOL_PARITY_DELTAS = {
-  Bash: "Phase 3a runs foreground shell commands only; SDK background-task and dangerouslyDisableSandbox inputs/outputs are deferred.",
-  Read: "Phase 3a reads UTF-8 text files with offset/limit; SDK pages plus image/PDF/notebook output variants are deferred.",
+  Bash: "Phase 3a runs foreground shell commands only; SDK background-task inputs/outputs are deferred, and dangerouslyDisableSandbox is intentionally unsupported because this runtime has no OS sandbox to disable.",
+  Read: "Phase 3a reads capped UTF-8 text files with offset/limit and returns native image blocks when image reads are allowed; SDK PDF/notebook output variants are deferred.",
   Write:
     "Phase 3a returns the SDK-required write fields; gitDiff and permission-dialog userModified metadata are deferred.",
   Edit: "Phase 3a preserves SDK uniqueness/not-found semantics and required output fields; gitDiff metadata is deferred.",
-  Glob: "Phase 3a matches SDK pattern/path and mtime sorting, with a bounded filesystem walk before the SDK's 100-result cap.",
-  Grep: "Phase 3a supports the common SDK ripgrep fields with JavaScript regex scanning; multiline and full rg type registry parity are deferred.",
+  Glob: "Phase 3a uses vendored ripgrep for SDK-style ignore-aware matching, then applies runtime containment and read-policy filtering before the SDK's 100-result cap.",
+  Grep: "Phase 3a uses vendored ripgrep for SDK-style regex, multiline, type-registry, ignore-aware, and output-window behavior with runtime containment post-filtering.",
 } satisfies Record<AgentRuntimeWorkspaceToolName, string>;
 
-const TYPE_GLOBS: Record<string, string> = {
-  js: "**/*.js",
-  jsx: "**/*.jsx",
-  ts: "**/*.ts",
-  tsx: "**/*.tsx",
-  py: "**/*.py",
-  md: "**/*.md",
-  json: "**/*.json",
-  yaml: "**/*.{yaml,yml}",
-  yml: "**/*.yml",
-};
+try {
+  accessSync(rgPath);
+} catch (error) {
+  throw new Error(`Vendored ripgrep binary is unavailable at ${rgPath}`, { cause: error });
+}
+
+let rgPathLogged = false;
 
 function enabledToolNames(input?: readonly AgentRuntimeWorkspaceToolName[]): Set<AgentRuntimeWorkspaceToolName> {
   return new Set(input ?? DEFAULT_TOOL_NAMES);
@@ -82,42 +85,19 @@ function assertReadAllowed(path: AgentRuntimeGuardedPath, scope: AgentRuntimeWor
   }
 }
 
+function canReadPath(path: AgentRuntimeGuardedPath, scope: AgentRuntimeWorkspaceToolScopePolicy): boolean {
+  try {
+    assertReadAllowed(path, scope);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function truncateOutput(value: string, limitBytes: number): string {
   const bytes = Buffer.from(value, "utf8");
   if (bytes.byteLength <= limitBytes) return value;
   return `${bytes.subarray(0, limitBytes).toString("utf8")}${AGENT_RUNTIME_BASH_TRUNCATION_MARKER}`;
-}
-
-async function collectFiles(root: string, limit = 2_000): Promise<CollectedFile[]> {
-  const results: CollectedFile[] = [];
-  const pending = [root];
-
-  while (pending.length > 0 && results.length < limit) {
-    const current = pending.pop();
-    if (!current) continue;
-
-    let dir: Awaited<ReturnType<typeof opendir>>;
-    try {
-      dir = await opendir(current);
-    } catch {
-      const info = await stat(current).catch(() => null);
-      if (info?.isFile()) results.push({ path: current, mtimeMs: info.mtimeMs });
-      continue;
-    }
-
-    for await (const entry of dir) {
-      const entryPath = join(current, entry.name);
-      if (entry.isDirectory()) {
-        pending.push(entryPath);
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
-        const info = await stat(entryPath).catch(() => null);
-        results.push({ path: entryPath, mtimeMs: info?.mtimeMs ?? 0 });
-      }
-      if (results.length >= limit) break;
-    }
-  }
-
-  return results.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
 }
 
 async function runBash(params: {
@@ -129,46 +109,139 @@ async function runBash(params: {
   abortSignal?: AbortSignal;
 }): Promise<BashOutput> {
   return await new Promise<BashOutput>((resolvePromise, reject) => {
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutLiveTruncated = false;
+    let stderrLiveTruncated = false;
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let killTimer: NodeJS.Timeout | null = null;
     const child = spawn("/bin/sh", ["-lc", params.command], {
       cwd: params.cwd,
       env: { ...process.env, ...params.env },
-      signal: params.abortSignal,
+      detached: true,
     });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let settled = false;
-    let interrupted = false;
 
-    const timer = setTimeout(() => {
-      interrupted = true;
-      child.kill("SIGTERM");
-    }, params.timeoutMs);
+    const killProcessGroup = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {}
+      }
+    };
 
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    const terminate = (reason: "timeout" | "abort") => {
+      if (reason === "timeout") timedOut = true;
+      if (reason === "abort") aborted = true;
+      killProcessGroup("SIGTERM");
+      killTimer ??= setTimeout(() => killProcessGroup("SIGKILL"), PROCESS_KILL_GRACE_MS);
+    };
+
+    const timer = setTimeout(() => terminate("timeout"), params.timeoutMs);
+    const abortListener = () => terminate("abort");
+    if (params.abortSignal?.aborted) {
+      terminate("abort");
+    } else {
+      params.abortSignal?.addEventListener("abort", abortListener, { once: true });
+    }
+
+    const pushBounded = (
+      target: Buffer[],
+      currentBytes: number,
+      chunk: Buffer,
+    ): { bytes: number; truncated: boolean } => {
+      if (currentBytes >= MAX_LIVE_OUTPUT_BUFFER_BYTES)
+        return { bytes: currentBytes + chunk.byteLength, truncated: true };
+      const remaining = MAX_LIVE_OUTPUT_BUFFER_BYTES - currentBytes;
+      if (chunk.byteLength <= remaining) {
+        target.push(chunk);
+        return { bytes: currentBytes + chunk.byteLength, truncated: false };
+      }
+      target.push(chunk.subarray(0, remaining));
+      return { bytes: currentBytes + chunk.byteLength, truncated: true };
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      const result = pushBounded(stdout, stdoutBytes, chunk);
+      stdoutBytes = result.bytes;
+      stdoutLiveTruncated ||= result.truncated;
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      const result = pushBounded(stderr, stderrBytes, chunk);
+      stderrBytes = result.bytes;
+      stderrLiveTruncated ||= result.truncated;
+    });
 
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      params.abortSignal?.removeEventListener("abort", abortListener);
       reject(error);
     });
 
-    child.on("close", (_exitCode, signal) => {
+    child.on("close", (exitCode, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      params.abortSignal?.removeEventListener("abort", abortListener);
+      const stderrNotices: string[] = [];
+      if (stdoutLiveTruncated) stdout.push(Buffer.from(AGENT_RUNTIME_BASH_TRUNCATION_MARKER, "utf8"));
+      if (stderrLiveTruncated) stderr.push(Buffer.from(AGENT_RUNTIME_BASH_TRUNCATION_MARKER, "utf8"));
+      if (exitCode !== null && exitCode !== 0) {
+        stderrNotices.push(`[sketch runtime command exited with code ${exitCode}]`);
+      }
+      if (signal !== null && !timedOut && !aborted) {
+        stderrNotices.push(`[sketch runtime command terminated by signal ${signal}]`);
+      }
+      if (timedOut) {
+        stderrNotices.push(`[sketch runtime command timed out after ${params.timeoutMs}ms]`);
+      }
+      if (aborted) {
+        stderrNotices.push("[sketch runtime command aborted]");
+      }
+      const stderrText = [Buffer.concat(stderr).toString("utf8"), ...stderrNotices].filter(Boolean).join("\n");
       resolvePromise({
         stdout: truncateOutput(Buffer.concat(stdout).toString("utf8"), params.outputLimitBytes),
-        stderr: truncateOutput(Buffer.concat(stderr).toString("utf8"), params.outputLimitBytes),
-        interrupted: interrupted || signal !== null,
+        stderr: truncateOutput(stderrText, params.outputLimitBytes),
+        interrupted: timedOut || aborted || signal !== null,
       });
     });
   });
 }
 
+function splitFileLines(content: string): string[] {
+  if (content.length === 0) return [];
+  const lines = content.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+function truncateLine(line: string): string {
+  if (line.length <= DEFAULT_READ_LINE_CHAR_LIMIT) return line;
+  return `${line.slice(0, DEFAULT_READ_LINE_CHAR_LIMIT)} ${LONG_LINE_TRUNCATION_MARKER}`;
+}
+
 function lineNumberedContent(lines: readonly string[], startLine: number): string {
-  return lines.map((line, index) => `${String(startLine + index).padStart(6)}→${line}`).join("\n");
+  return lines.map((line, index) => `${String(startLine + index).padStart(6)}→${truncateLine(line)}`).join("\n");
+}
+
+type ImageReadMediaType = Extract<FileReadOutput, { type: "image" }>["file"]["type"];
+
+function imageMediaType(filePath: string): ImageReadMediaType {
+  const extension = extname(filePath).toLowerCase();
+  if (extension === ".jpg" || extension === ".jpeg") return "image/jpeg";
+  if (extension === ".gif") return "image/gif";
+  if (extension === ".webp") return "image/webp";
+  return "image/png";
 }
 
 async function executeRead(params: {
@@ -179,12 +252,27 @@ async function executeRead(params: {
 }): Promise<FileReadOutput> {
   const guarded = await guardRuntimePath({ path: params.file_path, scope: params.scope });
   assertReadAllowed(guarded, params.scope);
+  if (
+    isImageFilePath(guarded.inputPath) ||
+    isImageFilePath(guarded.absolutePath) ||
+    isImageFilePath(guarded.realpath)
+  ) {
+    const data = await readFile(guarded.realpath);
+    return {
+      type: "image",
+      file: {
+        base64: data.toString("base64"),
+        type: imageMediaType(guarded.realpath),
+        originalSize: data.byteLength,
+      },
+    };
+  }
+
   const content = await readFile(guarded.realpath, "utf8");
-  const lines = content.split(/\r?\n/);
+  const lines = splitFileLines(content);
   const startLine = params.offset ?? 1;
   const startIndex = Math.max(startLine - 1, 0);
-  const selected =
-    params.limit === undefined ? lines.slice(startIndex) : lines.slice(startIndex, startIndex + params.limit);
+  const selected = lines.slice(startIndex, startIndex + (params.limit ?? DEFAULT_READ_LINE_LIMIT));
 
   return {
     type: "text",
@@ -195,6 +283,22 @@ async function executeRead(params: {
       startLine,
       totalLines: lines.length,
     },
+  };
+}
+
+function readToModelOutput({ output }: Parameters<ToolToModelOutput>[0]): ReturnType<ToolToModelOutput> {
+  const result = output as FileReadOutput;
+  if (result.type !== "image") return { type: "json", value: result as JSONValue };
+
+  return {
+    type: "content",
+    value: [
+      {
+        type: "file",
+        mediaType: result.file.type,
+        data: { type: "data", data: result.file.base64 },
+      },
+    ],
   };
 }
 
@@ -267,29 +371,219 @@ async function executeWrite(
   };
 }
 
+interface RgResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+}
+
+interface RgSearchRoot {
+  guarded: AgentRuntimeGuardedPath;
+  searchPath: string;
+}
+
+interface RgJsonEvent {
+  type?: string;
+  data?: {
+    path?: { text?: string };
+    lines?: { text?: string };
+    line_number?: number;
+  };
+}
+
+async function runRg(params: {
+  args: readonly string[];
+  cwd: string;
+  timeoutMs?: number;
+  outputLimitBytes?: number;
+}): Promise<RgResult> {
+  return await new Promise<RgResult>((resolvePromise, reject) => {
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let killTimer: NodeJS.Timeout | null = null;
+    const child = spawn(rgPath, [...params.args], {
+      cwd: params.cwd,
+      env: process.env,
+      detached: true,
+    });
+
+    const outputLimitBytes = params.outputLimitBytes ?? MAX_LIVE_OUTPUT_BUFFER_BYTES;
+    const killProcessGroup = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {}
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup("SIGTERM");
+      killTimer ??= setTimeout(() => killProcessGroup("SIGKILL"), PROCESS_KILL_GRACE_MS);
+    }, params.timeoutMs ?? DEFAULT_RG_TIMEOUT_MS);
+    const pushBounded = (target: Buffer[], currentBytes: number, chunk: Buffer) => {
+      if (currentBytes >= outputLimitBytes) return currentBytes + chunk.byteLength;
+      const remaining = outputLimitBytes - currentBytes;
+      target.push(chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining));
+      return currentBytes + chunk.byteLength;
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes = pushBounded(stdout, stdoutBytes, chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBytes = pushBounded(stderr, stderrBytes, chunk);
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      reject(error);
+    });
+    child.on("close", (exitCode, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+        exitCode,
+        signal,
+        timedOut,
+      });
+    });
+  });
+}
+
+function cleanRgError(stderr: string): string {
+  const message = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+  return message || "ripgrep failed";
+}
+
+function assertRgSuccess(result: RgResult): void {
+  if (result.timedOut) throw new Error("ripgrep search timed out");
+  if (result.exitCode === 0 || result.exitCode === 1) return;
+  throw new Error(cleanRgError(result.stderr));
+}
+
+function rgOutputLines(stdout: string): string[] {
+  return stdout.split(/\r?\n/).filter((line) => line.length > 0);
+}
+
+async function resolveRgSearchRoot(params: {
+  path?: string;
+  pattern?: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+}): Promise<RgSearchRoot> {
+  const path = params.path ?? (params.pattern && isAbsolute(params.pattern) ? absoluteGlobBase(params.pattern) : ".");
+  const guarded = await guardRuntimePath({ path, scope: params.scope });
+  const rel = relative(params.scope.allowedRoots.workspaceRoot.realpath, guarded.realpath);
+  const searchPath = rel === "" ? "." : rel;
+  return { guarded, searchPath };
+}
+
+function globPatternForRg(pattern: string, searchRoot: string): string {
+  if (!isAbsolute(pattern)) return pattern;
+  const rel = relative(searchRoot, pattern);
+  return rel === "" ? "*" : rel;
+}
+
+function relativePathForGlob(path: string, basePath: string): string {
+  const rel = relative(basePath, path);
+  return rel.length === 0 ? "." : rel;
+}
+
+async function rgVisibleFileSet(params: {
+  root: RgSearchRoot;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+}): Promise<Set<string>> {
+  const result = await runRg({
+    args: ["--files", "--glob", "!**/node_modules/**", params.root.searchPath],
+    cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+  });
+  assertRgSuccess(result);
+  const visible = new Set<string>();
+  for (const line of rgOutputLines(result.stdout)) {
+    const guarded = await guardRgResultPath({ path: line, scope: params.scope });
+    if (guarded && canReadPath(guarded, params.scope)) visible.add(guarded.realpath);
+  }
+  return visible;
+}
+
+async function guardRgResultPath(params: {
+  path: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+}): Promise<AgentRuntimeGuardedPath | null> {
+  try {
+    return await guardRuntimePath({
+      path: params.path,
+      cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+      scope: params.scope,
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function rgFilteredRealpaths(params: {
+  root: RgSearchRoot;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+  lines: readonly string[];
+  visibleFiles: ReadonlySet<string>;
+}): Promise<string[]> {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const line of params.lines) {
+    const guarded = await guardRgResultPath({ path: line, scope: params.scope });
+    if (!guarded || !params.visibleFiles.has(guarded.realpath) || !canReadPath(guarded, params.scope)) continue;
+    if (seen.has(guarded.realpath)) continue;
+    seen.add(guarded.realpath);
+    paths.push(guarded.realpath);
+  }
+  return paths;
+}
+
 async function executeGlob(params: GlobInput & { scope: AgentRuntimeWorkspaceToolScopePolicy }): Promise<GlobOutput> {
   const startedAt = Date.now();
   await guardRuntimeGlob({ pattern: params.pattern, basePath: params.path, scope: params.scope });
-  const basePath = params.path
-    ? (await guardRuntimePath({ path: params.path, scope: params.scope })).realpath
-    : isAbsolute(params.pattern)
-      ? (await guardRuntimePath({ path: absoluteGlobBase(params.pattern), scope: params.scope })).realpath
-      : params.scope.allowedRoots.workspaceRoot.realpath;
-  const files = await collectFiles(basePath);
-  const filenames: string[] = [];
-  for (const file of files) {
-    const matches = isAbsolute(params.pattern)
-      ? matchesGlob(file.path, params.pattern)
-      : matchesGlob(relative(basePath, file.path), params.pattern);
-    if (!matches) continue;
-    let guarded: AgentRuntimeGuardedPath;
-    try {
-      guarded = await guardRuntimePath({ path: file.path, scope: params.scope });
-    } catch {
-      continue;
-    }
-    filenames.push(guarded.realpath);
-  }
+  const root = await resolveRgSearchRoot({ path: params.path, pattern: params.pattern, scope: params.scope });
+  const visibleFiles = await rgVisibleFileSet({ root, scope: params.scope });
+  const rgPattern = globPatternForRg(params.pattern, root.guarded.realpath);
+  const result = await runRg({
+    args: ["--files", "--glob", rgPattern, "--glob", "!**/node_modules/**", root.searchPath],
+    cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+  });
+  assertRgSuccess(result);
+  const rgRealpaths = await rgFilteredRealpaths({
+    root,
+    scope: params.scope,
+    lines: rgOutputLines(result.stdout),
+    visibleFiles,
+  });
+  const matched = rgRealpaths.filter((path) => {
+    if (isAbsolute(params.pattern)) return matchesGlob(path, params.pattern);
+    return matchesGlob(relativePathForGlob(path, root.guarded.realpath), params.pattern);
+  });
+  const withMtimes = await Promise.all(
+    matched.map(async (path) => ({ path, mtimeMs: (await stat(path).catch(() => null))?.mtimeMs ?? 0 })),
+  );
+  const filenames = withMtimes
+    .sort((left, right) => right.mtimeMs - left.mtimeMs || left.path.localeCompare(right.path))
+    .map((file) => file.path);
   const limited = filenames.slice(0, 100);
 
   return {
@@ -298,11 +592,6 @@ async function executeGlob(params: GlobInput & { scope: AgentRuntimeWorkspaceToo
     filenames: limited,
     truncated: filenames.length > limited.length,
   };
-}
-
-function grepTypeGlob(type?: string): string | null {
-  if (!type) return null;
-  return TYPE_GLOBS[type] ?? `**/*.${type}`;
 }
 
 function applyGrepWindow<T>(items: readonly T[], input: Pick<GrepInput, "head_limit" | "offset">): T[] {
@@ -316,83 +605,116 @@ function grepLinePrefix(filePath: string, lineNumber: number, showLineNumbers: b
   return showLineNumbers ? `${filePath}:${lineNumber}:` : `${filePath}:`;
 }
 
-async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToolScopePolicy }): Promise<GrepOutput> {
-  if (params.multiline) {
-    throw new Error("Grep multiline mode is not supported by the Phase 3a workspace tool implementation");
+function grepContextArgs(params: Pick<GrepInput, "-A" | "-B" | "-C" | "context">): string[] {
+  if (params["-C"] !== undefined) return ["-C", String(params["-C"])];
+  if (params.context !== undefined) return ["-C", String(params.context)];
+  const args: string[] = [];
+  if (params["-A"] !== undefined) args.push("-A", String(params["-A"]));
+  if (params["-B"] !== undefined) args.push("-B", String(params["-B"]));
+  return args;
+}
+
+function grepBaseArgs(params: GrepInput, root: RgSearchRoot): string[] {
+  const args = ["--glob", "!**/node_modules/**", "--with-filename"];
+  if (params["-i"]) args.push("-i");
+  if (params.multiline) args.push("-U", "--multiline-dotall");
+  if (params.glob) args.push("--glob", params.glob);
+  if (params.type) args.push("--type", params.type);
+  return [...args, "--", params.pattern, root.searchPath];
+}
+
+function parseRgJsonEvents(stdout: string): RgJsonEvent[] {
+  const events: RgJsonEvent[] = [];
+  for (const line of rgOutputLines(stdout)) {
+    try {
+      events.push(JSON.parse(line) as RgJsonEvent);
+    } catch {}
+  }
+  return events;
+}
+
+async function parseGrepContent(params: {
+  stdout: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+  visibleFiles: ReadonlySet<string>;
+  showLineNumbers: boolean;
+}): Promise<{ filenames: string[]; contentLines: string[] }> {
+  const filenames: string[] = [];
+  const seen = new Set<string>();
+  const contentLines: string[] = [];
+  let currentFile: string | null = null;
+
+  for (const event of parseRgJsonEvents(params.stdout)) {
+    if (event.type === "begin") {
+      currentFile = null;
+      const rawPath = event.data?.path?.text;
+      if (!rawPath) continue;
+      const guarded = await guardRgResultPath({ path: rawPath, scope: params.scope });
+      if (!guarded || !params.visibleFiles.has(guarded.realpath) || !canReadPath(guarded, params.scope)) continue;
+      currentFile = guarded.realpath;
+      if (!seen.has(currentFile)) {
+        seen.add(currentFile);
+        filenames.push(currentFile);
+      }
+      continue;
+    }
+
+    if ((event.type === "match" || event.type === "context") && currentFile) {
+      const lineNumber = event.data?.line_number ?? 0;
+      const text = (event.data?.lines?.text ?? "").replace(/\r?\n$/, "");
+      contentLines.push(`${grepLinePrefix(currentFile, lineNumber, params.showLineNumbers)}${text}`);
+    }
   }
 
+  return { filenames, contentLines };
+}
+
+async function parseGrepCounts(params: {
+  stdout: string;
+  scope: AgentRuntimeWorkspaceToolScopePolicy;
+  visibleFiles: ReadonlySet<string>;
+}): Promise<Array<{ file: string; count: number }>> {
+  const counts: Array<{ file: string; count: number }> = [];
+  for (const line of rgOutputLines(params.stdout)) {
+    const separator = line.lastIndexOf(":");
+    if (separator === -1) continue;
+    const rawPath = line.slice(0, separator);
+    const count = Number(line.slice(separator + 1));
+    if (!Number.isFinite(count)) continue;
+    const guarded = await guardRgResultPath({ path: rawPath, scope: params.scope });
+    if (!guarded || !params.visibleFiles.has(guarded.realpath) || !canReadPath(guarded, params.scope)) continue;
+    counts.push({ file: guarded.realpath, count });
+  }
+  return counts;
+}
+
+async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToolScopePolicy }): Promise<GrepOutput> {
   const guardedRoot = await guardRuntimePath({
     path: params.path ?? params.scope.allowedRoots.workspaceRoot.path,
     scope: params.scope,
   });
+  const root: RgSearchRoot = {
+    guarded: guardedRoot,
+    searchPath: relative(params.scope.allowedRoots.workspaceRoot.realpath, guardedRoot.realpath) || ".",
+  };
+
   if (params.glob) {
     await guardRuntimeGlob({ pattern: params.glob, basePath: guardedRoot.realpath, scope: params.scope });
   }
 
-  const typeGlob = grepTypeGlob(params.type);
-  const regex = new RegExp(params.pattern, params["-i"] ? "i" : "");
-  const files = await collectFiles(guardedRoot.realpath);
-  const before = params["-B"] ?? params["-C"] ?? params.context ?? 0;
-  const after = params["-A"] ?? params["-C"] ?? params.context ?? 0;
   const outputMode = params.output_mode ?? "files_with_matches";
-  const matchingFiles = new Set<string>();
-  const contentLines: string[] = [];
-  const counts: Array<{ file: string; count: number }> = [];
-
-  for (const file of files) {
-    const pathFromRoot = relative(guardedRoot.realpath, file.path);
-    if (params.glob && !matchesGlob(pathFromRoot, params.glob)) continue;
-    if (typeGlob && !matchesGlob(pathFromRoot, typeGlob)) continue;
-
-    let content: string;
-    let guardedFile: Awaited<ReturnType<typeof guardRuntimePath>>;
-    try {
-      guardedFile = await guardRuntimePath({ path: file.path, scope: params.scope });
-    } catch {
-      continue;
-    }
-    assertReadAllowed(guardedFile, params.scope);
-    try {
-      content = await readFile(guardedFile.realpath, "utf8");
-    } catch {
-      continue;
-    }
-
-    const lines = content.split(/\r?\n/);
-    const matchedIndexes: number[] = [];
-    for (const [index, line] of lines.entries()) {
-      regex.lastIndex = 0;
-      if (regex.test(line)) matchedIndexes.push(index);
-    }
-    if (matchedIndexes.length === 0) continue;
-
-    matchingFiles.add(guardedFile.realpath);
-    counts.push({ file: guardedFile.realpath, count: matchedIndexes.length });
-
-    if (outputMode === "content") {
-      const included = new Set<number>();
-      for (const index of matchedIndexes) {
-        for (
-          let lineIndex = Math.max(0, index - before);
-          lineIndex <= Math.min(lines.length - 1, index + after);
-          lineIndex += 1
-        ) {
-          included.add(lineIndex);
-        }
-      }
-      for (const index of Array.from(included).sort((a, b) => a - b)) {
-        contentLines.push(
-          `${grepLinePrefix(guardedFile.realpath, index + 1, params["-n"] ?? true)}${lines[index] ?? ""}`,
-        );
-      }
-    }
-  }
-
-  const filenames = Array.from(matchingFiles);
+  const visibleFiles = await rgVisibleFileSet({ root, scope: params.scope });
   const appliedOffset = params.offset ?? 0;
   const appliedLimit = params.head_limit ?? DEFAULT_GREP_HEAD_LIMIT;
 
   if (outputMode === "count") {
+    const result = await runRg({
+      args: ["-c", ...grepBaseArgs(params, root)],
+      cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+    });
+    assertRgSuccess(result);
+    const counts = await parseGrepCounts({ stdout: result.stdout, scope: params.scope, visibleFiles });
+    const filenames = counts.map((entry) => entry.file);
     const countLines = applyGrepWindow(
       counts.map((entry) => `${entry.file}:${entry.count}`),
       params,
@@ -410,11 +732,23 @@ async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToo
   }
 
   if (outputMode === "content") {
+    const result = await runRg({
+      args: ["--json", ...grepContextArgs(params), ...grepBaseArgs(params, root)],
+      cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+    });
+    assertRgSuccess(result);
+    const parsed = await parseGrepContent({
+      stdout: result.stdout,
+      scope: params.scope,
+      visibleFiles,
+      showLineNumbers: params["-n"] ?? true,
+    });
+    const contentLines = parsed.contentLines;
     const limitedLines = applyGrepWindow(contentLines, params);
     return {
       mode: "content",
-      numFiles: filenames.length,
-      filenames,
+      numFiles: parsed.filenames.length,
+      filenames: parsed.filenames,
       content: limitedLines.join("\n"),
       numLines: limitedLines.length,
       numMatches: contentLines.length,
@@ -422,6 +756,18 @@ async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToo
       appliedOffset,
     };
   }
+
+  const result = await runRg({
+    args: ["--files-with-matches", ...grepBaseArgs(params, root)],
+    cwd: params.scope.allowedRoots.workspaceRoot.realpath,
+  });
+  assertRgSuccess(result);
+  const filenames = await rgFilteredRealpaths({
+    root,
+    scope: params.scope,
+    lines: rgOutputLines(result.stdout),
+    visibleFiles,
+  });
 
   return {
     mode: "files_with_matches",
@@ -433,6 +779,11 @@ async function executeGrep(params: GrepInput & { scope: AgentRuntimeWorkspaceToo
 }
 
 export function createAgentRuntimeWorkspaceTools(deps: AgentRuntimeWorkspaceToolDeps): ToolSet {
+  if (!rgPathLogged) {
+    deps.logger?.debug({ rgPath }, "Agent runtime vendored ripgrep resolved");
+    rgPathLogged = true;
+  }
+
   const enabled = enabledToolNames(deps.toolNames);
   const tools: ToolSet = {};
 
@@ -446,6 +797,7 @@ export function createAgentRuntimeWorkspaceTools(deps: AgentRuntimeWorkspaceTool
       }),
       execute: async ({ file_path, offset, limit }: FileReadInput) =>
         executeRead({ file_path, offset, limit, scope: deps.scope }),
+      toModelOutput: readToModelOutput,
     });
   }
 
@@ -511,7 +863,8 @@ export function createAgentRuntimeWorkspaceTools(deps: AgentRuntimeWorkspaceTool
         timeout: z.number().int().positive().max(600_000).optional(),
         description: z.string().optional(),
       }),
-      execute: async ({ command, timeout }: BashInput, options) => {
+      execute: async ({ command, timeout, description }: BashInput, options) => {
+        deps.logger?.debug({ toolName: "Bash", description }, "Agent runtime Bash tool invoked");
         const scan = await scanRuntimeBashCommand({
           command,
           scope: deps.scope,

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelMessage, ToolSet } from "ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRuntimeWorkspaceToolScopePolicy } from "./contracts";
 import { createAgentRuntimeWorkspaceToolScopePolicy } from "./path-guard";
 import { AGENT_RUNTIME_BASH_TRUNCATION_MARKER, createAgentRuntimeWorkspaceTools } from "./workspace-tools";
@@ -63,6 +63,28 @@ describe("agent runtime Bash workspace tool", () => {
       }),
     ).resolves.toMatchObject({
       stdout: expect.stringContaining(AGENT_RUNTIME_BASH_TRUNCATION_MARKER),
+    });
+  });
+
+  it("bounds live output buffering before returning the final truncated output", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Bash", {
+        command: "node -e \"process.stdout.write('x'.repeat(300000))\"",
+      }),
+    ).resolves.toMatchObject({
+      stdout: expect.stringContaining(AGENT_RUNTIME_BASH_TRUNCATION_MARKER),
+      interrupted: false,
+    });
+  });
+
+  it("reports non-zero exits without marking them as timeout interruptions", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(executeTool(tools, "Bash", { command: "printf failure >&2; exit 7" })).resolves.toMatchObject({
+      stderr: expect.stringContaining("exited with code 7"),
+      interrupted: false,
     });
   });
 
@@ -153,6 +175,33 @@ describe("agent runtime Bash workspace tool", () => {
       }),
     ).resolves.toMatchObject({
       interrupted: true,
+      stderr: expect.stringContaining("timed out"),
     });
+  });
+
+  it("SIGKILLs a SIGTERM-ignoring command group and still resolves", async () => {
+    const tools = createAgentRuntimeWorkspaceTools({ scope });
+
+    await expect(
+      executeTool(tools, "Bash", {
+        command: "node -e \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)\"",
+        timeout: 50,
+      }),
+    ).resolves.toMatchObject({
+      interrupted: true,
+      stderr: expect.stringContaining("timed out"),
+    });
+  });
+
+  it("logs the Bash description as tool metadata", async () => {
+    const logger = { debug: vi.fn() };
+    const tools = createAgentRuntimeWorkspaceTools({ scope, logger });
+
+    await executeTool(tools, "Bash", { command: "printf ok", description: "Print an ok sentinel" });
+
+    expect(logger.debug).toHaveBeenCalledWith(
+      { toolName: "Bash", description: "Print an ok sentinel" },
+      "Agent runtime Bash tool invoked",
+    );
   });
 });

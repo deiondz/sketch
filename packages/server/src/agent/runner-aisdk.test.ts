@@ -952,7 +952,26 @@ describe("runAgent AI SDK runtime path", () => {
 
     expect(calledToolNames(model)).toEqual(["Read"]);
     expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).not.toContain("mcp__sketch__VisualAnalysis");
-    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("image-as-text");
+    expect(model.doStreamCalls[1]?.prompt).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          content: expect.arrayContaining([
+            expect.objectContaining({
+              output: expect.objectContaining({
+                type: "content",
+                value: [
+                  {
+                    type: "file",
+                    mediaType: "image/png",
+                    data: { type: "data", data: Buffer.from("image-as-text").toString("base64") },
+                  },
+                ],
+              }),
+            }),
+          ]),
+        }),
+      ]),
+    );
     expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).not.toContain("visual analysis");
     expect(result.trace.finalText).toBe("read image directly");
   });
