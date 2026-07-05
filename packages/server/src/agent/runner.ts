@@ -66,6 +66,7 @@ import {
 } from "./runtime/skills";
 import { createAgentRuntimeWorkspaceTools } from "./runtime/workspace-tools";
 import {
+  assertSessionIdBelongsToRuntimeWorkspace,
   deleteSessionId,
   getSessionId,
   getSessionIdForRuntime,
@@ -357,6 +358,7 @@ export interface RunAgentParams {
 }
 
 const DEFAULT_RUN_TOOLS: readonly string[] = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill"];
+const WEB_TOOL_NAMES: readonly string[] = ["WebSearch", "WebFetch"];
 const AGENT_RUNTIME_WORKSPACE_TOOL_NAMES: readonly AgentRuntimeWorkspaceToolName[] = [
   "Bash",
   "Read",
@@ -372,6 +374,15 @@ function resolveSdkBuiltInTools(agentAllowedTools?: string[] | null): readonly s
     : DEFAULT_RUN_TOOLS;
 }
 
+function resolveAiSdkOmittedWebTools(agentAllowedTools?: string[] | null): readonly string[] {
+  const sdkBuiltInTools = new Set(resolveSdkBuiltInTools(agentAllowedTools));
+  return WEB_TOOL_NAMES.filter((name) => sdkBuiltInTools.has(name));
+}
+
+/**
+ * The AI SDK runtime owns only workspace tools directly. WebSearch/WebFetch are deliberately not ported here;
+ * web access should arrive through Canvas CLI/MCP rather than silent placeholder tools.
+ */
 function resolveAgentRuntimeWorkspaceToolNames(
   agentAllowedTools?: string[] | null,
 ): readonly AgentRuntimeWorkspaceToolName[] {
@@ -703,6 +714,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const absWorkspace = resolve(workspaceDir);
   let sessionId = params.resumeSessionId;
   let usedExistingSession = sessionId !== undefined;
+  const hasExplicitSessionId = Boolean(params.resumeSessionId);
 
   if (!isFresh && !sessionId) {
     sessionId = await getSessionIdForRuntime(params.db, params.workspaceKey, params.threadTs, "aisdk");
@@ -713,8 +725,16 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     sessionId = createAgentRuntimeSessionId();
   }
 
+  if (hasExplicitSessionId) {
+    await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, sessionId, "aisdk");
+  }
+
   if (persistTranscript) {
     await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
+  }
+
+  if (hasExplicitSessionId) {
+    await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, sessionId, "aisdk");
   }
 
   const indexedSources = await listIndexedSourcesForPrompt(params.db).catch((err) => {
@@ -730,6 +750,17 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const transcriptionConfig = resolveTranscriptionConfig(transcriptionSettings);
   const visionConfig = params.visionConfig ?? resolveVisionConfig(process.env, transcriptionSettings);
   const visualAnalysisAllowed = canUseVisualAnalysisTool(visionConfig, params.agentAllowedTools);
+  const omittedWebTools = resolveAiSdkOmittedWebTools(params.agentAllowedTools);
+  if (omittedWebTools.length > 0) {
+    logger.info(
+      {
+        runtime: "aisdk",
+        omittedTools: omittedWebTools,
+        agentAllowedToolsConfigured: params.agentAllowedTools !== undefined && params.agentAllowedTools !== null,
+      },
+      "AI SDK runtime omitted unavailable web tools",
+    );
+  }
   const attachments = params.attachments ?? [];
   const images = attachments.filter(isImageAttachment);
   const nonImages = attachments.filter((attachment) => !isImageAttachment(attachment));
@@ -742,6 +773,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     indexedSources,
     agentInstructions: params.agentInstructions,
     visionAnalysisEnabled: visualAnalysisAllowed,
+    directWebToolsUnavailable: omittedWebTools.length > 0,
   });
   const claudeMdContext = await loadAgentRuntimeClaudeMdContext({
     orgClaudeDir: params.claudeConfigDir,

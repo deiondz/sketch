@@ -272,6 +272,68 @@ describe("agent invoke API on the aisdk runtime", () => {
     });
   });
 
+  it("rejects cross-workspace reuse of the same explicit aisdk sessionId", async () => {
+    const { requester, target } = await seedTenant(db);
+    const otherTarget = await createUserRepository(db).create({
+      name: "Other Target",
+      email: "other-target@test.com",
+      emailVerified: true,
+      slackUserId: "SOTHER",
+    });
+    const explicitSessionId = "invoke-cross-workspace-default";
+    const model = textSequenceModel(["first workspace answer", "second workspace answer"]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      runAgent: makeAiSdkRunAgent(model),
+      buildMcpServers: async () => ({}),
+    });
+
+    const firstRes = await app.request("/api/agent-runs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({
+        requesterUserId: requester.id,
+        sessionId: explicitSessionId,
+        message: "remember workspace one",
+        target: { type: "user", userId: target.id },
+      }),
+    });
+    expect(firstRes.status).toBe(200);
+    const firstCompleted = sseData(await firstRes.text(), "completed");
+    expect(firstCompleted.finalText).toBe("first workspace answer");
+
+    const secondRes = await app.request("/api/agent-runs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({
+        requesterUserId: requester.id,
+        sessionId: explicitSessionId,
+        message: "workspace two should not see workspace one",
+        target: { type: "user", userId: otherTarget.id },
+      }),
+    });
+    expect(secondRes.status).toBe(200);
+    const secondText = await secondRes.text();
+    expect(sseData(secondText, "completed")).toBeUndefined();
+    expect(sseData(secondText, "error")).toMatchObject({
+      error: {
+        code: "RUN_FAILED",
+        message: `Session id belongs to another workspace: ${explicitSessionId}`,
+      },
+    });
+
+    expect(model.doStreamCalls).toHaveLength(1);
+    const rows = await createAgentMessagesRepository(db).loadBySession(explicitSessionId);
+    expect(rows.map((row) => row.role)).toEqual(["user", "assistant"]);
+    await expect(
+      db
+        .selectFrom("chat_sessions")
+        .select(["workspace_key", "runtime", "session_id"])
+        .where("session_id", "=", explicitSessionId)
+        .execute(),
+    ).resolves.toEqual([{ workspace_key: target.id, runtime: "aisdk", session_id: explicitSessionId }]);
+  });
+
   it("surfaces an aisdk run failure as an SSE error without persisting a transcript", async () => {
     const { requester, target } = await seedTenant(db);
     const model = errorModel();

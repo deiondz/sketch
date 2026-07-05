@@ -330,6 +330,7 @@ export function buildSystemContext(params: {
   indexedSources?: Array<{ source: string; fileCount: number }>;
   agentInstructions?: string | null;
   visionAnalysisEnabled?: boolean;
+  directWebToolsUnavailable?: boolean;
 }): string {
   const sections: string[] = [];
 
@@ -476,6 +477,15 @@ export function buildSystemContext(params: {
     "",
     "You can read, write, and execute files within your workspace and the shared org directory. NEVER access files outside these two directories.",
   );
+
+  if (params.directWebToolsUnavailable) {
+    sections.push(
+      "",
+      "## Runtime",
+      "",
+      "Direct WebSearch and WebFetch tools are not available in this runtime. Do not claim to have searched or fetched the web directly; use connected MCP or CLI capabilities such as Canvas CLI when they are available.",
+    );
+  }
 
   const indexedSources = params.indexedSources ?? [];
   if (indexedSources.length > 0) {

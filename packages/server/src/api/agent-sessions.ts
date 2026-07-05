@@ -21,17 +21,22 @@ async function loadSdkSessionMessages(sessionId: string): Promise<unknown[]> {
 export function agentSessionRoutes(db: Kysely<DB>, deps: { logger?: Pick<Logger, "warn"> } = {}) {
   const routes = new Hono();
 
+  /**
+   * API-key-only admin transcript read. This intentionally resolves by externally visible session id across
+   * workspaces; the AI SDK run path rejects cross-workspace reuse before agent_messages can mix active transcripts.
+   */
   routes.get("/:sessionId/messages", async (c) => {
     const sessionId = c.req.param("sessionId");
     if (!sessionId) {
       return c.json(badRequest("VALIDATION_ERROR", "Session ID is required"), 400);
     }
 
-    const session = await db
+    const sessions = await db
       .selectFrom("chat_sessions")
       .select(["runtime", "session_id"])
       .where("session_id", "=", sessionId)
-      .executeTakeFirst();
+      .execute();
+    const session = sessions.find((row) => row.runtime === "aisdk") ?? sessions[0];
 
     if (session?.runtime === "aisdk") {
       const messages = await createAgentMessagesRepository(db).loadBySession(sessionId);

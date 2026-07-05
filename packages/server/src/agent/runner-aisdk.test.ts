@@ -540,6 +540,52 @@ describe("runAgent AI SDK runtime path", () => {
     expect(calledToolNames(model)).toEqual(["Grep", "Read"]);
   });
 
+  it("adds a no-web-tools runtime note and logs when AI SDK omits allowlisted web tools", async () => {
+    const model = textModel();
+    const capture: { systemPrompt?: string } = {};
+    const logger = createTestLogger();
+    const infoSpy = vi.spyOn(logger, "info");
+
+    await runAgent(
+      makeRunParams(model, {
+        logger,
+        agentAllowedTools: ["Read", "WebSearch", "WebFetch"],
+        agentRuntimeProvider: capturingProvider(model, capture),
+      }),
+    );
+
+    expect(calledToolNames(model)).toEqual(["Read"]);
+    expect(capture.systemPrompt).toContain("Direct WebSearch and WebFetch tools are not available in this runtime");
+    expect(capture.systemPrompt).toContain("Do not claim to have searched or fetched the web directly");
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtime: "aisdk",
+        omittedTools: ["WebSearch", "WebFetch"],
+        agentAllowedToolsConfigured: true,
+      }),
+      "AI SDK runtime omitted unavailable web tools",
+    );
+  });
+
+  it("does not add the no-web-tools note or log when the AI SDK allowlist excludes web tools", async () => {
+    const model = textModel();
+    const capture: { systemPrompt?: string } = {};
+    const logger = createTestLogger();
+    const infoSpy = vi.spyOn(logger, "info");
+
+    await runAgent(
+      makeRunParams(model, {
+        logger,
+        agentAllowedTools: ["Read"],
+        agentRuntimeProvider: capturingProvider(model, capture),
+      }),
+    );
+
+    expect(calledToolNames(model)).toEqual(["Read"]);
+    expect(capture.systemPrompt).not.toContain("Direct WebSearch and WebFetch tools are not available");
+    expect(infoSpy).not.toHaveBeenCalledWith(expect.anything(), "AI SDK runtime omitted unavailable web tools");
+  });
+
   it("does not register Bash when the persona allowlist excludes it", async () => {
     const model = textModel();
 

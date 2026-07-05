@@ -878,6 +878,33 @@ describe("agent invoke API", () => {
     expect(body.messages[0].createdAt).toEqual(expect.any(String));
   });
 
+  it("treats AI SDK transcript reads as API-key-only admin reads across workspaces", async () => {
+    await seedTenant(db);
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-other-workspace", thread_key: "", runtime: "aisdk", session_id: "sess-ai-admin" })
+      .execute();
+    await createAgentMessagesRepository(db).appendBatch([
+      { sessionId: "sess-ai-admin", seq: 1, role: "user", content: { role: "user", content: "admin read" } },
+    ]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+    });
+
+    const res = await app.request("/api/agent-sessions/sess-ai-admin/messages", {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: true,
+      version: 1,
+      runtime: "aisdk",
+      sessionId: "sess-ai-admin",
+      messages: [{ seq: 1, role: "user", content: { role: "user", content: "admin read" } }],
+    });
+  });
+
   it("rejects transcript requests authenticated only by a local session cookie", async () => {
     const { requester } = await seedTenant(db);
     const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {

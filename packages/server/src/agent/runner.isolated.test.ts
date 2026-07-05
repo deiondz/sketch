@@ -436,6 +436,30 @@ describe("runAgent", () => {
     expect(callArgs.options.systemPrompt).not.toContain("Alice");
   });
 
+  it("passes allowlisted WebSearch and WebFetch through to the Claude SDK runtime without a degradation note", async () => {
+    const { query } = await import("@anthropic-ai/claude-agent-sdk");
+    const capturedOptions: unknown[] = [];
+    vi.mocked(query).mockImplementation(((args: unknown) => {
+      capturedOptions.push(args);
+      return (async function* () {
+        yield { type: "system", subtype: "init", session_id: "sess-sdk-web-tools" };
+        yield { type: "result", session_id: "sess-sdk-web-tools", total_cost_usd: 0 };
+      })();
+    }) as unknown as typeof query);
+
+    await runAgent(
+      makeBaseParams({
+        agentAllowedTools: ["WebSearch", "WebFetch"],
+      }),
+    );
+
+    const callArgs = capturedOptions[capturedOptions.length - 1] as {
+      options: { systemPrompt: string; tools: string[] };
+    };
+    expect(callArgs.options.tools).toEqual(["WebSearch", "WebFetch"]);
+    expect(callArgs.options.systemPrompt).not.toContain("Direct WebSearch and WebFetch tools are not available");
+  });
+
   it("passes optional model and maxTurns overrides to the SDK query", async () => {
     const { query } = await import("@anthropic-ai/claude-agent-sdk");
     const capturedOptions: unknown[] = [];

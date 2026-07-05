@@ -69,6 +69,35 @@ export async function saveSessionIdForRuntime(
     .execute();
 }
 
+export class SessionWorkspaceConflictError extends Error {
+  constructor(sessionId: string) {
+    super(`Session id belongs to another workspace: ${sessionId}`);
+    this.name = "SessionWorkspaceConflictError";
+  }
+}
+
+/**
+ * Caller-supplied AI SDK session ids are externally meaningful but agent_messages is still keyed only by session_id.
+ * Until that table grows a workspace key, the run path must reserve each explicit id for exactly one workspace.
+ */
+export async function assertSessionIdBelongsToRuntimeWorkspace(
+  db: Kysely<DB>,
+  workspaceKey: string,
+  sessionId: string,
+  runtime: AgentRuntimeKind,
+): Promise<void> {
+  const rows = await db
+    .selectFrom("chat_sessions")
+    .select("workspace_key")
+    .where("runtime", "=", runtime)
+    .where("session_id", "=", sessionId)
+    .execute();
+
+  if (rows.some((row) => row.workspace_key !== workspaceKey)) {
+    throw new SessionWorkspaceConflictError(sessionId);
+  }
+}
+
 export async function deleteSessionId(db: Kysely<DB>, workspaceKey: string, threadKey?: string): Promise<void> {
   await db
     .deleteFrom("chat_sessions")
