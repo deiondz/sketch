@@ -407,9 +407,15 @@ async function runRg(params: {
     let settled = false;
     let timedOut = false;
     let killTimer: NodeJS.Timeout | null = null;
-    const child = spawn(rgPath, [...params.args], {
+    /**
+     * `--no-config` plus dropping RIPGREP_CONFIG_PATH keeps ripgrep behavior deterministic and independent of any
+     * ambient config. Containment already neutralizes a hostile config via the realpath post-filter, so this is
+     * defense-in-depth: it removes a class of behavioral surprises (symlink following, output-format changes).
+     */
+    const { RIPGREP_CONFIG_PATH: _omitRgConfig, ...rgEnv } = process.env;
+    const child = spawn(rgPath, ["--no-config", ...params.args], {
       cwd: params.cwd,
-      env: process.env,
+      env: rgEnv,
       detached: true,
     });
 
