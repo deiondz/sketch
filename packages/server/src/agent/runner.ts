@@ -747,6 +747,7 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     orgClaudeDir: params.claudeConfigDir,
     workspaceDir: absWorkspace,
     order: ["org", "workspace"],
+    logger: params.logger,
   });
   const systemAppend = prependClaudeMdContext({
     claudeMdContext: claudeMdContext.appendedSystemContext,

@@ -1,4 +1,4 @@
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { type Tool, type ToolSet, tool } from "ai";
 import { z } from "zod/v4";
@@ -35,6 +35,10 @@ type ParsedFrontMatterBlock =
   | { behavior: "invalid"; reason: string };
 
 type AgentRuntimeSkillLogger = Pick<Logger, "debug" | "warn">;
+type AgentRuntimeFileContainmentResolution =
+  | { behavior: "allow"; realpath: string }
+  | { behavior: "missing" }
+  | { behavior: "deny"; reason: "outside_allowed_roots" | "unresolved"; targetRealpath: string | null };
 
 function parseFrontMatterScalar(value: string): ParsedFrontMatterScalar {
   if (value.startsWith('"')) {
@@ -146,11 +150,32 @@ function inferDescription(body: string): string {
   return line ?? "";
 }
 
-async function readSkillMarkdown(skillDir: string): Promise<{ path: string; markdown: string } | null> {
+async function readSkillMarkdown(params: {
+  skillDir: string;
+  scope: AgentRuntimeSkillScope;
+  allowedRoots: readonly string[];
+  logger?: AgentRuntimeSkillLogger;
+}): Promise<{ path: string; markdown: string } | null> {
   for (const fileName of SKILL_FILE_NAMES) {
-    const skillFilePath = join(skillDir, fileName);
+    const skillFilePath = join(params.skillDir, fileName);
+    const containedFile = await resolveFileWithinAllowedRoots(skillFilePath, params.allowedRoots);
+    if (containedFile.behavior === "missing") continue;
+    if (containedFile.behavior === "deny") {
+      params.logger?.debug(
+        {
+          skillDir: params.skillDir,
+          skillFilePath,
+          targetRealpath: containedFile.targetRealpath,
+          reason: containedFile.reason,
+          scope: params.scope,
+        },
+        "Skipping agent runtime skill file outside allowed roots",
+      );
+      return null;
+    }
+
     try {
-      return { path: skillFilePath, markdown: await readFile(skillFilePath, "utf-8") };
+      return { path: skillFilePath, markdown: await readFile(containedFile.realpath, "utf-8") };
     } catch {}
   }
 
@@ -172,6 +197,25 @@ async function realpathIfExists(path: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+async function resolveFileWithinAllowedRoots(
+  filePath: string,
+  allowedRoots: readonly string[],
+): Promise<AgentRuntimeFileContainmentResolution> {
+  try {
+    await lstat(filePath);
+  } catch {
+    return { behavior: "missing" };
+  }
+
+  const fileRealpath = await realpathIfExists(filePath);
+  if (!fileRealpath) return { behavior: "deny", reason: "unresolved", targetRealpath: null };
+  if (!isAllowedSkillRealpath(fileRealpath, allowedRoots)) {
+    return { behavior: "deny", reason: "outside_allowed_roots", targetRealpath: fileRealpath };
+  }
+
+  return { behavior: "allow", realpath: fileRealpath };
 }
 
 async function resolveSkillAllowedRoots(params: {
@@ -228,7 +272,12 @@ async function loadSkillsFromDir(params: {
       continue;
     }
 
-    const skillMarkdown = await readSkillMarkdown(dir);
+    const skillMarkdown = await readSkillMarkdown({
+      skillDir: dir,
+      scope: params.scope,
+      allowedRoots: params.allowedRoots,
+      logger: params.logger,
+    });
     if (!skillMarkdown) continue;
 
     const { frontMatter, body, frontMatterError } = parseAgentRuntimeSkillMarkdown(skillMarkdown.markdown);
@@ -374,29 +423,69 @@ export function createDefaultAgentRuntimeSkillsProvider(): AgentRuntimeSkillsPro
 async function loadClaudeMemorySource(
   scope: "org" | "workspace",
   path: string,
+  readPath: string | null,
 ): Promise<AgentRuntimeClaudeMemorySource> {
+  if (!readPath) return { scope, path, exists: false, content: null };
+
   try {
-    return { scope, path, exists: true, content: await readFile(path, "utf-8") };
+    return { scope, path, exists: true, content: await readFile(readPath, "utf-8") };
   } catch {
     return { scope, path, exists: false, content: null };
   }
 }
 
+async function resolveClaudeMemoryCandidate(params: {
+  scope: "org" | "workspace";
+  path: string;
+  rootPath: string;
+  logger?: AgentRuntimeSkillLogger;
+}): Promise<{ scope: "org" | "workspace"; path: string; key: string; readPath: string | null }> {
+  const rootRealpath = await realpathIfExists(resolve(params.rootPath));
+  if (!rootRealpath) return { scope: params.scope, path: params.path, key: resolve(params.path), readPath: null };
+
+  const containedFile = await resolveFileWithinAllowedRoots(params.path, [rootRealpath]);
+  if (containedFile.behavior === "missing") {
+    return { scope: params.scope, path: params.path, key: resolve(params.path), readPath: null };
+  }
+
+  if (containedFile.behavior === "deny") {
+    params.logger?.debug(
+      {
+        scope: params.scope,
+        path: params.path,
+        targetRealpath: containedFile.targetRealpath,
+        reason: containedFile.reason,
+      },
+      "Skipping agent runtime CLAUDE.md outside allowed root",
+    );
+    return {
+      scope: params.scope,
+      path: params.path,
+      key: containedFile.targetRealpath ?? resolve(params.path),
+      readPath: null,
+    };
+  }
+
+  return { scope: params.scope, path: params.path, key: containedFile.realpath, readPath: containedFile.realpath };
+}
+
 async function loadDistinctClaudeMemorySources(
-  input: AgentRuntimeClaudeMdLoaderInput,
+  input: AgentRuntimeClaudeMdLoaderInput & { logger?: AgentRuntimeSkillLogger },
 ): Promise<AgentRuntimeClaudeMemorySource[]> {
   const candidates = [
-    ...(input.orgClaudeDir ? [{ scope: "org" as const, path: join(input.orgClaudeDir, "CLAUDE.md") }] : []),
-    { scope: "workspace" as const, path: join(input.workspaceDir, "CLAUDE.md") },
+    ...(input.orgClaudeDir
+      ? [{ scope: "org" as const, path: join(input.orgClaudeDir, "CLAUDE.md"), rootPath: input.orgClaudeDir }]
+      : []),
+    { scope: "workspace" as const, path: join(input.workspaceDir, "CLAUDE.md"), rootPath: input.workspaceDir },
   ];
   const seen = new Set<string>();
   const sources: AgentRuntimeClaudeMemorySource[] = [];
 
   for (const candidate of candidates) {
-    const key = (await realpathIfExists(candidate.path)) ?? resolve(candidate.path);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    sources.push(await loadClaudeMemorySource(candidate.scope, candidate.path));
+    const resolved = await resolveClaudeMemoryCandidate({ ...candidate, logger: input.logger });
+    if (seen.has(resolved.key)) continue;
+    seen.add(resolved.key);
+    sources.push(await loadClaudeMemorySource(resolved.scope, resolved.path, resolved.readPath));
   }
 
   return sources;
@@ -416,7 +505,7 @@ function formatClaudeMemoryContext(sources: readonly AgentRuntimeClaudeMemorySou
 }
 
 export async function loadAgentRuntimeClaudeMdContext(
-  input: AgentRuntimeClaudeMdLoaderInput,
+  input: AgentRuntimeClaudeMdLoaderInput & { logger?: AgentRuntimeSkillLogger },
 ): Promise<AgentRuntimeClaudeMdLoaderOutput> {
   const sources = await loadDistinctClaudeMemorySources(input);
 

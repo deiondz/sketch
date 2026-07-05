@@ -295,6 +295,49 @@ describe("agent runtime skills", () => {
     );
   });
 
+  it("skips skills whose SKILL.md symlink resolves outside allowed roots", async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const outsideDir = join(root, "outside-files");
+    await mkdir(outsideDir, { recursive: true });
+    const outsideSkillFile = join(outsideDir, "SKILL.md");
+    await writeFile(outsideSkillFile, "---\ndescription: Escaped\n---\nEscaped body", "utf-8");
+    const escapedSkillDir = join(workspaceSkillsDir, "escaped");
+    await mkdir(escapedSkillDir, { recursive: true });
+    await symlink(outsideSkillFile, join(escapedSkillDir, "SKILL.md"));
+    await writeSkill(workspaceSkillsDir, "valid", "---\ndescription: Valid\n---\nValid body");
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir, logger });
+
+    expect(discovery.skills.map((skill) => skill.name)).toEqual(["valid"]);
+    expect(discovery.skills.map((skill) => skill.description)).not.toContain("Escaped");
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skillDir: escapedSkillDir,
+        skillFilePath: join(escapedSkillDir, "SKILL.md"),
+        reason: "outside_allowed_roots",
+        scope: "workspace",
+      }),
+      "Skipping agent runtime skill file outside allowed roots",
+    );
+  });
+
+  it("loads SKILL.md symlinks that resolve inside the org Claude root", async () => {
+    const sourceDir = join(orgClaudeDir, "skill-sources");
+    await mkdir(sourceDir, { recursive: true });
+    const sourceFile = join(sourceDir, "linked-skill.md");
+    await writeFile(sourceFile, "---\ndescription: Linked file\n---\nLinked file body", "utf-8");
+    const skillDir = join(orgSkillsDir, "linked-file");
+    await mkdir(skillDir, { recursive: true });
+    await symlink(sourceFile, join(skillDir, "SKILL.md"));
+
+    const discovery = await discoverAgentRuntimeSkills({ orgClaudeDir, workspaceDir });
+
+    expect(discovery.skills).toMatchObject([{ name: "linked-file", description: "Linked file", scope: "org" }]);
+    expect(formatAgentRuntimeSkillPrompt(discovery.skills[0])).toBe(
+      `Base directory for this skill: ${skillDir}\n\nLinked file body`,
+    );
+  });
+
   it("omits the Skill tool when the persona allowlist excludes Skill", async () => {
     await writeSkill(orgSkillsDir, "research", "---\ndescription: Org research\n---\nOrg body");
     const provider = new DefaultAgentRuntimeSkillsProvider();
@@ -314,6 +357,69 @@ describe("agent runtime skills", () => {
     expect(loaded.sources).toMatchObject([{ scope: "workspace", exists: true, content: "workspace memory" }]);
     expect(loaded.appendedSystemContext).toContain("### Workspace CLAUDE.md");
     expect(loaded.appendedSystemContext).toContain("workspace memory");
+  });
+
+  it("skips workspace CLAUDE.md symlinks that resolve outside the workspace", async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const outsideDir = join(root, "outside-memory");
+    await mkdir(outsideDir, { recursive: true });
+    const outsideClaudeMd = join(outsideDir, "CLAUDE.md");
+    await writeFile(outsideClaudeMd, "outside memory", "utf-8");
+    await symlink(outsideClaudeMd, join(workspaceDir, "CLAUDE.md"));
+
+    const loaded = await loadAgentRuntimeClaudeMdContext({ workspaceDir, order: ["org", "workspace"], logger });
+
+    expect(loaded.sources).toMatchObject([{ scope: "workspace", exists: false, content: null }]);
+    expect(loaded.appendedSystemContext).not.toContain("outside memory");
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "workspace",
+        path: join(workspaceDir, "CLAUDE.md"),
+        reason: "outside_allowed_roots",
+      }),
+      "Skipping agent runtime CLAUDE.md outside allowed root",
+    );
+  });
+
+  it("loads workspace CLAUDE.md symlinks that resolve inside the workspace", async () => {
+    const memoryDir = join(workspaceDir, "memory");
+    await mkdir(memoryDir, { recursive: true });
+    const memoryFile = join(memoryDir, "workspace.md");
+    await writeFile(memoryFile, "workspace symlink memory", "utf-8");
+    await symlink(memoryFile, join(workspaceDir, "CLAUDE.md"));
+
+    const loaded = await loadAgentRuntimeClaudeMdContext({ workspaceDir, order: ["org", "workspace"] });
+
+    expect(loaded.sources).toMatchObject([{ scope: "workspace", exists: true, content: "workspace symlink memory" }]);
+    expect(loaded.appendedSystemContext).toContain("workspace symlink memory");
+  });
+
+  it("skips org CLAUDE.md symlinks that resolve outside the org Claude root", async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const workspaceMemory = join(workspaceDir, "org-escape.md");
+    await writeFile(workspaceMemory, "workspace private memory", "utf-8");
+    await symlink(workspaceMemory, join(orgClaudeDir, "CLAUDE.md"));
+
+    const loaded = await loadAgentRuntimeClaudeMdContext({
+      orgClaudeDir,
+      workspaceDir,
+      order: ["org", "workspace"],
+      logger,
+    });
+
+    expect(loaded.sources).toMatchObject([
+      { scope: "org", exists: false, content: null },
+      { scope: "workspace", exists: false, content: null },
+    ]);
+    expect(loaded.appendedSystemContext).not.toContain("workspace private memory");
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "org",
+        path: join(orgClaudeDir, "CLAUDE.md"),
+        reason: "outside_allowed_roots",
+      }),
+      "Skipping agent runtime CLAUDE.md outside allowed root",
+    );
   });
 
   it("loads org-only CLAUDE.md memory", async () => {
