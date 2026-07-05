@@ -64,6 +64,10 @@ export interface AgentRuntimeContextParams {
     focus: string | null;
     delivery: AgentDeliveryConfig | null;
     sources: AgentSourceConfig[];
+    sourceKey: string;
+    firstRunLookbackHours?: number;
+    floorWindowToPeriod?: boolean;
+    deliveryPlatform?: "slack" | "whatsapp" | null;
   };
 }
 

@@ -118,6 +118,7 @@ function createMockWhatsApp() {
       onMessage: vi.fn().mockImplementation((fn) => {
         handler.fn = fn;
       }),
+      onHistoryMessages: vi.fn(),
       sendText,
       editText: vi.fn(),
       sendFile: vi.fn(),

@@ -11,9 +11,9 @@ import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
-import * as chatSessionRuntimeMigration from "./120-chat-session-runtime";
+import * as chatSessionRuntimeMigration from "./122-chat-session-runtime";
 
-const EXPECTED_MIGRATION_COUNT = 116;
+const EXPECTED_MIGRATION_COUNT = 118;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({
@@ -171,8 +171,10 @@ describe("runMigrations — full sequence", () => {
     expect(names[111]).toBe("116-connector-credential-source");
     expect(names[112]).toBe("117-conversation-message-window-index");
     expect(names[113]).toBe("118-whatsapp-window-keepalives");
-    expect(names[114]).toBe("119-agent-messages");
-    expect(names[115]).toBe("120-chat-session-runtime");
+    expect(names[114]).toBe("119-agent-outputs-source-scope");
+    expect(names[115]).toBe("120-agent-output-period-key");
+    expect(names[116]).toBe("121-agent-messages");
+    expect(names[117]).toBe("122-chat-session-runtime");
   });
 
   it("creates the entity merge ledger tombstone schema", async () => {
@@ -544,7 +546,7 @@ describe("runMigrations — full sequence", () => {
     ]);
   });
 
-  it("120 down keeps the sdk chat_session row when dual runtime rows share a workspace and thread", async () => {
+  it("122 down keeps the sdk chat_session row when dual runtime rows share a workspace and thread", async () => {
     await runMigrations(db, { quiet: true });
     await db
       .insertInto("chat_sessions")
@@ -642,8 +644,10 @@ describe("runMigrations — incremental upgrade", () => {
         '116-connector-credential-source',
         '117-conversation-message-window-index',
         '118-whatsapp-window-keepalives',
-        '119-agent-messages',
-        '120-chat-session-runtime'
+        '119-agent-outputs-source-scope',
+        '120-agent-output-period-key',
+        '121-agent-messages',
+        '122-chat-session-runtime'
       )
     `.execute(db);
     await sql`DROP TABLE agent_output_deliveries`.execute(db);
@@ -683,8 +687,10 @@ describe("runMigrations — incremental upgrade", () => {
         '116-connector-credential-source',
         '117-conversation-message-window-index',
         '118-whatsapp-window-keepalives',
-        '119-agent-messages',
-        '120-chat-session-runtime'
+        '119-agent-outputs-source-scope',
+        '120-agent-output-period-key',
+        '121-agent-messages',
+        '122-chat-session-runtime'
       )
       ORDER BY name ASC
     `.execute(db);
@@ -701,8 +707,10 @@ describe("runMigrations — incremental upgrade", () => {
       { name: "116-connector-credential-source" },
       { name: "117-conversation-message-window-index" },
       { name: "118-whatsapp-window-keepalives" },
-      { name: "119-agent-messages" },
-      { name: "120-chat-session-runtime" },
+      { name: "119-agent-outputs-source-scope" },
+      { name: "120-agent-output-period-key" },
+      { name: "121-agent-messages" },
+      { name: "122-chat-session-runtime" },
     ]);
   });
 });

@@ -1,13 +1,21 @@
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
+import type { AgentRoute, AgentSourceConfig } from "../db/repositories/agent-outputs";
+import { createSettingsRepository } from "../db/repositories/settings";
+import { createUserRepository } from "../db/repositories/users";
+import { createWhatsAppGroupRepository } from "../db/repositories/whatsapp-groups";
+import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
+import type { WhatsAppBot } from "../whatsapp/bot";
+import { CONVERSATION_SUMMARY_AGENT_KEY } from "./definitions/conversation-summary";
+import { DAILY_BRIEF_AGENT_KEY } from "./definitions/daily-brief";
 import { agentRoutes } from "./routes";
-import { AgentDeliveryTargetError, type AgentRunService, AgentSourceTargetError } from "./service";
+import { AgentDeliveryTargetError, AgentRunService, type AgentRunServiceDeps, AgentSourceTargetError } from "./service";
 
-function createRoutesTestApp(service: AgentRunService) {
+function createRoutesTestApp(service: AgentRunService, sub = "auth-user", email = "user@example.com") {
   const app = new Hono();
   app.use("*", async (c, next) => {
-    c.set("sub", "auth-user");
-    c.set("email", "user@example.com");
+    c.set("sub", sub);
+    c.set("email", email);
     await next();
   });
   app.route("/api/agents", agentRoutes(service));
@@ -20,32 +28,47 @@ function createService(overrides: Record<string, unknown> = {}) {
     resolveDeliveryConfigForUser: vi.fn(async (_userId, delivery) => delivery),
     listDefinitions: vi.fn(() => [{ key: "daily-brief" }]),
     listOutputsForUser: vi.fn(async () => ({ outputs: [], nextCursor: null })),
+    listEligibleRouteMembers: vi.fn(async () => []),
+    listWhatsAppDmMembers: vi.fn(async () => []),
+    requestGenerationForUser: vi.fn(async () => []),
     updateConfigForUser: vi.fn(async () => ({ agentKey: "daily-brief", delivery: null })),
     ...overrides,
   } as unknown as AgentRunService & {
     resolveDeliveryConfigForUser: ReturnType<typeof vi.fn>;
     listOutputsForUser: ReturnType<typeof vi.fn>;
+    listEligibleRouteMembers: ReturnType<typeof vi.fn>;
+    listWhatsAppDmMembers: ReturnType<typeof vi.fn>;
+    requestGenerationForUser: ReturnType<typeof vi.fn>;
     updateConfigForUser: ReturnType<typeof vi.fn>;
   };
 }
 
+function slackSource(id: string, name: string): AgentSourceConfig {
+  return { platform: "slack", targetType: "channel", targetId: id, label: `#${name}` };
+}
+
+function sourceRoute(source: AgentSourceConfig): AgentRoute {
+  const sourceKey = `${source.platform}:${source.targetType}:${source.targetId}` as AgentRoute["sources"][number];
+  return {
+    id: sourceKey,
+    sources: [sourceKey],
+    focus: null,
+    sections: null,
+    maxItemsPerSection: null,
+    schedule: null,
+    destination: { kind: "self" },
+    enabled: true,
+  };
+}
+
 describe("agentRoutes", () => {
-  it("resolves delivery config before saving it", async () => {
-    const resolved = {
-      enabled: true as const,
-      platform: "slack" as const,
-      targetType: "dm" as const,
-      targetId: "U_SELF",
-      label: "Agent User <user@example.com>",
-      mentions: [{ platform: "slack" as const, targetId: "U_OWNER", label: "Owner" }],
-    };
+  it("passes parsed delivery config to the service for saving", async () => {
     const service = createService({
-      resolveDeliveryConfigForUser: vi.fn(async () => resolved),
-      updateConfigForUser: vi.fn(async () => ({ agentKey: "daily-brief", delivery: resolved })),
+      updateConfigForUser: vi.fn(async () => ({ agentKey: "daily-brief", delivery: null })),
     });
     const app = createRoutesTestApp(service);
 
-    const res = await app.request("/api/agents/daily-brief/config", {
+    const res = await app.request(`/api/agents/${DAILY_BRIEF_AGENT_KEY}/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -62,14 +85,21 @@ describe("agentRoutes", () => {
 
     expect(res.status).toBe(200);
     expect(service.updateConfigForUser).toHaveBeenCalledWith(
-      "daily-brief",
+      DAILY_BRIEF_AGENT_KEY,
       "user-1",
-      expect.objectContaining({ delivery: resolved }),
+      expect.objectContaining({
+        delivery: expect.objectContaining({
+          targetId: "U_SELF",
+          mentions: [{ platform: "slack", targetId: "U_OWNER", label: "Spoofed Owner" }],
+        }),
+      }),
     );
     expect(service.resolveDeliveryConfigForUser).toHaveBeenCalledWith(
       "user-1",
       expect.objectContaining({
-        mentions: [{ platform: "slack", targetId: "U_OWNER", label: "Spoofed Owner" }],
+        platform: "slack",
+        targetType: "dm",
+        targetId: "U_SELF",
       }),
     );
   });
@@ -78,7 +108,7 @@ describe("agentRoutes", () => {
     const service = createService();
     const app = createRoutesTestApp(service);
 
-    const res = await app.request("/api/agents/daily-brief/config", {
+    const res = await app.request(`/api/agents/${DAILY_BRIEF_AGENT_KEY}/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -100,7 +130,7 @@ describe("agentRoutes", () => {
     expect(service.updateConfigForUser).not.toHaveBeenCalled();
   });
 
-  it("rejects unauthorized delivery config before saving it", async () => {
+  it("returns service validation errors for unauthorized delivery config", async () => {
     const service = createService({
       resolveDeliveryConfigForUser: vi.fn(async () => {
         throw new AgentDeliveryTargetError("Slack DM delivery must target the current user");
@@ -108,7 +138,7 @@ describe("agentRoutes", () => {
     });
     const app = createRoutesTestApp(service);
 
-    const res = await app.request("/api/agents/daily-brief/config", {
+    const res = await app.request(`/api/agents/${DAILY_BRIEF_AGENT_KEY}/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -129,7 +159,40 @@ describe("agentRoutes", () => {
     expect(service.updateConfigForUser).not.toHaveBeenCalled();
   });
 
-  it("rejects unauthorized source config before saving it", async () => {
+  it("validates combined delivery model targets before saving config", async () => {
+    const service = createService({
+      resolveDeliveryConfigForUser: vi.fn(async () => {
+        throw new AgentDeliveryTargetError("Slack channel is not available for delivery");
+      }),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        deliveryModel: {
+          mode: "combined",
+          combined: {
+            enabled: true,
+            platform: "slack",
+            targetType: "channel",
+            targetId: "C_PRIVATE",
+            label: "#private",
+            ackNonDm: true,
+          },
+        },
+      }),
+    });
+
+    await expect(res.json()).resolves.toMatchObject({
+      error: { code: "VALIDATION_ERROR", message: "Slack channel is not available for delivery" },
+    });
+    expect(res.status).toBe(400);
+    expect(service.updateConfigForUser).not.toHaveBeenCalled();
+  });
+
+  it("returns service validation errors for unauthorized source config", async () => {
     const service = createService({
       updateConfigForUser: vi.fn(async () => {
         throw new AgentSourceTargetError("Slack channel is not available for this user");
@@ -137,7 +200,7 @@ describe("agentRoutes", () => {
     });
     const app = createRoutesTestApp(service);
 
-    const res = await app.request("/api/agents/daily-brief/config", {
+    const res = await app.request(`/api/agents/${DAILY_BRIEF_AGENT_KEY}/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -158,6 +221,450 @@ describe("agentRoutes", () => {
     expect(res.status).toBe(400);
   });
 
+  it("passes parsed routes to the service for saving", async () => {
+    const service = createService({
+      updateConfigForUser: vi.fn(async () => ({ agentKey: CONVERSATION_SUMMARY_AGENT_KEY, routes: [] })),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [{ platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" }],
+        routes: [
+          {
+            id: "alpha-route",
+            sources: ["slack:channel:C_ALPHA"],
+            focus: "  launch blockers  ",
+            sections: { highlights: true, decisions: false },
+            maxItemsPerSection: 2,
+            schedule: { frequency: "daily", hour: 9, minute: 15 },
+            destination: { kind: "self" },
+            enabled: true,
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(service.updateConfigForUser).toHaveBeenCalledWith(
+      CONVERSATION_SUMMARY_AGENT_KEY,
+      "user-1",
+      expect.objectContaining({
+        routes: [
+          {
+            id: "alpha-route",
+            sources: ["slack:channel:C_ALPHA"],
+            focus: "launch blockers",
+            sections: { highlights: true, decisions: false },
+            maxItemsPerSection: 2,
+            schedule: { frequency: "daily", hour: 9, minute: 15 },
+            destination: { kind: "self" },
+            enabled: true,
+          },
+        ],
+      }),
+    );
+  });
+
+  it("parses Slack channel route destinations and rejects invalid channel targets", async () => {
+    const service = createService({
+      updateConfigForUser: vi.fn(async () => ({ agentKey: CONVERSATION_SUMMARY_AGENT_KEY, routes: [] })),
+    });
+    const app = createRoutesTestApp(service);
+    const configUrl = `/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`;
+    const route = {
+      id: "alpha-channel-route",
+      sources: ["slack:channel:C_ALPHA"],
+      focus: null,
+      sections: null,
+      maxItemsPerSection: null,
+      schedule: null,
+      enabled: true,
+    };
+
+    const valid = await app.request(configUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [{ platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" }],
+        routes: [
+          {
+            ...route,
+            destination: {
+              kind: "channel",
+              platform: "slack",
+              targetType: "channel",
+              targetId: "  C_DEST  ",
+              label: "  Leadership  ",
+            },
+          },
+        ],
+      }),
+    });
+
+    expect(valid.status).toBe(200);
+    expect(service.updateConfigForUser).toHaveBeenCalledWith(
+      CONVERSATION_SUMMARY_AGENT_KEY,
+      "user-1",
+      expect.objectContaining({
+        routes: [
+          expect.objectContaining({
+            destination: {
+              kind: "channel",
+              platform: "slack",
+              targetType: "channel",
+              targetId: "C_DEST",
+              label: "Leadership",
+            },
+          }),
+        ],
+      }),
+    );
+
+    const wrongTargetType = await app.request(configUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [{ platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" }],
+        routes: [
+          {
+            ...route,
+            destination: {
+              kind: "channel",
+              platform: "slack",
+              targetType: "group",
+              targetId: "C_DEST",
+              label: null,
+            },
+          },
+        ],
+      }),
+    });
+
+    expect(wrongTargetType.status).toBe(400);
+    await expect(wrongTargetType.json()).resolves.toMatchObject({
+      error: { code: "VALIDATION_ERROR", message: "Slack route destination targetType must be channel" },
+    });
+
+    const emptyTargetId = await app.request(configUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [{ platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" }],
+        routes: [
+          {
+            ...route,
+            destination: {
+              kind: "channel",
+              platform: "slack",
+              targetType: "channel",
+              targetId: "  ",
+              label: null,
+            },
+          },
+        ],
+      }),
+    });
+
+    expect(emptyTargetId.status).toBe(400);
+    await expect(emptyTargetId.json()).resolves.toMatchObject({
+      error: { code: "VALIDATION_ERROR", message: "route.destination.targetId is required" },
+    });
+    expect(service.updateConfigForUser).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes multi-source routes and Slack member destinations to the service for saving", async () => {
+    const service = createService({
+      updateConfigForUser: vi.fn(async () => ({ agentKey: CONVERSATION_SUMMARY_AGENT_KEY, routes: [] })),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [
+          { platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" },
+          { platform: "slack", targetType: "channel", targetId: "C_BETA", label: "#beta" },
+        ],
+        routes: [
+          {
+            id: "combined-route",
+            sources: ["slack:channel:C_ALPHA", "slack:channel:C_ALPHA", "slack:channel:C_BETA"],
+            focus: null,
+            sections: null,
+            maxItemsPerSection: null,
+            schedule: null,
+            destination: { kind: "member", platform: "slack", memberUserId: "  member-1  " },
+            enabled: true,
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(service.updateConfigForUser).toHaveBeenCalledWith(
+      CONVERSATION_SUMMARY_AGENT_KEY,
+      "user-1",
+      expect.objectContaining({
+        routes: [
+          expect.objectContaining({
+            id: "combined-route",
+            sources: ["slack:channel:C_ALPHA", "slack:channel:C_BETA"],
+            destination: { kind: "member", platform: "slack", memberUserId: "member-1" },
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("passes multi-source routes with channel destinations to the service for saving", async () => {
+    const service = createService({
+      updateConfigForUser: vi.fn(async () => ({ agentKey: CONVERSATION_SUMMARY_AGENT_KEY, routes: [] })),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [
+          { platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" },
+          { platform: "slack", targetType: "channel", targetId: "C_BETA", label: "#beta" },
+        ],
+        routes: [
+          {
+            id: "combined-channel-route",
+            sources: ["slack:channel:C_ALPHA", "slack:channel:C_BETA"],
+            focus: null,
+            sections: null,
+            maxItemsPerSection: null,
+            schedule: null,
+            destination: {
+              kind: "channel",
+              platform: "slack",
+              targetType: "channel",
+              targetId: "C_DEST",
+              label: "#leadership",
+            },
+            enabled: true,
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(service.updateConfigForUser).toHaveBeenCalledWith(
+      CONVERSATION_SUMMARY_AGENT_KEY,
+      "user-1",
+      expect.objectContaining({
+        routes: [
+          expect.objectContaining({
+            id: "combined-channel-route",
+            sources: ["slack:channel:C_ALPHA", "slack:channel:C_BETA"],
+            destination: {
+              kind: "channel",
+              platform: "slack",
+              targetType: "channel",
+              targetId: "C_DEST",
+              label: "#leadership",
+            },
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("rejects combined routes with self delivery", async () => {
+    const service = createService();
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: [
+          { platform: "slack", targetType: "channel", targetId: "C_ALPHA", label: "#alpha" },
+          { platform: "slack", targetType: "channel", targetId: "C_BETA", label: "#beta" },
+        ],
+        routes: [
+          {
+            id: "combined-self-route",
+            sources: ["slack:channel:C_ALPHA", "slack:channel:C_BETA"],
+            focus: null,
+            sections: null,
+            maxItemsPerSection: null,
+            schedule: null,
+            destination: { kind: "self" },
+            enabled: true,
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    await expect(res.json()).resolves.toMatchObject({
+      error: { code: "VALIDATION_ERROR", message: "Combined routes cannot use self destination" },
+    });
+    expect(service.updateConfigForUser).not.toHaveBeenCalled();
+  });
+
+  it("round-trips WhatsApp member route destinations through the public config route", async () => {
+    const db = await createTestDb();
+    try {
+      const users = createUserRepository(db);
+      const user = await users.create({
+        name: "Agent User",
+        email: "user@example.com",
+        whatsappNumber: "+15550000000",
+      });
+      const member = await users.create({
+        name: "WhatsApp Recipient",
+        email: "recipient@example.com",
+        whatsappNumber: "+15551112222",
+      });
+      const groupJid = "120363000000001@g.us";
+      await createWhatsAppGroupRepository(db).upsert({
+        jid: groupJid,
+        name: "Leads",
+        description: null,
+        updated_at: "2026-06-27T00:00:00.000Z",
+      });
+      const getGroupMetadata = vi.fn(
+        async () =>
+          ({
+            subject: "Leads",
+            participants: [{ id: "15550000000@s.whatsapp.net" }],
+          }) as Awaited<ReturnType<WhatsAppBot["getGroupMetadata"]>>,
+      );
+      const service = new AgentRunService({
+        db,
+        config: createTestConfig(),
+        logger: createTestLogger(),
+        users,
+        settings: createSettingsRepository(db),
+        runAgent: vi.fn(async () => {
+          throw new Error("runAgent should not be called");
+        }) as unknown as AgentRunServiceDeps["runAgent"],
+        getWhatsApp: () => ({ getGroupMetadata }),
+      });
+      const app = createRoutesTestApp(service, user.id, user.email ?? undefined);
+
+      const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sources: [{ platform: "whatsapp", targetType: "group", targetId: groupJid, label: "Spoofed" }],
+          routes: [
+            {
+              id: "whatsapp-member-route",
+              sources: [`whatsapp:group:${groupJid}`],
+              focus: null,
+              sections: null,
+              maxItemsPerSection: null,
+              schedule: null,
+              destination: { kind: "member", platform: "whatsapp", memberUserId: member.id },
+              enabled: true,
+            },
+          ],
+        }),
+      });
+      const reread = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}`);
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        agent: {
+          routes: [
+            expect.objectContaining({
+              sources: [`whatsapp:group:${groupJid}`],
+              destination: { kind: "member", platform: "whatsapp", memberUserId: member.id },
+            }),
+          ],
+        },
+      });
+      expect(reread.status).toBe(200);
+      await expect(reread.json()).resolves.toMatchObject({
+        agent: {
+          routes: [
+            expect.objectContaining({
+              destination: { kind: "member", platform: "whatsapp", memberUserId: member.id },
+            }),
+          ],
+        },
+      });
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  it("lists route members through the agent route-members endpoint", async () => {
+    const service = createService({
+      listEligibleRouteMembers: vi.fn(async () => [
+        { userId: "member-1", name: "Member One", slackUserId: "U_MEMBER_1" },
+      ]),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/route-members`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: ["slack:channel:C_ALPHA", "slack:channel:C_ALPHA", "slack:channel:C_BETA"],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      members: [{ userId: "member-1", name: "Member One", slackUserId: "U_MEMBER_1" }],
+    });
+    expect(service.listEligibleRouteMembers).toHaveBeenCalledWith("user-1", [
+      "slack:channel:C_ALPHA",
+      "slack:channel:C_BETA",
+    ]);
+  });
+
+  it("lists WhatsApp DM members through the agent route-members endpoint", async () => {
+    const db = await createTestDb();
+    try {
+      const users = createUserRepository(db);
+      const user = await users.create({ name: "Agent User", email: "user@example.com" });
+      const teammate = await users.create({
+        name: "Numbered Teammate",
+        email: "teammate@example.com",
+        whatsappNumber: "+15551112222",
+      });
+      await users.create({ name: "No Number", email: "no-number@example.com" });
+      await users.create({
+        name: "Agent Account",
+        email: "agent@example.com",
+        whatsappNumber: "+15553334444",
+        type: "agent",
+      });
+      const service = new AgentRunService({
+        db,
+        config: createTestConfig(),
+        logger: createTestLogger(),
+        users,
+        settings: createSettingsRepository(db),
+        runAgent: vi.fn(async () => {
+          throw new Error("runAgent should not be called");
+        }) as unknown as AgentRunServiceDeps["runAgent"],
+      });
+      const app = createRoutesTestApp(service, user.id, user.email ?? undefined);
+
+      const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/route-members/whatsapp`);
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({
+        members: [{ userId: teammate.id, name: "Numbered Teammate" }],
+      });
+    } finally {
+      await db.destroy();
+    }
+  });
+
   it("lists completed outputs for an agent", async () => {
     const service = createService({
       listDefinitions: vi.fn(() => [{ key: "daily-brief" }]),
@@ -170,5 +677,143 @@ describe("agentRoutes", () => {
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({ outputs: [{ id: "out-1" }], nextCursor: "out-1" });
     expect(service.listOutputsForUser).toHaveBeenCalledWith("daily-brief", "user-1", { limit: 10, cursor: "old" });
+  });
+
+  it("returns fan-out generations while keeping legacy generation", async () => {
+    const service = createService({
+      listDefinitions: vi.fn(() => [{ key: "conversation_summary" }]),
+      requestGenerationForUser: vi.fn(async () => [
+        {
+          id: "out-a",
+          status: "running",
+          output_date: "2026-07-04",
+          source_key: "slack:channel:C_A",
+        },
+        {
+          id: "out-b",
+          status: "running",
+          output_date: "2026-07-04",
+          source_key: "slack:channel:C_B",
+        },
+      ]),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request("/api/agents/conversation_summary/runs", { method: "POST" });
+
+    expect(res.status).toBe(202);
+    await expect(res.json()).resolves.toEqual({
+      generation: { id: "out-a", sourceKey: "slack:channel:C_A", status: "running", outputDate: "2026-07-04" },
+      generations: [
+        { id: "out-a", sourceKey: "slack:channel:C_A", status: "running", outputDate: "2026-07-04" },
+        { id: "out-b", sourceKey: "slack:channel:C_B", status: "running", outputDate: "2026-07-04" },
+      ],
+    });
+  });
+
+  it("returns 404 for an unknown run routeId without creating generations", async () => {
+    const db = await createTestDb();
+    try {
+      const users = createUserRepository(db);
+      const user = await users.create({ name: "Agent User", email: "user@example.com", slackUserId: "U_AGENT" });
+      const sourceA = slackSource("C_A", "alpha");
+      const sourceB = slackSource("C_B", "beta");
+      const runAgent = vi.fn(async () => {
+        throw new Error("runAgent should not be called");
+      }) as unknown as AgentRunServiceDeps["runAgent"];
+      const service = new AgentRunService({
+        db,
+        config: createTestConfig(),
+        logger: createTestLogger(),
+        users,
+        settings: createSettingsRepository(db),
+        runAgent,
+        getSlack: () => ({
+          listChannels: vi.fn(async () => [
+            { id: "C_A", name: "alpha", type: "public_channel", isMember: true },
+            { id: "C_B", name: "beta", type: "public_channel", isMember: true },
+          ]),
+          isUserInChannel: vi.fn(async () => true),
+        }),
+      });
+      await service.updateConfigForUser(CONVERSATION_SUMMARY_AGENT_KEY, user.id, {
+        enabled: true,
+        sources: [sourceA, sourceB],
+        routes: [sourceRoute(sourceA), sourceRoute(sourceB)],
+      });
+      const app = createRoutesTestApp(service, user.id, user.email ?? undefined);
+
+      const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ routeId: "missing-route" }),
+      });
+
+      const outputs = await db
+        .selectFrom("agent_outputs")
+        .select("id")
+        .where("agent_key", "=", CONVERSATION_SUMMARY_AGENT_KEY)
+        .where("user_id", "=", user.id)
+        .execute();
+
+      expect(res.status).toBe(404);
+      await expect(res.json()).resolves.toEqual({ error: { code: "NOT_FOUND", message: "Route not found" } });
+      expect(outputs).toEqual([]);
+      expect(runAgent).not.toHaveBeenCalled();
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  it("rejects combined delivery to a selected source through the public config route", async () => {
+    const db = await createTestDb();
+    try {
+      const users = createUserRepository(db);
+      const user = await users.create({ name: "Agent User", email: "user@example.com", slackUserId: "U_AGENT" });
+      const service = new AgentRunService({
+        db,
+        config: createTestConfig(),
+        logger: createTestLogger(),
+        users,
+        settings: createSettingsRepository(db),
+        runAgent: vi.fn(async () => {
+          throw new Error("runAgent should not be called");
+        }) as unknown as AgentRunServiceDeps["runAgent"],
+        getSlack: () => ({
+          listChannels: vi.fn(async () => [{ id: "C_SOURCE", name: "source", type: "public_channel", isMember: true }]),
+          isUserInChannel: vi.fn(async () => true),
+        }),
+      });
+      const app = createRoutesTestApp(service, user.id, user.email ?? undefined);
+
+      const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sources: [{ platform: "slack", targetType: "channel", targetId: "C_SOURCE", label: "#source" }],
+          deliveryModel: {
+            mode: "combined",
+            combined: {
+              enabled: true,
+              platform: "slack",
+              targetType: "channel",
+              targetId: "C_SOURCE",
+              label: "#source",
+              ackNonDm: true,
+            },
+          },
+        }),
+      });
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Combined delivery cannot target one of the selected sources",
+        },
+      });
+    } finally {
+      await db.destroy();
+    }
   });
 });

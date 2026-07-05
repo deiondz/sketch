@@ -17,9 +17,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createTestPgDb, getSharedPgDb } from "../../test-utils";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
-import * as chatSessionRuntimeMigration from "./120-chat-session-runtime";
+import * as chatSessionRuntimeMigration from "./122-chat-session-runtime";
 
-const EXPECTED_MIGRATION_COUNT = 116;
+const EXPECTED_MIGRATION_COUNT = 118;
 
 describe("runMigrations on Postgres — full sequence", () => {
   let db!: Kysely<DB>;
@@ -148,8 +148,10 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[111]).toBe("116-connector-credential-source");
     expect(names[112]).toBe("117-conversation-message-window-index");
     expect(names[113]).toBe("118-whatsapp-window-keepalives");
-    expect(names[114]).toBe("119-agent-messages");
-    expect(names[115]).toBe("120-chat-session-runtime");
+    expect(names[114]).toBe("119-agent-outputs-source-scope");
+    expect(names[115]).toBe("120-agent-output-period-key");
+    expect(names[116]).toBe("121-agent-messages");
+    expect(names[117]).toBe("122-chat-session-runtime");
   });
 
   it("running migrations twice is idempotent", async () => {

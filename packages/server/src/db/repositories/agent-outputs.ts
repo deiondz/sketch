@@ -57,14 +57,67 @@ export interface AgentDeliveryConfig {
   targetType: AgentDeliveryTargetType;
   targetId: string;
   label: string | null;
+  recipientUserId?: string;
   mentions?: AgentDeliveryMention[];
 }
+
+export type AgentSourceKey = `${AgentSourcePlatform}:${AgentSourceTargetType}:${string}`;
+export type AgentRouteFrequency = "daily" | "weekly" | "every_n_hours";
+
+export interface AgentRouteSchedule {
+  frequency: AgentRouteFrequency;
+  hour: number;
+  minute: number;
+  daysOfWeek?: number[];
+  intervalHours?: number;
+}
+
+export interface AgentCombinedDeliveryConfig extends AgentDeliveryConfig {
+  ackNonDm?: true;
+}
+
+export type AgentPerSourceDelivery =
+  | { kind: "self" }
+  | { kind: "off" }
+  | { kind: "target"; target: AgentDeliveryConfig };
+
+export type AgentDeliveryModel =
+  | {
+      mode: "per_source";
+      defaultRoute: "self" | "off";
+      perSource: Record<string, AgentPerSourceDelivery>;
+      combined: null;
+    }
+  | {
+      mode: "combined";
+      combined: AgentCombinedDeliveryConfig;
+    };
 
 export interface AgentSourceConfig {
   platform: AgentSourcePlatform;
   targetType: AgentSourceTargetType;
   targetId: string;
   label: string | null;
+}
+
+export type AgentRouteId = string;
+
+export type AgentRouteDestination =
+  | { kind: "self" }
+  | { kind: "off" }
+  | { kind: "member"; platform: "slack" | "whatsapp"; memberUserId: string }
+  | { kind: "channel"; platform: "slack"; targetType: "channel"; targetId: string; label: string | null }
+  | { kind: "channel"; platform: "whatsapp"; targetType: "group"; targetId: string; label: string | null };
+
+export interface AgentRoute {
+  id: AgentRouteId;
+  sources: AgentSourceKey[];
+  focus: string | null;
+  sections: Record<string, boolean> | null;
+  maxItemsPerSection: number | null;
+  schedule: AgentRouteSchedule | null;
+  destination: AgentRouteDestination;
+  enabled: boolean;
 }
 
 /**
@@ -76,7 +129,9 @@ export interface AgentUserPrefs {
   sections?: Record<string, boolean>;
   focus?: string | null;
   delivery?: AgentDeliveryConfig | null;
+  deliveryModel?: AgentDeliveryModel;
   sources?: AgentSourceConfig[];
+  routes?: AgentRoute[];
 }
 
 export interface AgentUserConfig {
@@ -235,15 +290,22 @@ export function createAgentOutputRepository(db: Kysely<DB>) {
       agentVersion: string;
       userId: string;
       outputDate: string;
+      periodKey?: string;
+      sourceKey?: string;
+      sourceLabel?: string | null;
       timezone: string;
       triggerType: AgentOutputTriggerType;
     }): Promise<{ row: AgentOutputRow; created: boolean }> {
       const now = new Date().toISOString();
+      const sourceKey = params.sourceKey ?? "";
       const row: NewAgentOutput = {
         id: randomUUID(),
         agent_key: params.agentKey,
         user_id: params.userId,
         output_date: params.outputDate,
+        period_key: params.periodKey ?? params.outputDate,
+        source_key: sourceKey,
+        source_label: params.sourceLabel ?? null,
         timezone: params.timezone,
         status: "running",
         trigger_type: params.triggerType,
@@ -260,7 +322,8 @@ export function createAgentOutputRepository(db: Kysely<DB>) {
           .selectAll()
           .where("agent_key", "=", params.agentKey)
           .where("user_id", "=", params.userId)
-          .where("output_date", "=", params.outputDate)
+          .where("period_key", "=", params.periodKey ?? params.outputDate)
+          .where("source_key", "=", sourceKey)
           .where("status", "=", "running")
           .executeTakeFirst();
         if (existing) return { row: existing, created: false };
@@ -281,7 +344,29 @@ export function createAgentOutputRepository(db: Kysely<DB>) {
         .executeTakeFirst();
     },
 
-    async findRunning(agentKey: string, userId: string, outputDate: string): Promise<AgentOutputRow | undefined> {
+    async findRunning(
+      agentKey: string,
+      userId: string,
+      periodKey: string,
+      sourceKey = "",
+    ): Promise<AgentOutputRow | undefined> {
+      return db
+        .selectFrom("agent_outputs")
+        .selectAll()
+        .where("agent_key", "=", agentKey)
+        .where("user_id", "=", userId)
+        .where("period_key", "=", periodKey)
+        .where("source_key", "=", sourceKey)
+        .where("status", "=", "running")
+        .orderBy("created_at", "desc")
+        .executeTakeFirst();
+    },
+
+    async findRunningAcrossScopes(
+      agentKey: string,
+      userId: string,
+      outputDate: string,
+    ): Promise<AgentOutputRow | undefined> {
       return db
         .selectFrom("agent_outputs")
         .selectAll()
@@ -293,19 +378,85 @@ export function createAgentOutputRepository(db: Kysely<DB>) {
         .executeTakeFirst();
     },
 
-    async findLatestAny(agentKey: string, userId: string, outputDate: string): Promise<AgentOutputRow | undefined> {
+    async findLatestAny(
+      agentKey: string,
+      userId: string,
+      periodKey: string,
+      sourceKey = "",
+    ): Promise<AgentOutputRow | undefined> {
       return db
         .selectFrom("agent_outputs")
         .selectAll()
         .where("agent_key", "=", agentKey)
         .where("user_id", "=", userId)
-        .where("output_date", "=", outputDate)
+        .where("period_key", "=", periodKey)
+        .where("source_key", "=", sourceKey)
         .orderBy("created_at", "desc")
         .orderBy("id", "desc")
         .executeTakeFirst();
     },
 
-    async findLatestCompleted(
+    async findLatestCompletedForScope(
+      agentKey: string,
+      userId: string,
+      sourceKey: string,
+      periodKey?: string,
+    ): Promise<AgentOutputWithItems | null> {
+      let query = db
+        .selectFrom("agent_outputs")
+        .selectAll()
+        .where("agent_key", "=", agentKey)
+        .where("user_id", "=", userId)
+        .where("source_key", "=", sourceKey)
+        .where("status", "=", "completed");
+      if (periodKey) query = query.where("period_key", "=", periodKey);
+      const output = await query.orderBy("generated_at", "desc").orderBy("id", "desc").executeTakeFirst();
+      if (!output) return null;
+      const items = await db
+        .selectFrom("agent_output_items")
+        .selectAll()
+        .where("agent_output_id", "=", output.id)
+        .orderBy("section_key", "asc")
+        .orderBy("sort_order", "asc")
+        .execute();
+      return {
+        output,
+        masthead: parseJson<AgentMasthead>(output.masthead_json),
+        items: items.map(withRefs),
+      };
+    },
+
+    async findLatestCompletedForScopeOnDate(
+      agentKey: string,
+      userId: string,
+      sourceKey: string,
+      outputDate: string,
+    ): Promise<AgentOutputWithItems | null> {
+      const query = db
+        .selectFrom("agent_outputs")
+        .selectAll()
+        .where("agent_key", "=", agentKey)
+        .where("user_id", "=", userId)
+        .where("source_key", "=", sourceKey)
+        .where("output_date", "=", outputDate)
+        .where("status", "=", "completed");
+      const output = await query.orderBy("generated_at", "desc").orderBy("id", "desc").executeTakeFirst();
+      if (!output) return null;
+      const items = await db
+        .selectFrom("agent_output_items")
+        .selectAll()
+        .where("agent_output_id", "=", output.id)
+        .orderBy("section_key", "asc")
+        .orderBy("sort_order", "asc")
+        .execute();
+      return {
+        output,
+        masthead: parseJson<AgentMasthead>(output.masthead_json),
+        items: items.map(withRefs),
+      };
+    },
+
+    async findLatestCompletedAcrossScopes(
       agentKey: string,
       userId: string,
       outputDate: string,
@@ -480,6 +631,15 @@ export function createAgentOutputRepository(db: Kysely<DB>) {
         .set({ status: "failed", error_message: message, updated_at: new Date().toISOString() })
         .where("id", "=", outputId)
         .where("status", "=", "running")
+        .execute();
+    },
+
+    async markDeliveryFailed(outputId: string, message: string): Promise<void> {
+      await db
+        .updateTable("agent_outputs")
+        .set({ status: "failed", error_message: message, updated_at: new Date().toISOString() })
+        .where("id", "=", outputId)
+        .where("status", "=", "completed")
         .execute();
     },
 
