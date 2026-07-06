@@ -16,6 +16,12 @@ import type { AgentRuntimeProvider } from "./provider";
 export const AGENT_RUNTIME_COMPACTION_SUMMARY_MARKER = "sketch.agent_runtime.compaction_summary";
 export const EMPTY_COMPACTION_SUMMARY_PLACEHOLDER = "[Prior conversation summarized; no salient details retained]";
 
+/**
+ * Deliberate cap (decided 2026-07-06): every model is treated as a 200k-context model regardless of its
+ * real window. Larger windows (e.g. 1M-class OpenRouter models) just compact earlier than strictly needed,
+ * which is safe. Revisit only if a supported model has a window SMALLER than 200k, where compaction would
+ * otherwise trigger too late and the provider would reject the request first.
+ */
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000;
 const DEFAULT_THRESHOLD_FRACTION = 0.8;
 const DEFAULT_KEEP_RECENT_TAIL_FRACTION = 0.3;
@@ -129,26 +135,10 @@ function estimateToolSetTokens(tools: ToolSet | undefined, estimateTokens: (valu
   );
 }
 
-function resolveContextWindowTokens(modelId: string): number {
-  const normalized = modelId.toLowerCase();
-  const claudeContextWindows: Readonly<Record<string, number>> = {
-    "claude-sonnet": 200_000,
-    "claude-opus": 200_000,
-    "us.anthropic.claude-sonnet": 200_000,
-    "us.anthropic.claude-opus": 200_000,
-  };
-
-  for (const [modelFragment, tokens] of Object.entries(claudeContextWindows)) {
-    if (normalized.includes(modelFragment)) return tokens;
-  }
-
-  return DEFAULT_CONTEXT_WINDOW_TOKENS;
-}
-
 function createTriggerConfig(input: AgentRuntimeCompactionTriggerInput): AgentRuntimeCompactionTriggerConfig {
   return {
     thresholdFraction: input.thresholdFraction ?? DEFAULT_THRESHOLD_FRACTION,
-    contextWindowTokens: input.contextWindowTokens ?? resolveContextWindowTokens(input.modelId),
+    contextWindowTokens: input.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
   };
 }
 
@@ -425,7 +415,7 @@ export function createDefaultAgentRuntimeCompactionProvider(
 
       const latest = latestCompactionSummary(messages);
       const persistedTailRows = effectivePersistedTailRows(messages, latest);
-      const contextWindowTokens = params.contextWindowTokens ?? resolveContextWindowTokens(params.provider.modelId);
+      const contextWindowTokens = params.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
       const targetTokens = Math.floor(
         contextWindowTokens * (params.keepRecentTailFraction ?? DEFAULT_KEEP_RECENT_TAIL_FRACTION),
       );
