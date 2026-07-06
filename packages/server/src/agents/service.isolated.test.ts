@@ -2894,7 +2894,7 @@ describe("AgentRunService", () => {
           }),
         ],
       });
-      expect(params.abortController?.signal.aborted).toBe(true);
+      expect(params.abortController).toBeUndefined();
       throw new Error("empty or malformed response");
     });
     const service = createService(db, tasks, {
@@ -3002,9 +3002,8 @@ describe("AgentRunService", () => {
       deliver: vi.fn(async () => {}),
     } satisfies AgentOutputDeliveryPublisher;
     const slackDelivery = allowSlackDelivery();
-    let abortedAfterSave = false;
     const runAgent = vi.fn(async (params: Parameters<AgentRunServiceDeps["runAgent"]>[0]) => {
-      expect(params.abortController?.signal.aborted).toBe(false);
+      expect(params.abortController).toBeUndefined();
       if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
       await params.agentOutputWriter.write({
         outputDate: OUTPUT_DATE,
@@ -3022,7 +3021,7 @@ describe("AgentRunService", () => {
           }),
         ],
       });
-      abortedAfterSave = params.abortController?.signal.aborted ?? false;
+      expect(params.abortController).toBeUndefined();
       return { ...successfulRunResult(), sessionId: "happy-session" };
     });
     const service = createService(db, tasks, {
@@ -3061,7 +3060,6 @@ describe("AgentRunService", () => {
     expect(output.status).toBe("completed");
     expect(output.error_message).toBeNull();
     expect(output.agent_run_id).toBe("happy-session");
-    expect(abortedAfterSave).toBe(true);
     expect(markFailed).not.toHaveBeenCalled();
     expect(outputDelivery.deliver).toHaveBeenCalledTimes(1);
   });

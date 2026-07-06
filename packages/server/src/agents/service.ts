@@ -1630,7 +1630,6 @@ export class AgentRunService {
     let saved = false;
     let delivered = false;
     let agentRunId: string | null = null;
-    const abortController = new AbortController();
     const config = await this.resolveConfig(def, user.id);
     const scope = await this.resolveScopeForOutput(def, user, config, output);
     if (!scope) {
@@ -1717,7 +1716,6 @@ export class AgentRunService {
         runtimeContext,
         onSaved: () => {
           saved = true;
-          abortController.abort();
         },
       });
       const userMessage = buildSketchContext({
@@ -1727,6 +1725,7 @@ export class AgentRunService {
         currentMessage: [
           `Generate today's ${def.title} using the runtime context below.`,
           "Use tools to inspect the knowledge graph and then call WriteAgentOutput.",
+          "After WriteAgentOutput reports success, finish without calling other tools.",
           "",
           "Runtime context:",
           JSON.stringify(runtimeContext, null, 2),
@@ -1752,7 +1751,6 @@ export class AgentRunService {
         onSessionId: async (sessionId) => {
           agentRunId = sessionId;
         },
-        abortController,
         integrationMcpServers,
         loadIntegrationProvider: this.deps.loadIntegrationProvider,
         sessionMode: "fresh",
