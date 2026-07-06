@@ -732,6 +732,14 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
 
   if (persistTranscript && !requestedArchivedSession) {
     await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
+    /**
+     * Re-assert AFTER the save, not only before the run: two workspaces racing the same explicit session id
+     * can both pass the pre-run assert before either saves. The post-save check catches the loser so a
+     * cross-workspace mapping never survives to mix transcripts.
+     */
+    if (sessionId === requestedResumeSessionId) {
+      await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, sessionId, "aisdk");
+    }
   }
 
   const indexedSources = await listIndexedSourcesForPrompt(params.db).catch((err) => {
