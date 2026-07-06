@@ -54,6 +54,23 @@ function textModel(text: string): MockLanguageModelV4 {
   });
 }
 
+function textSequenceModel(texts: readonly string[]): MockLanguageModelV4 {
+  return new MockLanguageModelV4({
+    provider: "mock-anthropic",
+    modelId: "claude-sonnet-4-6",
+    doStream: texts.map((text, index) => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: "text-start", id: `text-${index + 1}` },
+          { type: "text-delta", id: `text-${index + 1}`, delta: text },
+          { type: "text-end", id: `text-${index + 1}` },
+          { type: "finish", finishReason: { unified: "stop", raw: undefined }, usage: usage(10, 2) },
+        ],
+      }),
+    })),
+  });
+}
+
 function errorModel(): MockLanguageModelV4 {
   return new MockLanguageModelV4({
     provider: "mock-anthropic",
@@ -170,8 +187,11 @@ function makeConversationsRepo() {
       inserted: true,
     })),
     listBacklog: vi.fn().mockResolvedValue({ messages: [], hasMore: false, nextCursor: undefined }),
+    getCursor: vi.fn().mockResolvedValue(null),
+    updateCursor: vi.fn().mockResolvedValue(undefined),
     updateWatermark: vi.fn().mockResolvedValue(conversation),
     advanceWatermarkToCurrentMax: vi.fn().mockResolvedValue(conversation),
+    advanceCursorToCurrentMax: vi.fn().mockResolvedValue(undefined),
   };
 }
 
@@ -229,7 +249,16 @@ describe("slack DM handler drives runAgent on the AI SDK runtime", () => {
             .mockImplementation(async (id: string, data: Record<string, unknown>) => makeUser({ id, ...data })),
         } as unknown as SlackAdapterDeps["repos"]["users"],
         channels: {
-          findBySlackChannelId: vi.fn().mockResolvedValue(undefined),
+          findBySlackChannelId: vi.fn().mockResolvedValue({
+            id: "ch1",
+            name: "general",
+            slack_channel_id: "C1",
+            type: "channel",
+            tool_progress: null,
+            reasoning_text: null,
+            agent_user_id: null,
+            created_at: "2025-01-01",
+          }),
           findById: vi.fn().mockResolvedValue(undefined),
           create: vi.fn(),
           update: vi.fn(),
@@ -268,8 +297,24 @@ describe("slack DM handler drives runAgent on the AI SDK runtime", () => {
     return mockBotInstance.onMessage.mock.calls[0]?.[0] as (msg: SlackMessage) => Promise<void>;
   }
 
+  function getMentionHandler(): (msg: SlackMessage) => Promise<void> {
+    return mockBotInstance.onChannelMention.mock.calls[0]?.[0] as (msg: SlackMessage) => Promise<void>;
+  }
+
   function dmMessage(overrides: Partial<SlackMessage> = {}): SlackMessage {
     return { text: "hello sketch", userId: "S1", channelId: "D1", ts: "1", type: "dm", ...overrides };
+  }
+
+  function mentionMessage(overrides: Partial<SlackMessage> = {}): SlackMessage {
+    return {
+      text: "hello sketch",
+      userId: "S1",
+      channelId: "C1",
+      ts: "10",
+      threadTs: "10",
+      type: "channel_mention",
+      ...overrides,
+    };
   }
 
   it("runs the agent on aisdk and posts the formatted model reply, persisting the session", async () => {
@@ -327,6 +372,94 @@ describe("slack DM handler drives runAgent on the AI SDK runtime", () => {
     expect(turn2.sessionId).toBe(turn1.sessionId);
     expect(turn2.rawUsage.isResumedSession).toBe(true);
     await vi.waitFor(() => expect(mockBotInstance.postMessage).toHaveBeenCalledWith("D1", "turn two"));
+  });
+
+  it("archives the old aisdk DM session on /new and resumes only the new session afterward", async () => {
+    const { fn } = runAgentOnAiSdk(textSequenceModel(["turn one", "turn two", "turn three"]));
+    const deps = makeDeps(fn);
+    createConfiguredSlackBot({ botToken: "xoxb-test", appToken: "xapp-test" }, deps);
+    const dm = getDmHandler();
+
+    await dm(dmMessage({ text: "first" }));
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(1));
+    const turn1 = await fn.mock.results[0]?.value;
+
+    await dm(dmMessage({ text: "/new", ts: "2" }));
+    await vi.waitFor(() => expect(deps.repos.conversations.advanceWatermarkToCurrentMax).toHaveBeenCalledWith(1));
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    await dm(dmMessage({ text: "second", ts: "3" }));
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(2));
+    const turn2 = await fn.mock.results[1]?.value;
+
+    await dm(dmMessage({ text: "third", ts: "4" }));
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(3));
+    const turn3 = await fn.mock.results[2]?.value;
+
+    expect(turn2.sessionId).not.toBe(turn1.sessionId);
+    expect(turn2.rawUsage.isResumedSession).toBe(false);
+    expect(turn3.sessionId).toBe(turn2.sessionId);
+    expect(turn3.rawUsage.isResumedSession).toBe(true);
+
+    const sessions = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", "user-U1")
+      .where("thread_key", "=", "")
+      .where("runtime", "=", "aisdk")
+      .orderBy("id", "asc")
+      .execute();
+    expect(sessions).toEqual([
+      { session_id: turn1.sessionId, archived_at: expect.any(String) },
+      { session_id: turn2.sessionId, archived_at: null },
+    ]);
+
+    await expect(createAgentMessagesRepository(db).loadBySession(turn1.sessionId)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(turn2.sessionId)).resolves.toHaveLength(4);
+  });
+
+  it("archives the old aisdk channel-thread session on /new and resumes only the new session afterward", async () => {
+    const { fn } = runAgentOnAiSdk(textSequenceModel(["thread one", "thread two", "thread three"]));
+    const deps = makeDeps(fn);
+    createConfiguredSlackBot({ botToken: "xoxb-test", appToken: "xapp-test" }, deps);
+    const mention = getMentionHandler();
+
+    await mention(mentionMessage({ text: "first" }));
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(1));
+    const turn1 = await fn.mock.results[0]?.value;
+
+    await mention(mentionMessage({ text: "/new", ts: "11" }));
+    await vi.waitFor(() => expect(deps.repos.conversations.advanceCursorToCurrentMax).toHaveBeenCalled());
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    await mention(mentionMessage({ text: "second", ts: "12" }));
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(2));
+    const turn2 = await fn.mock.results[1]?.value;
+
+    await mention(mentionMessage({ text: "third", ts: "13" }));
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(3));
+    const turn3 = await fn.mock.results[2]?.value;
+
+    expect(turn2.sessionId).not.toBe(turn1.sessionId);
+    expect(turn2.rawUsage.isResumedSession).toBe(false);
+    expect(turn3.sessionId).toBe(turn2.sessionId);
+    expect(turn3.rawUsage.isResumedSession).toBe(true);
+
+    const sessions = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", "channel-C1")
+      .where("thread_key", "=", "10")
+      .where("runtime", "=", "aisdk")
+      .orderBy("id", "asc")
+      .execute();
+    expect(sessions).toEqual([
+      { session_id: turn1.sessionId, archived_at: expect.any(String) },
+      { session_id: turn2.sessionId, archived_at: null },
+    ]);
+
+    await expect(createAgentMessagesRepository(db).loadBySession(turn1.sessionId)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(turn2.sessionId)).resolves.toHaveLength(4);
   });
 
   it("posts an error reply and clears the shimmer when the aisdk run fails mid-stream", async () => {

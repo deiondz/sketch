@@ -1,7 +1,9 @@
-import type { Kysely } from "kysely";
+import { type Kysely, sql } from "kysely";
 import { type AgentMessageRow, createAgentMessagesRepository } from "../../db/repositories/agent-messages";
 import type { DB } from "../../db/schema";
 import type { AgentRuntimeMessage, AgentRuntimeSessionStore } from "./contracts";
+
+const CURRENT_TIMESTAMP_TEXT = sql<string>`CAST(CURRENT_TIMESTAMP AS TEXT)`;
 
 function toRuntimeMessage(row: AgentMessageRow): AgentRuntimeMessage {
   return {
@@ -30,23 +32,26 @@ export function createDbAgentRuntimeSessionStore(db: Kysely<DB>): AgentRuntimeSe
       );
     },
 
-    async reset(params) {
+    async archive(params) {
       if (params.sessionId) {
-        await messages.deleteBySession(params.sessionId);
+        await db
+          .updateTable("chat_sessions")
+          .set({ archived_at: CURRENT_TIMESTAMP_TEXT })
+          .where("runtime", "=", params.runtime)
+          .where("session_id", "=", params.sessionId)
+          .where("archived_at", "is", null)
+          .execute();
         return;
       }
 
-      const rows = await db
-        .selectFrom("chat_sessions")
-        .select("session_id")
+      await db
+        .updateTable("chat_sessions")
+        .set({ archived_at: CURRENT_TIMESTAMP_TEXT })
         .where("runtime", "=", params.runtime)
+        .where("archived_at", "is", null)
         .$if(params.workspaceKey !== undefined, (qb) => qb.where("workspace_key", "=", params.workspaceKey ?? ""))
         .$if(params.threadKey !== undefined, (qb) => qb.where("thread_key", "=", params.threadKey ?? ""))
         .execute();
-
-      for (const row of rows) {
-        await messages.deleteBySession(row.session_id);
-      }
     },
   };
 }

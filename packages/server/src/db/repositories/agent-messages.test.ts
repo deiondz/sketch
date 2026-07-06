@@ -43,16 +43,4 @@ describe("agent messages repository", () => {
 
     await expect(repo.loadBySession("sess-2")).resolves.toEqual([]);
   });
-
-  it("deletes only the targeted session", async () => {
-    await repo.appendBatch([
-      { sessionId: "sess-1", seq: 1, role: "user", content: { text: "one" } },
-      { sessionId: "sess-2", seq: 1, role: "user", content: { text: "two" } },
-    ]);
-
-    await repo.deleteBySession("sess-1");
-
-    expect(await repo.loadBySession("sess-1")).toEqual([]);
-    expect((await repo.loadBySession("sess-2")).map((row) => row.content)).toEqual([{ text: "two" }]);
-  });
 });

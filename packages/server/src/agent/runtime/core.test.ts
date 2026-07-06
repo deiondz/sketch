@@ -284,7 +284,7 @@ describe("agent runtime core", () => {
           ];
         },
         async appendTransactional() {},
-        async reset() {},
+        async archive() {},
       },
       compaction: {
         async compact() {
@@ -345,7 +345,7 @@ describe("agent runtime core", () => {
           return [{ seq: 1, role: "user", content: { role: "user", content: "old" } }];
         },
         async appendTransactional() {},
-        async reset() {},
+        async archive() {},
       },
       compaction: {
         async compact() {
@@ -420,7 +420,7 @@ describe("agent runtime core", () => {
           ];
         },
         async appendTransactional() {},
-        async reset() {},
+        async archive() {},
       },
     });
 

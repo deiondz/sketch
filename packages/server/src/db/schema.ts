@@ -429,6 +429,7 @@ export interface ChatSessionsTable {
   runtime: Generated<string>;
   session_id: string;
   updated_at: Generated<string>;
+  archived_at: Generated<string | null>;
 }
 
 export interface AgentMessagesTable {

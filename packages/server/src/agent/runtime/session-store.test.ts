@@ -153,8 +153,12 @@ describe("DB-backed agent runtime session store", () => {
     await expect(store.load("sess-crash")).resolves.toEqual([]);
   });
 
-  it("appends the user turn and response messages at run end, then resets", async () => {
+  it("appends the user turn and response messages at run end, then archives without removing messages", async () => {
     const store = createDbAgentRuntimeSessionStore(db);
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "user-U1", thread_key: "", runtime: "aisdk", session_id: "sess-complete" })
+      .execute();
     const model = new MockLanguageModelV4({
       provider: "mock-anthropic",
       modelId: "claude-sonnet-4-6",
@@ -188,11 +192,17 @@ describe("DB-backed agent runtime session store", () => {
     expect(rows.map((row) => row.role)).toEqual(["user", "assistant"]);
     expect(rows[0].content).toEqual({ role: "user", content: "hello" });
 
-    await store.reset({ sessionId: "sess-complete", runtime: "aisdk" });
-    await expect(store.load("sess-complete")).resolves.toEqual([]);
+    await store.archive({ sessionId: "sess-complete", runtime: "aisdk" });
+    await expect(store.load("sess-complete")).resolves.toHaveLength(2);
+    const session = await db
+      .selectFrom("chat_sessions")
+      .select("archived_at")
+      .where("session_id", "=", "sess-complete")
+      .executeTakeFirstOrThrow();
+    expect(session.archived_at).toEqual(expect.any(String));
   });
 
-  it("resets rows by runtime session lookup", async () => {
+  it("archives rows by runtime session lookup without removing messages", async () => {
     const store = createDbAgentRuntimeSessionStore(db);
     await db
       .insertInto("chat_sessions")
@@ -205,9 +215,19 @@ describe("DB-backed agent runtime session store", () => {
     await store.appendTransactional("sess-ai", [{ role: "user", content: { role: "user", content: "ai" } }]);
     await store.appendTransactional("sess-sdk", [{ role: "user", content: { role: "user", content: "sdk" } }]);
 
-    await store.reset({ workspaceKey: "user-U1", threadKey: "", runtime: "aisdk" });
+    await store.archive({ workspaceKey: "user-U1", threadKey: "", runtime: "aisdk" });
 
-    await expect(store.load("sess-ai")).resolves.toEqual([]);
+    await expect(store.load("sess-ai")).resolves.toHaveLength(1);
     await expect(store.load("sess-sdk")).resolves.toHaveLength(1);
+    const sessions = await db
+      .selectFrom("chat_sessions")
+      .select(["runtime", "archived_at"])
+      .where("workspace_key", "=", "user-U1")
+      .orderBy("runtime", "asc")
+      .execute();
+    expect(sessions).toEqual([
+      { runtime: "aisdk", archived_at: expect.any(String) },
+      { runtime: "sdk", archived_at: null },
+    ]);
   });
 });

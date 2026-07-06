@@ -7,7 +7,7 @@ import SQLite from "better-sqlite3";
 import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DB } from "../db/schema";
-import { deleteSessionId, getSessionId, saveSessionId } from "./sessions";
+import { archiveSdkSessionId, getSessionId, saveSessionId } from "./sessions";
 
 async function createTestDb(): Promise<Kysely<DB>> {
   const db = new Kysely<DB>({
@@ -22,7 +22,15 @@ async function createTestDb(): Promise<Kysely<DB>> {
     .addColumn("runtime", "text", (col) => col.notNull().defaultTo("sdk"))
     .addColumn("session_id", "text", (col) => col.notNull())
     .addColumn("updated_at", "text", (col) => col.notNull().defaultTo(sql`CURRENT_TIMESTAMP`))
-    .addUniqueConstraint("chat_sessions_workspace_thread_uidx", ["workspace_key", "thread_key", "runtime"])
+    .addColumn("archived_at", "text")
+    .execute();
+
+  await db.schema
+    .createIndex("chat_sessions_workspace_thread_uidx")
+    .unique()
+    .on("chat_sessions")
+    .columns(["workspace_key", "thread_key", "runtime"])
+    .where(sql.ref("archived_at"), "is", null)
     .execute();
 
   return db;
@@ -64,11 +72,19 @@ describe("session persistence", () => {
       expect(result).toBe("id2");
     });
 
-    it("deleteSessionId removes a workspace session", async () => {
+    it("archiveSdkSessionId archives a workspace session", async () => {
       await saveSessionId(db, "user-U1", "sess_abc123");
-      await deleteSessionId(db, "user-U1");
+      await archiveSdkSessionId(db, "user-U1");
       const result = await getSessionId(db, "user-U1");
       expect(result).toBeUndefined();
+
+      const row = await db
+        .selectFrom("chat_sessions")
+        .select(["session_id", "archived_at"])
+        .where("workspace_key", "=", "user-U1")
+        .executeTakeFirstOrThrow();
+      expect(row.session_id).toBe("sess_abc123");
+      expect(row.archived_at).toEqual(expect.any(String));
     });
   });
 
@@ -107,14 +123,44 @@ describe("session persistence", () => {
       expect(await getSessionId(db, "channel-C1", "1111.0000")).toBe("new");
     });
 
-    it("deleteSessionId removes only the targeted thread session", async () => {
+    it("archiveSdkSessionId archives only the targeted thread session", async () => {
       await saveSessionId(db, "channel-C1", "sess_a", "1111.0000");
       await saveSessionId(db, "channel-C1", "sess_b", "2222.0000");
-      await deleteSessionId(db, "channel-C1", "1111.0000");
+      await archiveSdkSessionId(db, "channel-C1", "1111.0000");
 
       expect(await getSessionId(db, "channel-C1", "1111.0000")).toBeUndefined();
       expect(await getSessionId(db, "channel-C1", "2222.0000")).toBe("sess_b");
+
+      const rows = await db
+        .selectFrom("chat_sessions")
+        .select(["thread_key", "archived_at"])
+        .where("workspace_key", "=", "channel-C1")
+        .orderBy("thread_key", "asc")
+        .execute();
+      expect(rows).toEqual([
+        { thread_key: "1111.0000", archived_at: expect.any(String) },
+        { thread_key: "2222.0000", archived_at: null },
+      ]);
     });
+  });
+
+  it("allows a new active SDK session after archiving the old one", async () => {
+    await saveSessionId(db, "user-U1", "sess-old");
+    await archiveSdkSessionId(db, "user-U1");
+    await saveSessionId(db, "user-U1", "sess-new");
+
+    expect(await getSessionId(db, "user-U1")).toBe("sess-new");
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", "user-U1")
+      .orderBy("id", "asc")
+      .execute();
+    expect(rows).toEqual([
+      { session_id: "sess-old", archived_at: expect.any(String) },
+      { session_id: "sess-new", archived_at: null },
+    ]);
   });
 
   it("ignores non-SDK runtime rows for the same workspace and thread", async () => {

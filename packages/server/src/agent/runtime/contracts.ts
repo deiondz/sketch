@@ -150,7 +150,7 @@ export type AgentRuntimeMessageAppend = Omit<AgentRuntimeMessage, "seq">;
 export interface AgentRuntimeSessionStore {
   load(sessionId: string): Promise<AgentRuntimeMessage[]>;
   appendTransactional(sessionId: string, messages: readonly AgentRuntimeMessageAppend[]): Promise<void>;
-  reset(params: {
+  archive(params: {
     sessionId?: string;
     workspaceKey?: string;
     threadKey?: string;

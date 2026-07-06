@@ -66,10 +66,11 @@ import {
 } from "./runtime/skills";
 import { createAgentRuntimeWorkspaceTools } from "./runtime/workspace-tools";
 import {
+  archiveSdkSessionId,
   assertSessionIdBelongsToRuntimeWorkspace,
-  deleteSessionId,
   getSessionId,
   getSessionIdForRuntime,
+  isArchivedRuntimeSessionId,
   saveSessionId,
   saveSessionIdForRuntime,
 } from "./sessions";
@@ -706,9 +707,18 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const shouldPersistSession = params.persistSession ?? !isFresh;
   const persistTranscript = shouldPersistSession || Boolean(params.resumeSessionId);
   const absWorkspace = resolve(workspaceDir);
-  let sessionId = params.resumeSessionId;
+  const requestedResumeSessionId = params.resumeSessionId;
+  let sessionId = requestedResumeSessionId;
   let usedExistingSession = sessionId !== undefined;
-  const hasExplicitSessionId = Boolean(params.resumeSessionId);
+  const hasExplicitSessionId = Boolean(requestedResumeSessionId);
+
+  if (requestedResumeSessionId) {
+    await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, requestedResumeSessionId, "aisdk");
+    if (await isArchivedRuntimeSessionId(params.db, params.workspaceKey, requestedResumeSessionId, "aisdk")) {
+      sessionId = undefined;
+      usedExistingSession = false;
+    }
+  }
 
   if (!isFresh && !sessionId) {
     sessionId = await getSessionIdForRuntime(params.db, params.workspaceKey, params.threadTs, "aisdk");
@@ -719,15 +729,11 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     sessionId = createAgentRuntimeSessionId();
   }
 
-  if (hasExplicitSessionId) {
-    await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, sessionId, "aisdk");
-  }
-
   if (persistTranscript) {
     await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
   }
 
-  if (hasExplicitSessionId) {
+  if (hasExplicitSessionId && sessionId === requestedResumeSessionId) {
     await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, sessionId, "aisdk");
   }
 
@@ -1072,14 +1078,14 @@ async function runAgentWithClaudeSdk(params: RunAgentParams): Promise<RunAgentRe
   const { userMessage, workspaceDir, userName, logger } = params;
   const isFresh = params.sessionMode === "fresh";
   const shouldPersistSession = params.persistSession ?? !isFresh;
-  let shouldDeleteStoredSessionOnResumeFailure = false;
+  let shouldArchiveStoredSessionOnResumeFailure = false;
   let existingSessionId: string | undefined;
   if (!isFresh) {
     if (params.resumeSessionId) {
       existingSessionId = params.resumeSessionId;
     } else {
       existingSessionId = await getSessionId(params.db, params.workspaceKey, params.threadTs);
-      shouldDeleteStoredSessionOnResumeFailure = existingSessionId !== undefined;
+      shouldArchiveStoredSessionOnResumeFailure = existingSessionId !== undefined;
     }
   }
   const absWorkspace = resolve(workspaceDir);
@@ -1344,9 +1350,9 @@ async function runAgentWithClaudeSdk(params: RunAgentParams): Promise<RunAgentRe
           { err, workspaceKey: params.workspaceKey, threadKey: params.threadTs },
           "Agent resumed session failed before producing output; retrying with a fresh session",
         );
-        if (shouldDeleteStoredSessionOnResumeFailure) {
-          await deleteSessionId(params.db, params.workspaceKey, params.threadTs);
-          shouldDeleteStoredSessionOnResumeFailure = false;
+        if (shouldArchiveStoredSessionOnResumeFailure) {
+          await archiveSdkSessionId(params.db, params.workspaceKey, params.threadTs);
+          shouldArchiveStoredSessionOnResumeFailure = false;
         }
         resumeSessionId = undefined;
         usedExistingSession = false;

@@ -121,9 +121,7 @@ function memoryStore(initialRows: readonly AgentRuntimeMessage[] = []): AgentRun
         })),
       ];
     },
-    async reset() {
-      rows = [];
-    },
+    async archive() {},
   };
 }
 

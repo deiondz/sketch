@@ -135,9 +135,7 @@ function createMemorySessionStore(): AgentRuntimeSessionStore {
         })),
       ];
     },
-    async reset() {
-      rows = [];
-    },
+    async archive() {},
   };
 }
 

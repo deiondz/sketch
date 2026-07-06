@@ -12,8 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
 import * as chatSessionRuntimeMigration from "./122-chat-session-runtime";
+import * as chatSessionArchiveMigration from "./123-chat-session-archived-at";
 
-const EXPECTED_MIGRATION_COUNT = 118;
+const EXPECTED_MIGRATION_COUNT = 119;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({
@@ -175,6 +176,7 @@ describe("runMigrations — full sequence", () => {
     expect(names[115]).toBe("120-agent-output-period-key");
     expect(names[116]).toBe("121-agent-messages");
     expect(names[117]).toBe("122-chat-session-runtime");
+    expect(names[118]).toBe("123-chat-session-archived-at");
   });
 
   it("creates the entity merge ledger tombstone schema", async () => {
@@ -522,7 +524,10 @@ describe("runMigrations — full sequence", () => {
       PRAGMA table_info(chat_sessions)
     `.execute(db);
     expect(chatSessionColumns.rows).toEqual(
-      expect.arrayContaining([expect.objectContaining({ name: "runtime", notnull: 1, dflt_value: "'sdk'" })]),
+      expect.arrayContaining([
+        expect.objectContaining({ name: "runtime", notnull: 1, dflt_value: "'sdk'" }),
+        expect.objectContaining({ name: "archived_at", notnull: 0 }),
+      ]),
     );
 
     await db
@@ -543,6 +548,93 @@ describe("runMigrations — full sequence", () => {
     expect(rows).toEqual([
       { runtime: "aisdk", session_id: "sess-ai" },
       { runtime: "sdk", session_id: "sess-sdk" },
+    ]);
+  });
+
+  it("allows archived chat_session duplicates while enforcing one active row on SQLite", async () => {
+    await runMigrations(db, { quiet: true });
+
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "archive-workspace", thread_key: "thread-1", runtime: "aisdk", session_id: "sess-1" })
+      .execute();
+    await db
+      .updateTable("chat_sessions")
+      .set({ archived_at: "2026-07-01T00:00:00.000Z" })
+      .where("session_id", "=", "sess-1")
+      .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "archive-workspace", thread_key: "thread-1", runtime: "aisdk", session_id: "sess-2" })
+      .execute();
+    await db
+      .updateTable("chat_sessions")
+      .set({ archived_at: "2026-07-02T00:00:00.000Z" })
+      .where("session_id", "=", "sess-2")
+      .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({
+        workspace_key: "archive-workspace",
+        thread_key: "thread-1",
+        runtime: "aisdk",
+        session_id: "sess-active",
+      })
+      .execute();
+
+    await expect(
+      db
+        .insertInto("chat_sessions")
+        .values({
+          workspace_key: "archive-workspace",
+          thread_key: "thread-1",
+          runtime: "aisdk",
+          session_id: "sess-active-2",
+        })
+        .execute(),
+    ).rejects.toThrow();
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", "archive-workspace")
+      .orderBy("id", "asc")
+      .execute();
+    expect(rows).toEqual([
+      { session_id: "sess-1", archived_at: "2026-07-01T00:00:00.000Z" },
+      { session_id: "sess-2", archived_at: "2026-07-02T00:00:00.000Z" },
+      { session_id: "sess-active", archived_at: null },
+    ]);
+  });
+
+  it("123 down drops archived rows and restores the pre-archive SQLite uniqueness", async () => {
+    await runMigrations(db, { quiet: true });
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "down-archive", thread_key: "", runtime: "sdk", session_id: "sess-old" })
+      .execute();
+    await db
+      .updateTable("chat_sessions")
+      .set({ archived_at: "2026-07-01T00:00:00.000Z" })
+      .where("session_id", "=", "sess-old")
+      .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({ workspace_key: "down-archive", thread_key: "", runtime: "sdk", session_id: "sess-active" })
+      .execute();
+
+    await expect(chatSessionArchiveMigration.down(db as Kysely<unknown>)).resolves.not.toThrow();
+
+    const columns = await sql<{ name: string }>`PRAGMA table_info(chat_sessions)`.execute(db);
+    expect(columns.rows.map((row) => row.name)).not.toContain("archived_at");
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["workspace_key", "thread_key", "runtime", "session_id"])
+      .where("workspace_key", "=", "down-archive")
+      .execute();
+    expect(rows).toEqual([
+      { workspace_key: "down-archive", thread_key: "", runtime: "sdk", session_id: "sess-active" },
     ]);
   });
 
@@ -647,7 +739,8 @@ describe("runMigrations — incremental upgrade", () => {
         '119-agent-outputs-source-scope',
         '120-agent-output-period-key',
         '121-agent-messages',
-        '122-chat-session-runtime'
+        '122-chat-session-runtime',
+        '123-chat-session-archived-at'
       )
     `.execute(db);
     await sql`DROP TABLE agent_output_deliveries`.execute(db);
@@ -690,7 +783,8 @@ describe("runMigrations — incremental upgrade", () => {
         '119-agent-outputs-source-scope',
         '120-agent-output-period-key',
         '121-agent-messages',
-        '122-chat-session-runtime'
+        '122-chat-session-runtime',
+        '123-chat-session-archived-at'
       )
       ORDER BY name ASC
     `.execute(db);
@@ -711,6 +805,7 @@ describe("runMigrations — incremental upgrade", () => {
       { name: "120-agent-output-period-key" },
       { name: "121-agent-messages" },
       { name: "122-chat-session-runtime" },
+      { name: "123-chat-session-archived-at" },
     ]);
   });
 });

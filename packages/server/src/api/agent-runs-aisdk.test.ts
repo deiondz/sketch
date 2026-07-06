@@ -272,6 +272,112 @@ describe("agent invoke API on the aisdk runtime", () => {
     });
   });
 
+  it("reads archived AI SDK transcript messages by session id", async () => {
+    const { target } = await seedTenant(db);
+    const archivedSessionId = "invoke-archived-readable";
+    await db
+      .insertInto("chat_sessions")
+      .values({
+        workspace_key: target.id,
+        thread_key: "",
+        runtime: "aisdk",
+        session_id: archivedSessionId,
+        archived_at: "2026-07-01T00:00:00.000Z",
+      })
+      .execute();
+    await createAgentMessagesRepository(db).appendBatch([
+      { sessionId: archivedSessionId, seq: 1, role: "user", content: { role: "user", content: "archived prompt" } },
+      {
+        sessionId: archivedSessionId,
+        seq: 2,
+        role: "assistant",
+        content: { role: "assistant", content: "archived answer" },
+      },
+    ]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      runAgent: makeAiSdkRunAgent(textSequenceModel(["unused"])),
+      buildMcpServers: async () => ({}),
+    });
+
+    const transcriptRes = await app.request(`/api/agent-sessions/${archivedSessionId}/messages`, {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+
+    expect(transcriptRes.status).toBe(200);
+    await expect(transcriptRes.json()).resolves.toMatchObject({
+      ok: true,
+      runtime: "aisdk",
+      sessionId: archivedSessionId,
+      messages: [
+        { seq: 1, role: "user", content: { role: "user", content: "archived prompt" } },
+        { seq: 2, role: "assistant", content: { role: "assistant", content: "archived answer" } },
+      ],
+    });
+  });
+
+  it("starts a fresh session when explicitly asked to resume an archived same-workspace session id", async () => {
+    const { requester, target } = await seedTenant(db);
+    const archivedSessionId = "invoke-archived-resume";
+    await db
+      .insertInto("chat_sessions")
+      .values({
+        workspace_key: target.id,
+        thread_key: "",
+        runtime: "aisdk",
+        session_id: archivedSessionId,
+        archived_at: "2026-07-01T00:00:00.000Z",
+      })
+      .execute();
+    await createAgentMessagesRepository(db).appendBatch([
+      { sessionId: archivedSessionId, seq: 1, role: "user", content: { role: "user", content: "archived prompt" } },
+      {
+        sessionId: archivedSessionId,
+        seq: 2,
+        role: "assistant",
+        content: { role: "assistant", content: "archived answer" },
+      },
+    ]);
+    const model = textSequenceModel(["fresh answer"]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      runAgent: makeAiSdkRunAgent(model),
+      buildMcpServers: async () => ({}),
+    });
+
+    const res = await app.request("/api/agent-runs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({
+        requesterUserId: requester.id,
+        sessionId: archivedSessionId,
+        message: "start fresh",
+        target: { type: "user", userId: target.id },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const completed = sseData(await res.text(), "completed");
+    expect(completed.sessionId).toEqual(expect.any(String));
+    expect(completed.sessionId).not.toBe(archivedSessionId);
+    expect(completed.finalText).toBe("fresh answer");
+    expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).not.toContain("archived answer");
+
+    const sessions = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", target.id)
+      .where("runtime", "=", "aisdk")
+      .orderBy("id", "asc")
+      .execute();
+    expect(sessions).toEqual([
+      { session_id: archivedSessionId, archived_at: "2026-07-01T00:00:00.000Z" },
+      { session_id: completed.sessionId, archived_at: null },
+    ]);
+    await expect(createAgentMessagesRepository(db).loadBySession(archivedSessionId)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(completed.sessionId)).resolves.toHaveLength(2);
+  });
+
   it("rejects cross-workspace reuse of the same explicit aisdk sessionId", async () => {
     const { requester, target } = await seedTenant(db);
     const otherTarget = await createUserRepository(db).create({
@@ -332,6 +438,55 @@ describe("agent invoke API on the aisdk runtime", () => {
         .where("session_id", "=", explicitSessionId)
         .execute(),
     ).resolves.toEqual([{ workspace_key: target.id, runtime: "aisdk", session_id: explicitSessionId }]);
+  });
+
+  it("rejects cross-workspace reuse of an archived explicit aisdk sessionId", async () => {
+    const { requester, target } = await seedTenant(db);
+    const otherTarget = await createUserRepository(db).create({
+      name: "Other Target",
+      email: "other-target-archived@test.com",
+      emailVerified: true,
+      slackUserId: "SOTHERARCHIVED",
+    });
+    const archivedSessionId = "invoke-cross-workspace-archived";
+    await db
+      .insertInto("chat_sessions")
+      .values({
+        workspace_key: target.id,
+        thread_key: "",
+        runtime: "aisdk",
+        session_id: archivedSessionId,
+        archived_at: "2026-07-01T00:00:00.000Z",
+      })
+      .execute();
+    const model = textSequenceModel(["should not run"]);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      runAgent: makeAiSdkRunAgent(model),
+      buildMcpServers: async () => ({}),
+    });
+
+    const res = await app.request("/api/agent-runs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({
+        requesterUserId: requester.id,
+        sessionId: archivedSessionId,
+        message: "workspace two should not claim archived workspace one",
+        target: { type: "user", userId: otherTarget.id },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(sseData(text, "completed")).toBeUndefined();
+    expect(sseData(text, "error")).toMatchObject({
+      error: {
+        code: "RUN_FAILED",
+        message: `Session id belongs to another workspace: ${archivedSessionId}`,
+      },
+    });
+    expect(model.doStreamCalls).toHaveLength(0);
   });
 
   it("surfaces an aisdk run failure as an SSE error without persisting a transcript", async () => {

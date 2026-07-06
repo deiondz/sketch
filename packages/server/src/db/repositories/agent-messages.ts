@@ -102,9 +102,5 @@ export function createAgentMessagesRepository(db: Kysely<DB>) {
         .execute();
       return rows.map(toRow);
     },
-
-    async deleteBySession(sessionId: string): Promise<void> {
-      await db.deleteFrom("agent_messages").where("session_id", "=", sessionId).execute();
-    },
   };
 }

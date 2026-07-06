@@ -241,6 +241,56 @@ describe("web-chat route on the AI SDK runtime", () => {
     expect(rows.map((row) => row.role)).toEqual(["user", "assistant", "user", "assistant"]);
   });
 
+  it("archives the old aisdk session when deleting a conversation and resumes only the new session afterward", async () => {
+    const userId = await createUser();
+    const app = buildApp(textSequenceModel(["first aisdk turn", "second aisdk turn", "third aisdk turn"]), userId);
+    const conversationId = "archive-chat";
+
+    await postMessage(app, "first prompt", conversationId);
+    const firstSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", userId)
+      .where("thread_key", "=", conversationId)
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    const deleteRes = await app.request(`/api/web-chat/conversations/${conversationId}`, { method: "DELETE" });
+    expect(deleteRes.status).toBe(200);
+
+    await postMessage(app, "second prompt", conversationId);
+    const secondSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", userId)
+      .where("thread_key", "=", conversationId)
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    await postMessage(app, "third prompt", conversationId);
+    const activeSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", userId)
+      .where("thread_key", "=", conversationId)
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    expect(secondSession.session_id).not.toBe(firstSession.session_id);
+    expect(activeSession).toEqual(secondSession);
+    const archived = await db
+      .selectFrom("chat_sessions")
+      .select("archived_at")
+      .where("session_id", "=", firstSession.session_id)
+      .executeTakeFirstOrThrow();
+    expect(archived.archived_at).toEqual(expect.any(String));
+    await expect(createAgentMessagesRepository(db).loadBySession(firstSession.session_id)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(secondSession.session_id)).resolves.toHaveLength(4);
+  });
+
   it("rejects an empty message before touching the runtime", async () => {
     const userId = await createUser();
     const runAgentSpy = vi.fn();

@@ -51,7 +51,7 @@ export const NOOP_AGENT_RUNTIME_SESSION_STORE: AgentRuntimeSessionStore = {
     return [];
   },
   async appendTransactional(): Promise<void> {},
-  async reset(): Promise<void> {},
+  async archive(): Promise<void> {},
 };
 
 function mapFinishReason(reason: FinishReason | undefined): AgentRuntimeStopReason {

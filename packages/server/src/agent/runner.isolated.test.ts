@@ -19,9 +19,10 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
 }));
 
 vi.mock("./sessions", () => ({
-  deleteSessionId: vi.fn().mockResolvedValue(undefined),
+  archiveSdkSessionId: vi.fn().mockResolvedValue(undefined),
   getSessionId: vi.fn().mockResolvedValue(undefined),
   getSessionIdForRuntime: vi.fn().mockResolvedValue(undefined),
+  isArchivedRuntimeSessionId: vi.fn().mockResolvedValue(false),
   saveSessionId: vi.fn().mockResolvedValue(undefined),
   saveSessionIdForRuntime: vi.fn().mockResolvedValue(undefined),
 }));
@@ -348,7 +349,7 @@ describe("runAgent", () => {
     const result = await runAgent(makeBaseParams());
 
     expect(capturedResume).toEqual(["sess-stale", undefined]);
-    expect(sessions.deleteSessionId).toHaveBeenCalledWith(expect.anything(), "u-test", undefined);
+    expect(sessions.archiveSdkSessionId).toHaveBeenCalledWith(expect.anything(), "u-test", undefined);
     expect(sessions.saveSessionId).toHaveBeenCalledWith(expect.anything(), "u-test", "sess-fresh", undefined);
     expect(result.rawUsage.isResumedSession).toBe(false);
     expect(result.trace.finalText).toBe("Recovered");

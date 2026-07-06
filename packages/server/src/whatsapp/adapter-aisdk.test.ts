@@ -27,10 +27,11 @@ import { QueueManager } from "../queue";
 import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
 import type { WhatsAppAdapterDeps } from "./adapter";
 import { wireWhatsAppHandlers } from "./adapter";
-import type { WhatsAppDmInboundMessage } from "./provider";
+import type { WhatsAppDmInboundMessage, WhatsAppGroupInboundMessage, WhatsAppInboundMessage } from "./provider";
 
 const PHONE = "+14155550100";
 const JID = "14155550100@s.whatsapp.net";
+const GROUP_JID = "group@g.us";
 
 function usage(inputTokens: number, outputTokens: number) {
   return {
@@ -104,7 +105,7 @@ function mockProvider(model: LanguageModel): AgentRuntimeProvider {
  * reply the adapter sends after the real agent run resolves.
  */
 function createMockWhatsApp() {
-  const handler = { fn: null as ((message: WhatsAppDmInboundMessage) => Promise<void>) | null };
+  const handler = { fn: null as ((message: WhatsAppInboundMessage) => Promise<void>) | null };
   const sendText = vi.fn(async (_target: unknown, text: string) => ({
     providerMessageId: "sent-1",
     providerConversationId: JID,
@@ -132,7 +133,7 @@ function createMockWhatsApp() {
       getGroupName: vi.fn().mockResolvedValue(null),
       resolveJidToPhone: vi.fn().mockResolvedValue(null),
     },
-    dispatch: async (message: WhatsAppDmInboundMessage) => {
+    dispatch: async (message: WhatsAppInboundMessage) => {
       if (!handler.fn) throw new Error("handler not wired");
       await handler.fn(message);
     },
@@ -153,6 +154,25 @@ function makeDmMessage(overrides: Partial<WhatsAppDmInboundMessage> = {}): Whats
     target: { kind: "dm", phoneE164: PHONE, providerConversationId: JID },
     text: "hello there",
     rawProviderPayload: { key: { remoteJid: JID, id: "wamid.1", fromMe: false } },
+    ...overrides,
+  };
+}
+
+function makeGroupMessage(overrides: Partial<WhatsAppGroupInboundMessage> = {}): WhatsAppGroupInboundMessage {
+  return {
+    kind: "group",
+    providerId: "baileys",
+    providerMessageId: "wamid.group.1",
+    providerConversationId: GROUP_JID,
+    canonicalConversationId: `group:${GROUP_JID}`,
+    providerTimestamp: "2026-07-01T00:00:00.000Z",
+    senderName: "Alice",
+    senderProviderId: JID,
+    senderPhoneE164: PHONE,
+    target: { kind: "group", groupId: GROUP_JID },
+    text: "hello group",
+    isMentioned: true,
+    rawProviderPayload: { key: { remoteJid: GROUP_JID, id: "wamid.group.1", fromMe: false } },
     ...overrides,
   };
 }
@@ -252,6 +272,119 @@ describe("whatsapp adapter -> real runAgent (aisdk runtime)", () => {
 
     const rows = await createAgentMessagesRepository(db).loadBySession(sessions[0].session_id);
     expect(rows.map((r) => r.role)).toEqual(["user", "assistant", "user", "assistant"]);
+  });
+
+  it("archives the old aisdk DM session on /new and resumes only the new session afterward", async () => {
+    const { mock, dispatch } = createMockWhatsApp();
+    const deps = makeDeps(textSequenceModel(["first turn reply", "second turn reply", "third turn reply"]));
+    wireWhatsAppHandlers(mock as never, deps);
+
+    await dispatch(makeDmMessage({ providerMessageId: "wamid.a", text: "first" }));
+    await vi.waitFor(() => expect(mock.sendText).toHaveBeenCalledWith(expect.anything(), "first turn reply"));
+
+    const firstSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    await dispatch(makeDmMessage({ providerMessageId: "wamid.new", text: "/new" }));
+    await vi.waitFor(async () => {
+      const archived = await db
+        .selectFrom("chat_sessions")
+        .select("archived_at")
+        .where("session_id", "=", firstSession.session_id)
+        .executeTakeFirstOrThrow();
+      expect(archived.archived_at).toEqual(expect.any(String));
+    });
+
+    await dispatch(makeDmMessage({ providerMessageId: "wamid.b", text: "second" }));
+    await vi.waitFor(() => expect(mock.sendText).toHaveBeenCalledWith(expect.anything(), "second turn reply"));
+    const secondSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    await dispatch(makeDmMessage({ providerMessageId: "wamid.c", text: "third" }));
+    await vi.waitFor(() => expect(mock.sendText).toHaveBeenCalledWith(expect.anything(), "third turn reply"));
+    const activeSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    expect(secondSession.session_id).not.toBe(firstSession.session_id);
+    expect(activeSession).toEqual(secondSession);
+    await expect(createAgentMessagesRepository(db).loadBySession(firstSession.session_id)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(secondSession.session_id)).resolves.toHaveLength(4);
+  });
+
+  it("archives the old aisdk group session on /new and resumes only the new session afterward", async () => {
+    const { mock, dispatch } = createMockWhatsApp();
+    const deps = makeDeps(textSequenceModel(["first group reply", "second group reply", "third group reply"]));
+    wireWhatsAppHandlers(mock as never, deps);
+
+    await dispatch(makeGroupMessage({ providerMessageId: "wamid.group.a", text: "first" }));
+    await vi.waitFor(() =>
+      expect(mock.sendText).toHaveBeenCalledWith(expect.objectContaining({ kind: "group" }), "first group reply", {
+        quotedMessage: expect.objectContaining({ providerMessageId: "wamid.group.a" }),
+      }),
+    );
+
+    const firstSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", `wa-group-${GROUP_JID}`)
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    await dispatch(makeGroupMessage({ providerMessageId: "wamid.group.new", text: "/new" }));
+    await vi.waitFor(async () => {
+      const archived = await db
+        .selectFrom("chat_sessions")
+        .select("archived_at")
+        .where("session_id", "=", firstSession.session_id)
+        .executeTakeFirstOrThrow();
+      expect(archived.archived_at).toEqual(expect.any(String));
+    });
+
+    await dispatch(makeGroupMessage({ providerMessageId: "wamid.group.b", text: "second" }));
+    await vi.waitFor(() =>
+      expect(mock.sendText).toHaveBeenCalledWith(expect.objectContaining({ kind: "group" }), "second group reply", {
+        quotedMessage: expect.objectContaining({ providerMessageId: "wamid.group.b" }),
+      }),
+    );
+    const secondSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", `wa-group-${GROUP_JID}`)
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    await dispatch(makeGroupMessage({ providerMessageId: "wamid.group.c", text: "third" }));
+    await vi.waitFor(() =>
+      expect(mock.sendText).toHaveBeenCalledWith(expect.objectContaining({ kind: "group" }), "third group reply", {
+        quotedMessage: expect.objectContaining({ providerMessageId: "wamid.group.c" }),
+      }),
+    );
+    const activeSession = await db
+      .selectFrom("chat_sessions")
+      .select(["session_id", "archived_at"])
+      .where("workspace_key", "=", `wa-group-${GROUP_JID}`)
+      .where("runtime", "=", "aisdk")
+      .where("archived_at", "is", null)
+      .executeTakeFirstOrThrow();
+
+    expect(secondSession.session_id).not.toBe(firstSession.session_id);
+    expect(activeSession).toEqual(secondSession);
+    await expect(createAgentMessagesRepository(db).loadBySession(firstSession.session_id)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(secondSession.session_id)).resolves.toHaveLength(4);
   });
 
   it("sends the WhatsApp failure reply when the aisdk run errors", async () => {
