@@ -1363,6 +1363,7 @@ export class AgentRunService {
   ): Promise<{
     output: AgentOutputApi | null;
     running: boolean;
+    runningSourceKeys: string[];
     outputDate: string;
     timezone: string;
     enabledSections: string[];
@@ -1376,11 +1377,15 @@ export class AgentRunService {
     const now = new Date();
     const [completed, running] = await Promise.all([
       this.repo.findLatestCompletedAcrossScopes(def.key, user.id, date),
-      this.repo.findRunningAcrossScopes(def.key, user.id, date),
+      this.repo.listRunningAcrossScopes(def.key, user.id, date),
     ]);
+    const runningSourceKeys = [
+      ...new Set(running.filter((row) => !this.isRunningStale(row, now)).map((row) => row.source_key)),
+    ];
     return {
       output: this.toApiOutput(def, completed),
-      running: Boolean(running && !this.isRunningStale(running, now)),
+      running: runningSourceKeys.length > 0,
+      runningSourceKeys,
       outputDate: date,
       timezone,
       enabledSections: def.sections.filter((s) => config.enabledSections[s.key]).map((s) => s.key),
@@ -1623,6 +1628,9 @@ export class AgentRunService {
     if (!output || !user) return;
 
     let saved = false;
+    let delivered = false;
+    let agentRunId: string | null = null;
+    const abortController = new AbortController();
     const config = await this.resolveConfig(def, user.id);
     const scope = await this.resolveScopeForOutput(def, user, config, output);
     if (!scope) {
@@ -1634,6 +1642,23 @@ export class AgentRunService {
     const routeFocus = scope.route ? scope.route.focus : config.focus;
     const firstRunLookbackHours = firstRunLookbackHoursForSchedule(scope.route?.schedule);
     const enabledSections = def.sections.filter((s) => routeSections[s.key]).map((s) => s.key);
+    const updateAgentRunId = async () => {
+      if (!agentRunId) return;
+      try {
+        await this.deps.db
+          .updateTable("agent_outputs")
+          .set({ agent_run_id: agentRunId })
+          .where("id", "=", outputId)
+          .execute();
+      } catch (err) {
+        this.deps.logger.warn({ err, agentKey, outputId, userId }, "Agent: failed to persist agent run id");
+      }
+    };
+    const deliverSavedOutput = async () => {
+      if (delivered) return;
+      delivered = true;
+      await this.deliverCompletedOutput(def, outputId, user.id);
+    };
 
     try {
       const now = new Date();
@@ -1692,6 +1717,7 @@ export class AgentRunService {
         runtimeContext,
         onSaved: () => {
           saved = true;
+          abortController.abort();
         },
       });
       const userMessage = buildSketchContext({
@@ -1723,6 +1749,10 @@ export class AgentRunService {
         platform: "slack",
         responseSurface: "web",
         onProgressEvent: async () => {},
+        onSessionId: async (sessionId) => {
+          agentRunId = sessionId;
+        },
+        abortController,
         integrationMcpServers,
         loadIntegrationProvider: this.deps.loadIntegrationProvider,
         sessionMode: "fresh",
@@ -1735,18 +1765,21 @@ export class AgentRunService {
         agentAllowedTools: def.allowedTools,
         agentOutputWriter: writer,
       });
+      agentRunId = result.sessionId || agentRunId;
       if (!saved) {
         await this.repo.markFailed(outputId, "Agent did not call WriteAgentOutput.");
       } else {
-        await this.deps.db
-          .updateTable("agent_outputs")
-          .set({ agent_run_id: result.sessionId || null })
-          .where("id", "=", outputId)
-          .execute();
-        await this.deliverCompletedOutput(def, outputId, user.id);
+        await updateAgentRunId();
+        await deliverSavedOutput();
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (saved) {
+        await updateAgentRunId();
+        await deliverSavedOutput();
+        this.deps.logger.warn({ err, agentKey, outputId, userId }, "Agent: generation stopped after output save");
+        return;
+      }
       await this.repo.markFailed(outputId, message);
       this.deps.logger.error({ err, agentKey, outputId, userId }, "Agent: generation failed");
     }

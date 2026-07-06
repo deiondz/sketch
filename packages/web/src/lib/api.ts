@@ -1190,6 +1190,7 @@ export interface AgentDetailResponse {
   agent: AgentConfig;
   output: AgentOutput | null;
   running: boolean;
+  runningSourceKeys: string[];
   outputDate: string;
   timezone: string;
 }

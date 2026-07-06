@@ -62,6 +62,29 @@ function sourceRoute(source: AgentSourceConfig): AgentRoute {
 }
 
 describe("agentRoutes", () => {
+  it("serializes runningSourceKeys on the agent detail response", async () => {
+    const service = createService({
+      getConfigView: vi.fn(async () => ({ key: CONVERSATION_SUMMARY_AGENT_KEY, routes: [] })),
+      getLatestForUser: vi.fn(async () => ({
+        output: null,
+        running: true,
+        runningSourceKeys: ["whatsapp:group:AAA@g.us"],
+        outputDate: "2026-06-15",
+        timezone: "UTC",
+        enabledSections: [],
+      })),
+    });
+    const app = createRoutesTestApp(service);
+
+    const res = await app.request(`/api/agents/${CONVERSATION_SUMMARY_AGENT_KEY}`);
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      running: true,
+      runningSourceKeys: ["whatsapp:group:AAA@g.us"],
+    });
+  });
+
   it("passes parsed delivery config to the service for saving", async () => {
     const service = createService({
       updateConfigForUser: vi.fn(async () => ({ agentKey: "daily-brief", delivery: null })),

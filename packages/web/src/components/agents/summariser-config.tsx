@@ -40,34 +40,47 @@ import {
 type Tab = "config" | "runs";
 
 /**
- * Reproduce the server's scope key for a route so we can match this route's
- * generated outputs. A route's `id` is a UUID and does NOT equal the output
- * `sourceKey`: single-source routes key on the source itself, combined routes on
- * `route:${sha256(sources.join("|")).slice(0, 12)}` (see scopeKeyForRoute /
- * stableRouteHash on the server). Kept in sync with that hashing.
+ * Reproduce the server's scope key for a set of route sources so we can match a
+ * route's generated outputs. Single-source routes key on the source itself;
+ * combined routes on `route:${sha256(sortedSources.join("|")).slice(0, 12)}` (see
+ * scopeKeyForRoute / stableRouteHash on the server). The server canonicalises
+ * sources with `canonicalRouteSources` (`[...sources].sort()`) before hashing, so
+ * we sort here too — otherwise a combined route stored in non-sorted order yields a
+ * key that never matches any output `sourceKey`. Returns null for an empty route.
+ */
+export async function computeRouteScopeKey(sources: readonly string[]): Promise<string | null> {
+  if (sources.length === 0) return null;
+  if (sources.length === 1) return sources[0] ?? null;
+  const joined = [...sources].sort().join("|");
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(joined));
+  const hex = Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 12);
+  return `route:${hex}`;
+}
+
+/**
+ * A route's `id` is a UUID and does NOT equal the output `sourceKey`; resolve the
+ * scope key via {@link computeRouteScopeKey}, seeding single-source routes
+ * synchronously so the first render already matches.
  */
 function useRouteScopeKey(route: AgentRoute): string | null {
   const single = route.sources.length === 1 ? (route.sources[0] ?? null) : null;
-  const joined = route.sources.join("|");
+  const joined = [...route.sources].sort().join("|");
   const [key, setKey] = useState<string | null>(single);
   useEffect(() => {
-    if (route.sources.length === 1) {
-      setKey(route.sources[0] ?? null);
-      return;
-    }
     let cancelled = false;
-    void crypto.subtle.digest("SHA-256", new TextEncoder().encode(joined)).then((buf) => {
-      if (cancelled) return;
-      const hex = Array.from(new Uint8Array(buf))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("")
-        .slice(0, 12);
-      setKey(`route:${hex}`);
+    // Source keys never contain "|", so the sorted join round-trips cleanly and
+    // keeps this effect's only dependency a stable primitive.
+    const sources = joined.length > 0 ? joined.split("|") : [];
+    void computeRouteScopeKey(sources).then((resolved) => {
+      if (!cancelled) setKey(resolved);
     });
     return () => {
       cancelled = true;
     };
-  }, [joined, route.sources]);
+  }, [joined]);
   return key;
 }
 
@@ -105,7 +118,12 @@ export function SummariserConfigPage({ agentKey, routeId }: { agentKey: string; 
 
   return (
     <Shell>
-      <SummariserContent agentKey={agentKey} agent={agent} route={route} running={detailQuery.data?.running ?? false} />
+      <SummariserContent
+        agentKey={agentKey}
+        agent={agent}
+        route={route}
+        runningSourceKeys={detailQuery.data?.runningSourceKeys ?? []}
+      />
     </Shell>
   );
 }
@@ -114,12 +132,12 @@ function SummariserContent({
   agentKey,
   agent,
   route,
-  running,
+  runningSourceKeys,
 }: {
   agentKey: string;
   agent: AgentConfig;
   route: AgentRoute;
-  running: boolean;
+  runningSourceKeys: string[];
 }) {
   const queryClient = useQueryClient();
   const { lookup } = useSourceOptions(agent);
@@ -177,7 +195,7 @@ function SummariserContent({
 
       <TabContentContainer className="pt-5">
         {tab === "runs" ? (
-          <RunsTab agentKey={agentKey} agent={agent} route={route} running={running} />
+          <RunsTab agentKey={agentKey} agent={agent} route={route} runningSourceKeys={runningSourceKeys} />
         ) : (
           <ConfigContent agent={agent} route={route} input={input} save={save} onEdit={setEditing} />
         )}
@@ -202,30 +220,37 @@ function RunsTab({
   agentKey,
   agent,
   route,
-  running,
+  runningSourceKeys,
 }: {
   agentKey: string;
   agent: AgentConfig;
   route: AgentRoute;
-  running: boolean;
+  runningSourceKeys: string[];
 }) {
   const queryClient = useQueryClient();
+  const scopeKey = useRouteScopeKey(route);
+  const isRunning = scopeKey != null && runningSourceKeys.includes(scopeKey);
   const outputsQuery = useQuery({
     queryKey: ["agents", "outputs", agentKey],
     queryFn: () => api.agents.outputs(agentKey, { limit: 50 }),
-    refetchInterval: () => (running ? 3000 : false),
+    refetchInterval: () => (isRunning ? 3000 : false),
   });
   const runMutation = useMutation({
-    mutationFn: () => api.agents.run(agentKey, { routeId: route.id }),
+    mutationFn: async () => {
+      const result = await api.agents.run(agentKey, { routeId: route.id });
+      // Wait for the detail query to reflect the new running row before we settle,
+      // so `isPending` bridges the gap and the button never flickers back to
+      // enabled while the run is starting. A refetch blip must not fail the run.
+      await queryClient.refetchQueries({ queryKey: ["agents", "detail", agentKey] }).catch(() => {});
+      return result;
+    },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["agents", "detail", agentKey] });
       void queryClient.invalidateQueries({ queryKey: ["agents", "outputs", agentKey] });
       toast.success("Run started");
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Failed to start run"),
   });
 
-  const scopeKey = useRouteScopeKey(route);
   const outputs = (outputsQuery.data?.outputs ?? []).filter(
     (output) => scopeKey != null && output.sourceKey === scopeKey,
   );
@@ -235,7 +260,7 @@ function RunsTab({
     <RunsPanel
       outputs={outputs}
       loading={outputsQuery.isLoading}
-      running={running || runMutation.isPending}
+      running={isRunning || runMutation.isPending}
       runPending={runMutation.isPending}
       onRun={() => runMutation.mutate()}
       sectionTitles={sectionTitles}

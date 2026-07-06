@@ -429,6 +429,66 @@ describe("AgentRunService", () => {
     expect(latest.output).toBeNull();
   });
 
+  it("reports every active summariser scope and excludes stale and non-running ones", async () => {
+    const tasks: Array<() => Promise<void>> = [];
+    const users = createUserRepository(db);
+    const user = await users.create({ name: "Agent User", email: "user@example.com" });
+    const freshAt = new Date().toISOString();
+    const staleAt = new Date(Date.now() - 31 * 60 * 1000).toISOString();
+    const base = {
+      agent_key: CONVERSATION_SUMMARY_AGENT_KEY,
+      user_id: user.id,
+      output_date: OUTPUT_DATE,
+      period_key: OUTPUT_DATE,
+      timezone: "UTC",
+      trigger_type: "manual" as const,
+      agent_version: conversationSummaryDefinition.version,
+    };
+    await db
+      .insertInto("agent_outputs")
+      .values([
+        {
+          ...base,
+          id: "run-a",
+          source_key: "whatsapp:group:AAA@g.us",
+          status: "running",
+          created_at: freshAt,
+          updated_at: freshAt,
+        },
+        {
+          ...base,
+          id: "run-b",
+          source_key: "whatsapp:group:BBB@g.us",
+          status: "running",
+          created_at: freshAt,
+          updated_at: freshAt,
+        },
+        {
+          ...base,
+          id: "run-stale",
+          source_key: "whatsapp:group:CCC@g.us",
+          status: "running",
+          created_at: staleAt,
+          updated_at: staleAt,
+        },
+        {
+          ...base,
+          id: "failed-d",
+          source_key: "whatsapp:group:DDD@g.us",
+          status: "failed",
+          created_at: freshAt,
+          updated_at: freshAt,
+        },
+      ])
+      .execute();
+
+    const service = createService(db, tasks);
+    const latest = await service.getLatestForUser(CONVERSATION_SUMMARY_AGENT_KEY, user.id, OUTPUT_DATE);
+
+    expect(new Set(latest.runningSourceKeys)).toEqual(new Set(["whatsapp:group:AAA@g.us", "whatsapp:group:BBB@g.us"]));
+    expect(latest.running).toBe(true);
+  });
+
   it("coalesces duplicate running output creation for the same agent, user, and date", async () => {
     const users = createUserRepository(db);
     const user = await users.create({ name: "Agent User", email: "user@example.com" });
@@ -2804,6 +2864,206 @@ describe("AgentRunService", () => {
         label: "Spoofed",
       }),
     ).rejects.toThrow("WhatsApp group is not available for this user");
+  });
+
+  it("post-write error still delivers", async () => {
+    const tasks: Array<() => Promise<void>> = [];
+    const users = createUserRepository(db);
+    const user = await users.create({ name: "Agent User", email: "user@example.com", slackUserId: "U_AGENT" });
+    await seedEntity(db, { id: "entity-post-write-error", name: "Post Write Project" });
+    const outputDelivery = {
+      deliver: vi.fn(async () => {}),
+    } satisfies AgentOutputDeliveryPublisher;
+    const slackDelivery = allowSlackDelivery();
+    const runAgent = vi.fn(async (params: Parameters<AgentRunServiceDeps["runAgent"]>[0]) => {
+      await params.onSessionId?.("post-write-session");
+      if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
+      await params.agentOutputWriter.write({
+        outputDate: OUTPUT_DATE,
+        timezone: "UTC",
+        masthead: { title: "Daily Brief", summary: "Summary" },
+        rawPayload: {
+          outputDate: OUTPUT_DATE,
+          timezone: "UTC",
+          masthead: { title: "Daily Brief", summary: "Summary" },
+          items: [],
+        },
+        items: [
+          briefItem({
+            knowledgeRefs: { entityIds: ["entity-post-write-error"], fileIds: [] },
+          }),
+        ],
+      });
+      expect(params.abortController?.signal.aborted).toBe(true);
+      throw new Error("empty or malformed response");
+    });
+    const service = createService(db, tasks, {
+      runAgent: runAgent as unknown as AgentRunServiceDeps["runAgent"],
+      outputDelivery,
+      ...slackDelivery,
+    });
+    await service.updateConfigForUser(DAILY_BRIEF_AGENT_KEY, user.id, {
+      delivery: {
+        enabled: true,
+        platform: "slack",
+        targetType: "channel",
+        targetId: "C_DAILY",
+        label: "#daily",
+      },
+    });
+    const markFailed = vi.spyOn(
+      (service as unknown as { repo: ReturnType<typeof createAgentOutputRepository> }).repo,
+      "markFailed",
+    );
+
+    const [row] = await service.requestGenerationForUser({
+      agentKey: DAILY_BRIEF_AGENT_KEY,
+      userId: user.id,
+      outputDate: OUTPUT_DATE,
+      triggerType: "scheduled",
+    });
+    if (!row) throw new Error("Expected a generated output row");
+    await tasks[0]();
+
+    const output = await db
+      .selectFrom("agent_outputs")
+      .select(["status", "error_message", "agent_run_id"])
+      .where("id", "=", row.id)
+      .executeTakeFirstOrThrow();
+    expect(output.status).toBe("completed");
+    expect(output.error_message).toBeNull();
+    expect(output.agent_run_id).toBe("post-write-session");
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(outputDelivery.deliver).toHaveBeenCalledTimes(1);
+    expect(outputDelivery.deliver).toHaveBeenCalledWith(
+      expect.objectContaining({
+        delivery: expect.objectContaining({ targetId: "C_DAILY" }),
+        output: expect.objectContaining({ id: row.id, outputDate: OUTPUT_DATE }),
+      }),
+    );
+  });
+
+  it("pre-write failure does not deliver", async () => {
+    const tasks: Array<() => Promise<void>> = [];
+    const users = createUserRepository(db);
+    const user = await users.create({ name: "Agent User", email: "user@example.com", slackUserId: "U_AGENT" });
+    const outputDelivery = {
+      deliver: vi.fn(async () => {}),
+    } satisfies AgentOutputDeliveryPublisher;
+    const slackDelivery = allowSlackDelivery();
+    const runAgent = vi.fn(async () => {
+      throw new Error("pre-write failure");
+    });
+    const service = createService(db, tasks, {
+      runAgent: runAgent as unknown as AgentRunServiceDeps["runAgent"],
+      outputDelivery,
+      ...slackDelivery,
+    });
+    await service.updateConfigForUser(DAILY_BRIEF_AGENT_KEY, user.id, {
+      delivery: {
+        enabled: true,
+        platform: "slack",
+        targetType: "channel",
+        targetId: "C_DAILY",
+        label: "#daily",
+      },
+    });
+    const markFailed = vi.spyOn(
+      (service as unknown as { repo: ReturnType<typeof createAgentOutputRepository> }).repo,
+      "markFailed",
+    );
+
+    const [row] = await service.requestGenerationForUser({
+      agentKey: DAILY_BRIEF_AGENT_KEY,
+      userId: user.id,
+      outputDate: OUTPUT_DATE,
+      triggerType: "scheduled",
+    });
+    if (!row) throw new Error("Expected a generated output row");
+    await tasks[0]();
+
+    const output = await db
+      .selectFrom("agent_outputs")
+      .select(["status", "error_message"])
+      .where("id", "=", row.id)
+      .executeTakeFirstOrThrow();
+    expect(output.status).toBe("failed");
+    expect(output.error_message).toBe("pre-write failure");
+    expect(markFailed).toHaveBeenCalledWith(row.id, "pre-write failure");
+    expect(outputDelivery.deliver).not.toHaveBeenCalled();
+  });
+
+  it("happy path delivers exactly once", async () => {
+    const tasks: Array<() => Promise<void>> = [];
+    const users = createUserRepository(db);
+    const user = await users.create({ name: "Agent User", email: "user@example.com", slackUserId: "U_AGENT" });
+    await seedEntity(db, { id: "entity-happy-path", name: "Happy Path Project" });
+    const outputDelivery = {
+      deliver: vi.fn(async () => {}),
+    } satisfies AgentOutputDeliveryPublisher;
+    const slackDelivery = allowSlackDelivery();
+    let abortedAfterSave = false;
+    const runAgent = vi.fn(async (params: Parameters<AgentRunServiceDeps["runAgent"]>[0]) => {
+      expect(params.abortController?.signal.aborted).toBe(false);
+      if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
+      await params.agentOutputWriter.write({
+        outputDate: OUTPUT_DATE,
+        timezone: "UTC",
+        masthead: { title: "Daily Brief", summary: "Summary" },
+        rawPayload: {
+          outputDate: OUTPUT_DATE,
+          timezone: "UTC",
+          masthead: { title: "Daily Brief", summary: "Summary" },
+          items: [],
+        },
+        items: [
+          briefItem({
+            knowledgeRefs: { entityIds: ["entity-happy-path"], fileIds: [] },
+          }),
+        ],
+      });
+      abortedAfterSave = params.abortController?.signal.aborted ?? false;
+      return { ...successfulRunResult(), sessionId: "happy-session" };
+    });
+    const service = createService(db, tasks, {
+      runAgent: runAgent as unknown as AgentRunServiceDeps["runAgent"],
+      outputDelivery,
+      ...slackDelivery,
+    });
+    await service.updateConfigForUser(DAILY_BRIEF_AGENT_KEY, user.id, {
+      delivery: {
+        enabled: true,
+        platform: "slack",
+        targetType: "channel",
+        targetId: "C_DAILY",
+        label: "#daily",
+      },
+    });
+    const markFailed = vi.spyOn(
+      (service as unknown as { repo: ReturnType<typeof createAgentOutputRepository> }).repo,
+      "markFailed",
+    );
+
+    const [row] = await service.requestGenerationForUser({
+      agentKey: DAILY_BRIEF_AGENT_KEY,
+      userId: user.id,
+      outputDate: OUTPUT_DATE,
+      triggerType: "scheduled",
+    });
+    if (!row) throw new Error("Expected a generated output row");
+    await tasks[0]();
+
+    const output = await db
+      .selectFrom("agent_outputs")
+      .select(["status", "error_message", "agent_run_id"])
+      .where("id", "=", row.id)
+      .executeTakeFirstOrThrow();
+    expect(output.status).toBe("completed");
+    expect(output.error_message).toBeNull();
+    expect(output.agent_run_id).toBe("happy-session");
+    expect(abortedAfterSave).toBe(true);
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(outputDelivery.deliver).toHaveBeenCalledTimes(1);
   });
 
   it("delivers scheduled outputs after saving the brief", async () => {

@@ -378,6 +378,18 @@ export function createAgentOutputRepository(db: Kysely<DB>) {
         .executeTakeFirst();
     },
 
+    async listRunningAcrossScopes(agentKey: string, userId: string, outputDate: string): Promise<AgentOutputRow[]> {
+      return db
+        .selectFrom("agent_outputs")
+        .selectAll()
+        .where("agent_key", "=", agentKey)
+        .where("user_id", "=", userId)
+        .where("output_date", "=", outputDate)
+        .where("status", "=", "running")
+        .orderBy("created_at", "desc")
+        .execute();
+    },
+
     async findLatestAny(
       agentKey: string,
       userId: string,

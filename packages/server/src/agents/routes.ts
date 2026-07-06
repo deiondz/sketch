@@ -526,6 +526,7 @@ export function agentRoutes(service: AgentRunService) {
       agent,
       output: latest.output,
       running: latest.running,
+      runningSourceKeys: latest.runningSourceKeys,
       outputDate: latest.outputDate,
       timezone: latest.timezone,
     });
