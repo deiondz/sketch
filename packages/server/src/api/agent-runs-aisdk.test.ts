@@ -319,6 +319,7 @@ describe("agent invoke API on the aisdk runtime", () => {
   it("starts a fresh session when explicitly asked to resume an archived same-workspace session id", async () => {
     const { requester, target } = await seedTenant(db);
     const archivedSessionId = "invoke-archived-resume";
+    const activeSessionId = "invoke-active-existing";
     await db
       .insertInto("chat_sessions")
       .values({
@@ -329,6 +330,15 @@ describe("agent invoke API on the aisdk runtime", () => {
         archived_at: "2026-07-01T00:00:00.000Z",
       })
       .execute();
+    await db
+      .insertInto("chat_sessions")
+      .values({
+        workspace_key: target.id,
+        thread_key: "",
+        runtime: "aisdk",
+        session_id: activeSessionId,
+      })
+      .execute();
     await createAgentMessagesRepository(db).appendBatch([
       { sessionId: archivedSessionId, seq: 1, role: "user", content: { role: "user", content: "archived prompt" } },
       {
@@ -336,6 +346,13 @@ describe("agent invoke API on the aisdk runtime", () => {
         seq: 2,
         role: "assistant",
         content: { role: "assistant", content: "archived answer" },
+      },
+      { sessionId: activeSessionId, seq: 1, role: "user", content: { role: "user", content: "active prompt" } },
+      {
+        sessionId: activeSessionId,
+        seq: 2,
+        role: "assistant",
+        content: { role: "assistant", content: "active answer" },
       },
     ]);
     const model = textSequenceModel(["fresh answer"]);
@@ -360,8 +377,11 @@ describe("agent invoke API on the aisdk runtime", () => {
     const completed = sseData(await res.text(), "completed");
     expect(completed.sessionId).toEqual(expect.any(String));
     expect(completed.sessionId).not.toBe(archivedSessionId);
+    expect(completed.sessionId).not.toBe(activeSessionId);
     expect(completed.finalText).toBe("fresh answer");
-    expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).not.toContain("archived answer");
+    const prompt = JSON.stringify(model.doStreamCalls[0]?.prompt);
+    expect(prompt).not.toContain("archived answer");
+    expect(prompt).not.toContain("active answer");
 
     const sessions = await db
       .selectFrom("chat_sessions")
@@ -372,9 +392,10 @@ describe("agent invoke API on the aisdk runtime", () => {
       .execute();
     expect(sessions).toEqual([
       { session_id: archivedSessionId, archived_at: "2026-07-01T00:00:00.000Z" },
-      { session_id: completed.sessionId, archived_at: null },
+      { session_id: activeSessionId, archived_at: null },
     ]);
     await expect(createAgentMessagesRepository(db).loadBySession(archivedSessionId)).resolves.toHaveLength(2);
+    await expect(createAgentMessagesRepository(db).loadBySession(activeSessionId)).resolves.toHaveLength(2);
     await expect(createAgentMessagesRepository(db).loadBySession(completed.sessionId)).resolves.toHaveLength(2);
   });
 

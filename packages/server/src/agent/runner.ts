@@ -710,17 +710,18 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
   const requestedResumeSessionId = params.resumeSessionId;
   let sessionId = requestedResumeSessionId;
   let usedExistingSession = sessionId !== undefined;
-  const hasExplicitSessionId = Boolean(requestedResumeSessionId);
+  let requestedArchivedSession = false;
 
   if (requestedResumeSessionId) {
     await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, requestedResumeSessionId, "aisdk");
     if (await isArchivedRuntimeSessionId(params.db, params.workspaceKey, requestedResumeSessionId, "aisdk")) {
       sessionId = undefined;
       usedExistingSession = false;
+      requestedArchivedSession = true;
     }
   }
 
-  if (!isFresh && !sessionId) {
+  if (!isFresh && !sessionId && !requestedArchivedSession) {
     sessionId = await getSessionIdForRuntime(params.db, params.workspaceKey, params.threadTs, "aisdk");
     usedExistingSession = sessionId !== undefined;
   }
@@ -729,12 +730,8 @@ async function runAgentWithAiSdk(params: RunAgentParams): Promise<RunAgentResult
     sessionId = createAgentRuntimeSessionId();
   }
 
-  if (persistTranscript) {
+  if (persistTranscript && !requestedArchivedSession) {
     await saveSessionIdForRuntime(params.db, params.workspaceKey, sessionId, params.threadTs, "aisdk");
-  }
-
-  if (hasExplicitSessionId && sessionId === requestedResumeSessionId) {
-    await assertSessionIdBelongsToRuntimeWorkspace(params.db, params.workspaceKey, sessionId, "aisdk");
   }
 
   const indexedSources = await listIndexedSourcesForPrompt(params.db).catch((err) => {

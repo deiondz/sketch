@@ -9,7 +9,14 @@ import { type Kysely, sql } from "kysely";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { DB } from "../db/schema";
 import { getSharedPgDb } from "../test-utils";
-import { archiveSdkSessionId, getSessionId, saveSessionId } from "./sessions";
+import {
+  archiveRuntimeSessions,
+  archiveSdkSessionId,
+  getSessionId,
+  getSessionIdForRuntime,
+  saveSessionId,
+  saveSessionIdForRuntime,
+} from "./sessions";
 
 describe("session persistence on Postgres", () => {
   let db!: Kysely<DB>;
@@ -161,6 +168,29 @@ describe("session persistence on Postgres", () => {
     expect(rows).toEqual([
       { session_id: "sess-old", archived_at: expect.any(String) },
       { session_id: "sess-new", archived_at: null },
+    ]);
+  });
+
+  it("does not resurrect an archived runtime session id when save races with archive", async () => {
+    await saveSessionIdForRuntime(db, "user-U6", "sess-race", undefined, "aisdk");
+    await archiveRuntimeSessions(db, "user-U6");
+    await saveSessionIdForRuntime(db, "user-U6", "sess-race", undefined, "aisdk");
+
+    expect(await getSessionIdForRuntime(db, "user-U6", undefined, "aisdk")).toBeUndefined();
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["workspace_key", "thread_key", "runtime", "session_id", "archived_at"])
+      .where("session_id", "=", "sess-race")
+      .execute();
+    expect(rows).toEqual([
+      {
+        workspace_key: "user-U6",
+        thread_key: "",
+        runtime: "aisdk",
+        session_id: "sess-race",
+        archived_at: expect.any(String),
+      },
     ]);
   });
 

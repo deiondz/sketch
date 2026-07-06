@@ -7,7 +7,14 @@ import SQLite from "better-sqlite3";
 import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DB } from "../db/schema";
-import { archiveSdkSessionId, getSessionId, saveSessionId } from "./sessions";
+import {
+  archiveRuntimeSessions,
+  archiveSdkSessionId,
+  getSessionId,
+  getSessionIdForRuntime,
+  saveSessionId,
+  saveSessionIdForRuntime,
+} from "./sessions";
 
 async function createTestDb(): Promise<Kysely<DB>> {
   const db = new Kysely<DB>({
@@ -160,6 +167,29 @@ describe("session persistence", () => {
     expect(rows).toEqual([
       { session_id: "sess-old", archived_at: expect.any(String) },
       { session_id: "sess-new", archived_at: null },
+    ]);
+  });
+
+  it("does not resurrect an archived runtime session id when save races with archive", async () => {
+    await saveSessionIdForRuntime(db, "user-U1", "sess-race", undefined, "aisdk");
+    await archiveRuntimeSessions(db, "user-U1");
+    await saveSessionIdForRuntime(db, "user-U1", "sess-race", undefined, "aisdk");
+
+    expect(await getSessionIdForRuntime(db, "user-U1", undefined, "aisdk")).toBeUndefined();
+
+    const rows = await db
+      .selectFrom("chat_sessions")
+      .select(["workspace_key", "thread_key", "runtime", "session_id", "archived_at"])
+      .where("session_id", "=", "sess-race")
+      .execute();
+    expect(rows).toEqual([
+      {
+        workspace_key: "user-U1",
+        thread_key: "",
+        runtime: "aisdk",
+        session_id: "sess-race",
+        archived_at: expect.any(String),
+      },
     ]);
   });
 

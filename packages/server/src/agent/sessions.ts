@@ -45,6 +45,17 @@ async function updateActiveSessionId(
   return Number(result.numUpdatedRows) > 0;
 }
 
+async function hasArchivedSessionId(db: Kysely<DB>, sessionId: string, runtime: AgentRuntimeKind): Promise<boolean> {
+  const row = await db
+    .selectFrom("chat_sessions")
+    .select("id")
+    .where("runtime", "=", runtime)
+    .where("session_id", "=", sessionId)
+    .where("archived_at", "is not", null)
+    .executeTakeFirst();
+  return row !== undefined;
+}
+
 export async function getSessionId(
   db: Kysely<DB>,
   workspaceKey: string,
@@ -87,6 +98,7 @@ export async function saveSessionIdForRuntime(
   runtime: AgentRuntimeKind,
 ): Promise<void> {
   const normalizedThreadKey = threadKey ?? "";
+  if (await hasArchivedSessionId(db, sessionId, runtime)) return;
   if (await updateActiveSessionId(db, workspaceKey, sessionId, normalizedThreadKey, runtime)) return;
 
   try {
