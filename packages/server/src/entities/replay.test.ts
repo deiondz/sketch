@@ -125,6 +125,7 @@ async function seedRawCorpus(db: Kysely<DB>) {
 
   // Person seed (file-less, e.g. ClickUp directory).
   await factRepo.upsertFact({
+    createdByUserId: TEST_USER_ID,
     source: "clickup",
     factType: "person_seed",
     relation: "seeded",
@@ -437,6 +438,7 @@ describe("replaySourceFacts", () => {
      */
     for (let i = 0; i < 25; i++) {
       await repo.upsertFact({
+        createdByUserId: TEST_USER_ID,
         source: "manual",
         factType: "person_seed",
         relation: "seeded",
@@ -452,6 +454,7 @@ describe("replaySourceFacts", () => {
     await first;
 
     await repo.upsertFact({
+      createdByUserId: TEST_USER_ID,
       source: "manual",
       factType: "person_seed",
       relation: "seeded",
@@ -487,7 +490,7 @@ describe("recreateEntityGraph", () => {
     await db.destroy();
   });
 
-  it("runs the full reset → fact materialization → deterministic linking chain idempotently", async () => {
+  it("runs the full reset → fact materialization → sweep chain idempotently", async () => {
     const first = await recreateEntityGraph({
       db,
       logger: createTestLogger(),
@@ -497,7 +500,7 @@ describe("recreateEntityGraph", () => {
 
     expect(first.replay.factsRead).toBe(5);
 
-    // Snapshot the deterministic tuples (entity name, file id, relation, source)
+    // Snapshot the mention tuples (entity name, file id, relation, source)
     // so we can assert stability across recreate runs without depending on
     // entity IDs (which churn — that's an explicit out-of-scope guarantee).
     const snapshot = async () => {

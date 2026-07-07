@@ -120,9 +120,20 @@ import * as m117 from "./migrations/117-conversation-message-window-index";
 import * as m118 from "./migrations/118-whatsapp-window-keepalives";
 import * as m119 from "./migrations/119-agent-outputs-source-scope";
 import * as m120 from "./migrations/120-agent-output-period-key";
-import * as m121 from "./migrations/121-agent-messages";
-import * as m122 from "./migrations/122-chat-session-runtime";
-import * as m123 from "./migrations/123-chat-session-archived-at";
+import * as m121 from "./migrations/121-tasks";
+import * as m122 from "./migrations/122-tasks-owner";
+import * as m123 from "./migrations/123-sub-entities";
+import * as m124 from "./migrations/124-tasks-assignee-name";
+import * as m125 from "./migrations/125-milestone-series-and-value-signature";
+import * as m126 from "./migrations/126-work-cycles";
+import * as m127 from "./migrations/127-work-cycles-connector";
+import * as m128 from "./migrations/128-work-cycles-connector-key";
+import * as m129 from "./migrations/129-container-name-qualification";
+import * as m130 from "./migrations/130-entity-provenance-tier";
+import * as m131 from "./migrations/131-trunk-name-embeddings";
+import * as m132 from "./migrations/132-agent-messages";
+import * as m133 from "./migrations/133-chat-session-runtime";
+import * as m134 from "./migrations/134-chat-session-archived-at";
 import type { DB } from "./schema";
 
 export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean }): Promise<void> {
@@ -247,9 +258,20 @@ export async function runMigrations(db: Kysely<DB>, options?: { quiet?: boolean 
           "118-whatsapp-window-keepalives": m118,
           "119-agent-outputs-source-scope": m119,
           "120-agent-output-period-key": m120,
-          "121-agent-messages": m121,
-          "122-chat-session-runtime": m122,
-          "123-chat-session-archived-at": m123,
+          "121-tasks": m121,
+          "122-tasks-owner": m122,
+          "123-sub-entities": m123,
+          "124-tasks-assignee-name": m124,
+          "125-milestone-series-and-value-signature": m125,
+          "126-work-cycles": m126,
+          "127-work-cycles-connector": m127,
+          "128-work-cycles-connector-key": m128,
+          "129-container-name-qualification": m129,
+          "130-entity-provenance-tier": m130,
+          "131-trunk-name-embeddings": m131,
+          "132-agent-messages": m132,
+          "133-chat-session-runtime": m133,
+          "134-chat-session-archived-at": m134,
         };
       },
     },

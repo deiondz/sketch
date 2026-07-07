@@ -60,6 +60,7 @@ import { createFileSharesRepository } from "../db/repositories/file-shares";
 import { createSettingsRepository } from "../db/repositories/settings";
 import type { createUserRepository } from "../db/repositories/users";
 import type { DB } from "../db/schema";
+import { HIDDEN_ENTITY_SOURCE_TYPES } from "../entities/profile-facts";
 import {
   type ConnectorPermissions,
   connectorPermissions,
@@ -530,6 +531,7 @@ export function connectorRoutes(
           fileCount,
           perUserAuth: meta.perUserAuth,
           requiresOAuthClientSetup: meta.requiresOAuthClientSetup,
+          hierarchyLevels: meta.hierarchyLevels ?? null,
           ...permissionFields(permissions),
         };
       }),
@@ -1087,6 +1089,7 @@ export function connectorRoutes(
         "entity_mentions.context_snippet",
       ])
       .where("entity_mentions.indexed_file_id", "=", fileId)
+      .where("entities.source_type", "not in", Array.from(HIDDEN_ENTITY_SOURCE_TYPES))
       .where(whereLiveEntity())
       .execute();
 
@@ -1796,6 +1799,7 @@ export function connectorRoutes(
         fileCount,
         perUserAuth: meta.perUserAuth,
         requiresOAuthClientSetup: meta.requiresOAuthClientSetup,
+        hierarchyLevels: meta.hierarchyLevels ?? null,
         ...permissionFields(permissions),
       },
     });
@@ -2174,9 +2178,16 @@ export function connectorRoutes(
       return c.json({ error: { code: "VALIDATION_ERROR", message } }, 400);
     }
 
-    // Update scope and clear sync cursor to force a full re-sync
+    // Merge into the existing scope_config and clear the sync cursor to force a full re-sync.
+    // hierarchyMapping and the workspace/space selections are sibling keys edited by separate
+    // flows, so a partial update must preserve the keys it does not touch rather than replace.
+    const existingScope =
+      config.scope_config && typeof config.scope_config === "string"
+        ? (JSON.parse(config.scope_config) as Record<string, unknown>)
+        : {};
+    const mergedScope = { ...existingScope, ...parsed.data.scopeConfig };
     await connectorRepo.updateConfig(config.id, {
-      scopeConfig: JSON.stringify(parsed.data.scopeConfig),
+      scopeConfig: JSON.stringify(mergedScope),
       syncCursor: null,
       errorMessage: null,
     });

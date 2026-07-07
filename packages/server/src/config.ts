@@ -24,9 +24,9 @@ export const configSchema = z.object({
   MAX_UPLOAD_SIZE_MB: z.coerce.number().default(50),
 
   // Feature flags
-  EXPERIMENTAL_FLAG: z
+  BIRTH_GATE_DRY_RUN: z
     .enum(["true", "false", "1", "0"])
-    .default("false")
+    .default("true")
     .transform((v) => v === "true" || v === "1"),
   VISION_ENABLED: z
     .enum(["true", "false", "1", "0"])
@@ -38,6 +38,8 @@ export const configSchema = z.object({
 
   // Entity materialization
   LLM_PROMOTION_THRESHOLD: z.coerce.number().int().min(1).default(2),
+  LLM_TASK_CORROBORATION_THRESHOLD: z.coerce.number().int().min(1).default(2),
+  FEATURE_AUTO_MINT_THRESHOLD: z.coerce.number().int().min(1).default(1),
   CO_MENTION_CONTRIBUTES_TO_THRESHOLD: z.coerce.number().int().min(2).default(3),
   FLOOR_RETRY_MAX_FILES_PER_DOMAIN: z.coerce.number().int().min(1).default(5000),
   FEATURE_ARCHIVE_MIN_MENTIONS: z.coerce.number().int().min(1).default(2),

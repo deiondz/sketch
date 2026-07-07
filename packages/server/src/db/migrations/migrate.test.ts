@@ -11,10 +11,21 @@ import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
-import * as chatSessionRuntimeMigration from "./122-chat-session-runtime";
-import * as chatSessionArchiveMigration from "./123-chat-session-archived-at";
+import * as tasksMigration from "./121-tasks";
+import * as tasksOwnerMigration from "./122-tasks-owner";
+import * as subEntitiesMigration from "./123-sub-entities";
+import * as tasksAssigneeNameMigration from "./124-tasks-assignee-name";
+import * as milestoneSignatureMigration from "./125-milestone-series-and-value-signature";
+import * as workCyclesMigration from "./126-work-cycles";
+import * as workCyclesConnectorMigration from "./127-work-cycles-connector";
+import * as workCyclesConnectorKeyMigration from "./128-work-cycles-connector-key";
+import * as containerNameQualificationMigration from "./129-container-name-qualification";
+import * as entityProvenanceTierMigration from "./130-entity-provenance-tier";
+import * as trunkNameEmbeddingsMigration from "./131-trunk-name-embeddings";
+import * as chatSessionRuntimeMigration from "./133-chat-session-runtime";
+import * as chatSessionArchiveMigration from "./134-chat-session-archived-at";
 
-const EXPECTED_MIGRATION_COUNT = 119;
+const EXPECTED_MIGRATION_COUNT = 130;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({
@@ -174,9 +185,70 @@ describe("runMigrations — full sequence", () => {
     expect(names[113]).toBe("118-whatsapp-window-keepalives");
     expect(names[114]).toBe("119-agent-outputs-source-scope");
     expect(names[115]).toBe("120-agent-output-period-key");
-    expect(names[116]).toBe("121-agent-messages");
-    expect(names[117]).toBe("122-chat-session-runtime");
-    expect(names[118]).toBe("123-chat-session-archived-at");
+    expect(names[116]).toBe("121-tasks");
+    expect(names[117]).toBe("122-tasks-owner");
+    expect(names[118]).toBe("123-sub-entities");
+    expect(names[119]).toBe("124-tasks-assignee-name");
+    expect(names[120]).toBe("125-milestone-series-and-value-signature");
+    expect(names[121]).toBe("126-work-cycles");
+    expect(names[122]).toBe("127-work-cycles-connector");
+    expect(names[123]).toBe("128-work-cycles-connector-key");
+    expect(names[124]).toBe("129-container-name-qualification");
+    expect(names[125]).toBe("130-entity-provenance-tier");
+    expect(names[126]).toBe("131-trunk-name-embeddings");
+    expect(names[127]).toBe("132-agent-messages");
+    expect(names[128]).toBe("133-chat-session-runtime");
+    expect(names[129]).toBe("134-chat-session-archived-at");
+  });
+
+  it("creates the sub-entities table and current-row partial unique index", async () => {
+    await runMigrations(db, { quiet: true });
+
+    const columns = await sql<{
+      name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>`PRAGMA table_info(sub_entities)`.execute(db);
+    expect(columns.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "parent_entity_id", type: "TEXT", notnull: 0 }),
+        expect.objectContaining({ name: "parent_scope_key", type: "TEXT", notnull: 1 }),
+        expect.objectContaining({ name: "kind", type: "TEXT", notnull: 1 }),
+        expect.objectContaining({ name: "normalized_name", type: "TEXT", notnull: 1 }),
+        expect.objectContaining({ name: "status_authority", type: "TEXT", notnull: 1, dflt_value: "'local'" }),
+        expect.objectContaining({ name: "source_fact_id", type: "TEXT", notnull: 0 }),
+      ]),
+    );
+
+    const indexes = await sql<{
+      name: string;
+      unique: number;
+      partial: number;
+    }>`PRAGMA index_list(sub_entities)`.execute(db);
+    expect(indexes.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "idx_sub_entities_current_scope_kind_name",
+          unique: 1,
+          partial: 1,
+        }),
+      ]),
+    );
+
+    const foreignKeys = await sql<{
+      table: string;
+      from: string;
+      to: string;
+      on_delete: string;
+    }>`PRAGMA foreign_key_list(sub_entities)`.execute(db);
+    expect(foreignKeys.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ table: "entities", from: "parent_entity_id", to: "id", on_delete: "SET NULL" }),
+        expect.objectContaining({ table: "users", from: "created_by_user_id", to: "id" }),
+      ]),
+    );
+    expect(foreignKeys.rows.some((row) => row.from === "source_fact_id")).toBe(false);
   });
 
   it("creates the entity merge ledger tombstone schema", async () => {
@@ -607,7 +679,7 @@ describe("runMigrations — full sequence", () => {
     ]);
   });
 
-  it("123 down drops archived rows and restores the pre-archive SQLite uniqueness", async () => {
+  it("134 down drops archived rows and restores the pre-archive SQLite uniqueness", async () => {
     await runMigrations(db, { quiet: true });
     await db
       .insertInto("chat_sessions")
@@ -638,7 +710,7 @@ describe("runMigrations — full sequence", () => {
     ]);
   });
 
-  it("122 down keeps the sdk chat_session row when dual runtime rows share a workspace and thread", async () => {
+  it("133 down keeps the sdk chat_session row when dual runtime rows share a workspace and thread", async () => {
     await runMigrations(db, { quiet: true });
     await db
       .insertInto("chat_sessions")
@@ -721,6 +793,18 @@ describe("runMigrations — incremental upgrade", () => {
   it("finishes the scheduled task revision migration when its columns already exist", async () => {
     await runMigrations(db, { quiet: true });
 
+    await trunkNameEmbeddingsMigration.down(db as Kysely<unknown>);
+    await entityProvenanceTierMigration.down(db as Kysely<unknown>);
+    await containerNameQualificationMigration.down(db as Kysely<unknown>);
+    await workCyclesConnectorKeyMigration.down(db as Kysely<unknown>);
+    await workCyclesConnectorMigration.down(db as Kysely<unknown>);
+    await workCyclesMigration.down(db as Kysely<unknown>);
+    await milestoneSignatureMigration.down(db as Kysely<unknown>);
+    await tasksAssigneeNameMigration.down(db as Kysely<unknown>);
+    await subEntitiesMigration.down(db as Kysely<unknown>);
+    await tasksOwnerMigration.down(db as Kysely<unknown>);
+    await tasksMigration.down(db as Kysely<unknown>);
+
     await sql`
       DELETE FROM kysely_migration
       WHERE name IN (
@@ -738,9 +822,20 @@ describe("runMigrations — incremental upgrade", () => {
         '118-whatsapp-window-keepalives',
         '119-agent-outputs-source-scope',
         '120-agent-output-period-key',
-        '121-agent-messages',
-        '122-chat-session-runtime',
-        '123-chat-session-archived-at'
+        '121-tasks',
+        '122-tasks-owner',
+        '123-sub-entities',
+        '124-tasks-assignee-name',
+        '125-milestone-series-and-value-signature',
+        '126-work-cycles',
+        '127-work-cycles-connector',
+        '128-work-cycles-connector-key',
+        '129-container-name-qualification',
+        '130-entity-provenance-tier',
+        '131-trunk-name-embeddings',
+        '132-agent-messages',
+        '133-chat-session-runtime',
+        '134-chat-session-archived-at'
       )
     `.execute(db);
     await sql`DROP TABLE agent_output_deliveries`.execute(db);
@@ -782,9 +877,20 @@ describe("runMigrations — incremental upgrade", () => {
         '118-whatsapp-window-keepalives',
         '119-agent-outputs-source-scope',
         '120-agent-output-period-key',
-        '121-agent-messages',
-        '122-chat-session-runtime',
-        '123-chat-session-archived-at'
+        '121-tasks',
+        '122-tasks-owner',
+        '123-sub-entities',
+        '124-tasks-assignee-name',
+        '125-milestone-series-and-value-signature',
+        '126-work-cycles',
+        '127-work-cycles-connector',
+        '128-work-cycles-connector-key',
+        '129-container-name-qualification',
+        '130-entity-provenance-tier',
+        '131-trunk-name-embeddings',
+        '132-agent-messages',
+        '133-chat-session-runtime',
+        '134-chat-session-archived-at'
       )
       ORDER BY name ASC
     `.execute(db);
@@ -803,9 +909,20 @@ describe("runMigrations — incremental upgrade", () => {
       { name: "118-whatsapp-window-keepalives" },
       { name: "119-agent-outputs-source-scope" },
       { name: "120-agent-output-period-key" },
-      { name: "121-agent-messages" },
-      { name: "122-chat-session-runtime" },
-      { name: "123-chat-session-archived-at" },
+      { name: "121-tasks" },
+      { name: "122-tasks-owner" },
+      { name: "123-sub-entities" },
+      { name: "124-tasks-assignee-name" },
+      { name: "125-milestone-series-and-value-signature" },
+      { name: "126-work-cycles" },
+      { name: "127-work-cycles-connector" },
+      { name: "128-work-cycles-connector-key" },
+      { name: "129-container-name-qualification" },
+      { name: "130-entity-provenance-tier" },
+      { name: "131-trunk-name-embeddings" },
+      { name: "132-agent-messages" },
+      { name: "133-chat-session-runtime" },
+      { name: "134-chat-session-archived-at" },
     ]);
   });
 });

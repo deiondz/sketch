@@ -27,6 +27,15 @@ export type SyncStatus = "pending" | "active" | "syncing" | "paused" | "error" |
 
 export type ContentCategory = "document" | "structured";
 
+export type HierarchyTarget = "team" | "project" | "sprint" | "ignore";
+
+export interface HierarchyLevelDeclaration {
+  key: string;
+  label: string;
+  allowedTargets: HierarchyTarget[];
+  default: HierarchyTarget;
+}
+
 /**
  * Decrypted credentials stored per connector.
  * Shape varies by provider + auth type.
@@ -118,6 +127,29 @@ export interface SyncedItem {
    * Each assignee is matched to a person entity and linked via entity_mentions.
    */
   assignees?: Array<{ name: string; email?: string; source?: string; sourceId?: string }>;
+  task?: {
+    sourceTaskId: string;
+    externalRef?: string;
+    title: string;
+    statusType: string;
+    statusRaw?: string;
+    priority?: string;
+    dueAt?: string;
+    project?: { name: string; source: string; sourceId: string };
+    assignee?: { name: string; email?: string; source?: string; sourceId?: string };
+    cycle?: {
+      source: string;
+      externalRef: string;
+      name: string;
+      scopeRef?: { source: string; sourceId: string };
+      startsAt?: string;
+      endsAt?: string;
+      sequence?: number;
+      isSprint: boolean;
+    };
+  };
+  commitments?: CommitmentSeed[];
+  decisions?: DecisionSeed[];
   /**
    * People meaningfully attached to this item (meeting speakers, doc authors).
    * Sync seeds person entities from entries where `name` is present or can be
@@ -167,6 +199,7 @@ export interface EntitySeed {
   source: string;
   sourceId: string;
   sourceUrl?: string;
+  aliases?: string[];
   metadata?: Record<string, unknown>;
 }
 
@@ -192,6 +225,77 @@ export interface ContactPointSeed {
   lastContactedAt?: string | null;
 }
 
+export interface CommitmentSeed {
+  commitmentId: string;
+  parentRef?: { source: string; sourceId: string };
+  parentEntityId?: string;
+  title: string;
+  status: "open" | "done" | "dropped";
+  dueAt?: string;
+  evidence: { fileIds: string[]; entityIds: string[] };
+}
+
+export interface FeatureFactRaw {
+  featureId: string;
+  featureName: string;
+  corroborationKey?: string;
+  parentProductRef?: { source: string; sourceId: string };
+  parentProductName?: string;
+  parentEntityId?: string;
+  status: "proposed" | "building" | "shipped" | "deprecated";
+  dueAt?: string;
+  evidence: { fileIds: string[]; entityIds: string[] };
+  promptVersion?: string;
+  model?: string;
+  confidence?: number;
+}
+
+export interface MilestoneFactRaw {
+  milestoneId: string;
+  milestoneName: string;
+  parentRef?: { source: string; sourceId: string };
+  parentEntityId?: string;
+  status: "planned" | "hit" | "missed";
+  dueAt: string;
+  observedAt?: string;
+  evidence: { fileIds: string[]; entityIds: string[] };
+}
+
+export interface DecisionSeed {
+  decisionId?: string;
+  topic: string;
+  statement: string;
+  parentRef?: { source: string; sourceId: string };
+  parentEntityId?: string;
+  decidedBy?: string;
+  decidedAt?: string;
+  rationale?: string;
+  evidence: { fileIds: string[]; entityIds: string[] };
+  promptVersion?: string;
+}
+
+export interface LlmTaskCandidate {
+  title: string;
+  owner?: { name?: string; email?: string };
+  dueDate?: string;
+  hasOwnerVerbObject: boolean;
+  sourceExcerpt?: string;
+}
+
+export interface LlmTaskFactRaw {
+  candidateId: string;
+  title: string;
+  owner?: { name?: string; email?: string };
+  dueDate?: string;
+  hasOwnerVerbObject: boolean;
+  corroborationKey: string;
+  parentRef?: { source: string; sourceId: string };
+  parentEntityId?: string;
+  evidence: { fileIds: string[]; entityIds: string[] };
+  sourceExcerpt?: string;
+  promptVersion: string;
+}
+
 export type EntitySeedCallback = (seed: EntitySeed) => Promise<void>;
 export type PersonEntitySeedCallback = (seed: PersonEntitySeed) => Promise<void>;
 
@@ -205,6 +309,15 @@ export type IndexedFileFactRaw =
     }
   | { providerFileId: string; author: { name?: string; email?: string; sourceId?: string } }
   | { providerFileId: string; parent: { source: string; sourceId: string; contextSnippet?: string } }
+  | {
+      indexedFileId: string;
+      task: NonNullable<SyncedItem["task"]>;
+    }
+  | CommitmentSeed
+  | FeatureFactRaw
+  | MilestoneFactRaw
+  | DecisionSeed
+  | LlmTaskFactRaw
   | { providerFileId: string; contactPoint: ContactPointSeed }
   | { sourceType: string; sourceUrl?: string; sourcePath?: string; metadata?: Record<string, unknown> }
   | { subtype: "internal" | "external" }
@@ -313,6 +426,8 @@ export interface Connector {
    * Connectors that seed entities directly via onEntitySeed (e.g. Notion) leave this empty.
    */
   readonly promotableFileTypes?: string[];
+
+  readonly hierarchyLevels?: HierarchyLevelDeclaration[];
 
   /**
    * Whether this connector's people are email correspondents rather than meeting

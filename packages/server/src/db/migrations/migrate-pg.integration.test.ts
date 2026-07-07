@@ -17,10 +17,10 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createTestPgDb, getSharedPgDb } from "../../test-utils";
 import { runMigrations } from "../migrate";
 import type { DB } from "../schema";
-import * as chatSessionRuntimeMigration from "./122-chat-session-runtime";
-import * as chatSessionArchiveMigration from "./123-chat-session-archived-at";
+import * as chatSessionRuntimeMigration from "./133-chat-session-runtime";
+import * as chatSessionArchiveMigration from "./134-chat-session-archived-at";
 
-const EXPECTED_MIGRATION_COUNT = 119;
+const EXPECTED_MIGRATION_COUNT = 130;
 
 describe("runMigrations on Postgres — full sequence", () => {
   let db!: Kysely<DB>;
@@ -151,9 +151,94 @@ describe("runMigrations on Postgres — full sequence", () => {
     expect(names[113]).toBe("118-whatsapp-window-keepalives");
     expect(names[114]).toBe("119-agent-outputs-source-scope");
     expect(names[115]).toBe("120-agent-output-period-key");
-    expect(names[116]).toBe("121-agent-messages");
-    expect(names[117]).toBe("122-chat-session-runtime");
-    expect(names[118]).toBe("123-chat-session-archived-at");
+    expect(names[116]).toBe("121-tasks");
+    expect(names[117]).toBe("122-tasks-owner");
+    expect(names[118]).toBe("123-sub-entities");
+    expect(names[119]).toBe("124-tasks-assignee-name");
+    expect(names[120]).toBe("125-milestone-series-and-value-signature");
+    expect(names[121]).toBe("126-work-cycles");
+    expect(names[122]).toBe("127-work-cycles-connector");
+    expect(names[123]).toBe("128-work-cycles-connector-key");
+    expect(names[124]).toBe("129-container-name-qualification");
+    expect(names[125]).toBe("130-entity-provenance-tier");
+    expect(names[126]).toBe("131-trunk-name-embeddings");
+    expect(names[127]).toBe("132-agent-messages");
+    expect(names[128]).toBe("133-chat-session-runtime");
+    expect(names[129]).toBe("134-chat-session-archived-at");
+  });
+
+  it("creates the sub-entities table and current-row partial unique index", async () => {
+    const columns = await sql<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>`
+      SELECT column_name, data_type, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'sub_entities'
+    `.execute(db);
+    expect(columns.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ column_name: "parent_entity_id", data_type: "text", is_nullable: "YES" }),
+        expect.objectContaining({ column_name: "parent_scope_key", data_type: "text", is_nullable: "NO" }),
+        expect.objectContaining({ column_name: "kind", data_type: "text", is_nullable: "NO" }),
+        expect.objectContaining({ column_name: "normalized_name", data_type: "text", is_nullable: "NO" }),
+        expect.objectContaining({ column_name: "source_fact_id", data_type: "text", is_nullable: "YES" }),
+      ]),
+    );
+
+    const indexes = await sql<{ indexname: string; indexdef: string }>`
+      SELECT indexname, indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND tablename = 'sub_entities'
+    `.execute(db);
+    const currentIndex = indexes.rows.find((row) => row.indexname === "idx_sub_entities_current_scope_kind_name");
+    expect(currentIndex?.indexdef).toContain("UNIQUE INDEX");
+    expect(currentIndex?.indexdef).toContain("parent_scope_key");
+    expect(currentIndex?.indexdef).toContain("kind");
+    expect(currentIndex?.indexdef).toContain("normalized_name");
+    expect(currentIndex?.indexdef).toContain("WHERE (valid_to IS NULL)");
+
+    const foreignKeys = await sql<{
+      column_name: string;
+      foreign_table_name: string;
+      foreign_column_name: string;
+      delete_rule: string;
+    }>`
+      SELECT kcu.column_name, ccu.table_name AS foreign_table_name, ccu.column_name AS foreign_column_name, rc.delete_rule
+      FROM information_schema.table_constraints tc
+      JOIN information_schema.key_column_usage kcu
+        ON tc.constraint_name = kcu.constraint_name
+       AND tc.table_schema = kcu.table_schema
+      JOIN information_schema.constraint_column_usage ccu
+        ON ccu.constraint_name = tc.constraint_name
+       AND ccu.table_schema = tc.table_schema
+      JOIN information_schema.referential_constraints rc
+        ON rc.constraint_name = tc.constraint_name
+       AND rc.constraint_schema = tc.table_schema
+      WHERE tc.table_schema = 'public'
+        AND tc.table_name = 'sub_entities'
+        AND tc.constraint_type = 'FOREIGN KEY'
+    `.execute(db);
+    expect(foreignKeys.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          column_name: "parent_entity_id",
+          foreign_table_name: "entities",
+          foreign_column_name: "id",
+          delete_rule: "SET NULL",
+        }),
+        expect.objectContaining({
+          column_name: "created_by_user_id",
+          foreign_table_name: "users",
+          foreign_column_name: "id",
+        }),
+      ]),
+    );
+    expect(foreignKeys.rows.some((row) => row.column_name === "source_fact_id")).toBe(false);
   });
 
   it("running migrations twice is idempotent", async () => {
@@ -816,7 +901,7 @@ describe("runMigrations on Postgres — chat_sessions schema", () => {
 });
 
 describe("runMigrations on Postgres — chat_session runtime down migration", () => {
-  it("123 down drops archived rows and restores pre-archive uniqueness", async () => {
+  it("134 down drops archived rows and restores pre-archive uniqueness", async () => {
     const db = await createTestPgDb();
     try {
       await db

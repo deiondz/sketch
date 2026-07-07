@@ -39,6 +39,7 @@ import { createWhatsAppProviderEventRepository } from "./db/repositories/whatsap
 import { createWhatsAppTemplateMappingRepository } from "./db/repositories/whatsapp-template-mappings";
 import type { DB } from "./db/schema";
 import { configureMaterializeDefaults } from "./entities/materialize";
+import type { ProposeEntityType } from "./entities/propose";
 import { createApp } from "./http";
 import { buildMcpConfig, createProvider } from "./integrations/factory";
 import type { IntegrationProvider, IntegrationStatus } from "./integrations/types";
@@ -99,7 +100,15 @@ export async function createServer(config: Config, options?: CreateServerOptions
   await runMigrations(db);
   logger.info("Database ready");
 
-  configureMaterializeDefaults({ llmPromotionThreshold: config.LLM_PROMOTION_THRESHOLD });
+  configureMaterializeDefaults({
+    llmPromotionThreshold: config.LLM_PROMOTION_THRESHOLD,
+    llmTaskCorroborationThreshold: config.LLM_TASK_CORROBORATION_THRESHOLD,
+    featureAutoMintThreshold: config.FEATURE_AUTO_MINT_THRESHOLD,
+    birthGateTypes: new Set<ProposeEntityType>(["project", "product", "team"]),
+    birthGateLiveTypes: new Set<ProposeEntityType>(["product", "project"]),
+    structuralAutoBirthTypes: new Set<ProposeEntityType>(["project"]),
+    birthGateDryRun: config.BIRTH_GATE_DRY_RUN,
+  });
 
   // Migration 039 backfills the legacy admin-owned Fireflies row to a real user id.
   // If no users exist yet, the row stays owned by 'admin' and never becomes editable

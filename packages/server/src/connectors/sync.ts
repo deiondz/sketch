@@ -17,6 +17,7 @@ import { createSettingsRepository } from "../db/repositories/settings";
 import { createUserRepository } from "../db/repositories/users";
 import type { DB } from "../db/schema";
 import { inferAffiliationFromEmail } from "../entities/affiliations";
+import { sweepCoMentionContributesTo } from "../entities/co-mention-sweep";
 import { runFeatureArchiveSweep } from "../entities/feature-archive-sweep";
 import { isRecreateActive } from "../entities/recreate-state";
 import { resolveConnectorCredentials } from "./credential-providers";
@@ -74,6 +75,7 @@ export async function seedTeamDirectoryEntities(db: Kysely<DB>, logger: Logger):
         subtype: "internal",
         source: "team",
         sourceId: user.id,
+        provenanceTier: "structural",
       });
       // Direct seed path: no file evidence available, so the helper can
       // only write a works_at edge when a corporate domain is already
@@ -227,6 +229,7 @@ export async function runConnectorSync(
     const seenSyncIdentityKeys = new Set<string>();
     const affectedIndexedFileIds = new Set<string>();
     const dirtyCrmRollupGroupIds = new Set<string>();
+    let syncReconciled = false;
 
     const existingHashes = await loadExistingContentHashes(db, connectorType, config.id);
     const resolveNameToEmail = await buildSyncNameResolver(db);
@@ -236,6 +239,14 @@ export async function runConnectorSync(
       createdByUserId: config.created_by,
       lastSeenSyncRunId: syncRunId,
     };
+    const settings = await createSettingsRepository(db, appConfig?.ENCRYPTION_KEY).get();
+    const llmTaskGenerator =
+      settings?.gemini_api_key && settings.enrichment_enabled !== 0
+        ? createGeminiGenerator(settings.gemini_api_key, {
+            maxRpm: appConfig?.GEMINI_MAX_RPM,
+            maxRetries: appConfig?.GEMINI_MAX_RETRIES,
+          })
+        : undefined;
 
     for await (const item of connector.sync({
       connectorConfigId: config.id,
@@ -316,6 +327,7 @@ export async function runConnectorSync(
         }
 
         await emitFactsForSyncedItem({
+          db,
           factRepo,
           connector,
           connectorType,
@@ -323,6 +335,8 @@ export async function runConnectorSync(
           item,
           indexedFileId: itemResult.indexedFileId,
           emitCorrespondentFacts: connector.emitsCorrespondentFacts ?? false,
+          contentChanged: itemResult.kind !== "unchanged",
+          generator: llmTaskGenerator,
         });
 
         if (itemResult.kind === "unchanged") {
@@ -369,6 +383,7 @@ export async function runConnectorSync(
         encryptionKey: appConfig?.ENCRYPTION_KEY,
         logger: syncLogger,
       });
+      syncReconciled = reconcileResult.reconciled;
       result.itemsArchived = reconcileResult.itemsArchived;
       for (const indexedFileId of reconcileResult.affectedIndexedFileIds) affectedIndexedFileIds.add(indexedFileId);
     }
@@ -379,6 +394,10 @@ export async function runConnectorSync(
       affectedIndexedFileIds: [...affectedIndexedFileIds],
       coMentionContributesToThreshold: appConfig?.CO_MENTION_CONTRIBUTES_TO_THRESHOLD,
       floorRetryMaxFilesPerDomain: appConfig?.FLOOR_RETRY_MAX_FILES_PER_DOMAIN,
+      source: connectorType,
+      syncRunId,
+      connectorConfigId: config.id,
+      runCycleReconcile: syncReconciled,
     });
 
     if (connectorType === "zoho_crm") {
@@ -518,7 +537,9 @@ const SYNC_CONCURRENCY = 4;
 const STALE_SYNCING_THRESHOLD_MS = 60 * 60 * 1000;
 const DEFAULT_SYNC_INTERVAL_MS = 30 * 60 * 1000;
 const FEATURE_ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const CO_MENTION_FULL_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 let lastFeatureArchiveSweepAt = 0;
+let lastCoMentionFullSweepAt = 0;
 
 async function resolveConnectorCredentialsForSync(params: {
   db: Kysely<DB>;
@@ -606,6 +627,18 @@ export async function runAllSyncs(db: Kysely<DB>, logger: Logger, deps?: SyncSch
       });
     } catch (err) {
       logger.error({ err }, "Feature archive sweep failed");
+    }
+  }
+
+  if (now - lastCoMentionFullSweepAt >= CO_MENTION_FULL_SWEEP_INTERVAL_MS) {
+    lastCoMentionFullSweepAt = now;
+    try {
+      await sweepCoMentionContributesTo(db, logger.child({ component: "co-mention-full-sweep" }), {
+        scope: { kind: "full" },
+        threshold: deps?.appConfig?.CO_MENTION_CONTRIBUTES_TO_THRESHOLD,
+      });
+    } catch (err) {
+      logger.error({ err }, "Co-mention full sweep failed");
     }
   }
 }

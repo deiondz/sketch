@@ -3,14 +3,20 @@ import type { Logger } from "pino";
 import { createEntityDomainsRepository } from "../db/repositories/entity-domains";
 import type { DB } from "../db/schema";
 import { yieldToEventLoop } from "../lib/event-loop";
+import { materializeCommitment } from "./materialize-commitment";
 import { materializeContactPointFact } from "./materialize-contact-points";
+import { materializeDecision } from "./materialize-decision";
 import { buildMaterializeDeps } from "./materialize-deps";
+import { materializeFeature } from "./materialize-feature";
 import { readJsonObject } from "./materialize-json";
 import { materializeLlmExtractedFact } from "./materialize-llm-mentions";
+import { materializeLlmTask } from "./materialize-llm-task";
+import { materializeMilestone } from "./materialize-milestone";
 import { materializePersonFact, materializePersonSeed } from "./materialize-person";
 import { materializeProjectSeed } from "./materialize-project";
 import { materializeCrmRelationFact, materializeLlmRelationFact } from "./materialize-relations";
 import { materializeParentEntity, materializeStructuralSeed } from "./materialize-structural";
+import { materializeStructuralTask } from "./materialize-task";
 import type {
   IndexedFileFactRow,
   MaterializeDeps,
@@ -33,6 +39,12 @@ const FACT_REPLAY_ORDER = [
   "crm_relation",
   "llm_extracted",
   "llm_relation",
+  "structural_task",
+  "commitment",
+  "feature",
+  "decision",
+  "milestone",
+  "llm_task",
 ] as const;
 
 export async function materializeFromFact(deps: MaterializeDeps, fact: IndexedFileFactRow): Promise<MaterializeResult> {
@@ -69,6 +81,24 @@ export async function materializeFromFact(deps: MaterializeDeps, fact: IndexedFi
   if (fact.fact_type === "parent_entity") {
     return materializeParentEntity(deps, fact);
   }
+  if (fact.fact_type === "structural_task") {
+    return materializeStructuralTask(deps, fact);
+  }
+  if (fact.fact_type === "commitment") {
+    return materializeCommitment(deps, fact);
+  }
+  if (fact.fact_type === "feature") {
+    return materializeFeature(deps, fact);
+  }
+  if (fact.fact_type === "decision") {
+    return materializeDecision(deps, fact);
+  }
+  if (fact.fact_type === "milestone") {
+    return materializeMilestone(deps, fact);
+  }
+  if (fact.fact_type === "llm_task") {
+    return materializeLlmTask(deps, fact);
+  }
   return { kind: "skipped", reason: "unknown_fact_type" };
 }
 
@@ -98,6 +128,26 @@ function accumulate(summary: ReplayFactsSummary, result: MaterializeResult): voi
     summary.relationshipsWritten += result.relationshipsWritten;
     return;
   }
+  if (result.kind === "task_materialized") {
+    if ("materialized" in summary) (summary as MaterializeFactsSummary).materialized++;
+    return;
+  }
+  if (result.kind === "commitment_materialized") {
+    if ("materialized" in summary) (summary as MaterializeFactsSummary).materialized++;
+    return;
+  }
+  if (result.kind === "feature_materialized") {
+    if ("materialized" in summary) (summary as MaterializeFactsSummary).materialized++;
+    return;
+  }
+  if (result.kind === "decision_materialized") {
+    if ("materialized" in summary) (summary as MaterializeFactsSummary).materialized++;
+    return;
+  }
+  if (result.kind === "milestone_materialized") {
+    if ("materialized" in summary) (summary as MaterializeFactsSummary).materialized++;
+    return;
+  }
   if (
     result.kind === "skipped" ||
     result.kind === "skipped_missing_owner" ||
@@ -122,7 +172,17 @@ export async function replaySourceFacts(
     skipped: 0,
   };
 
-  const deps = await buildMaterializeDeps(db, { llmPromotionThreshold: opts.llmPromotionThreshold, logger });
+  const deps = await buildMaterializeDeps(db, {
+    llmPromotionThreshold: opts.llmPromotionThreshold,
+    llmTaskCorroborationThreshold: opts.llmTaskCorroborationThreshold,
+    featureAutoMintThreshold: opts.featureAutoMintThreshold,
+    logger,
+    birthGateTypes: opts.birthGateTypes,
+    birthGateLiveTypes: opts.birthGateLiveTypes,
+    structuralAutoBirthTypes: opts.structuralAutoBirthTypes,
+    birthGateDryRun: opts.birthGateDryRun,
+    embeddingProvider: opts.embeddingProvider,
+  });
   const orderRank = new Map<string, number>(FACT_REPLAY_ORDER.map((t, i) => [t, i]));
   const facts = (await db.selectFrom("indexed_file_facts").selectAll().where("deleted_at", "is", null).execute())
     .filter((f) => orderRank.has(f.fact_type))
@@ -186,7 +246,17 @@ async function materializeUnmaterializedFactsInner(
     deferredBelowThreshold: 0,
   };
 
-  const deps = await buildMaterializeDeps(db, { llmPromotionThreshold: opts.llmPromotionThreshold, logger });
+  const deps = await buildMaterializeDeps(db, {
+    llmPromotionThreshold: opts.llmPromotionThreshold,
+    llmTaskCorroborationThreshold: opts.llmTaskCorroborationThreshold,
+    featureAutoMintThreshold: opts.featureAutoMintThreshold,
+    logger,
+    birthGateTypes: opts.birthGateTypes,
+    birthGateLiveTypes: opts.birthGateLiveTypes,
+    structuralAutoBirthTypes: opts.structuralAutoBirthTypes,
+    birthGateDryRun: opts.birthGateDryRun,
+    embeddingProvider: opts.embeddingProvider,
+  });
   const orderRank = new Map<string, number>(FACT_REPLAY_ORDER.map((t, i) => [t, i]));
   let factsQuery = db
     .selectFrom("indexed_file_facts")
@@ -219,7 +289,14 @@ async function materializeUnmaterializedFactsInner(
           .set({ materialized_at: new Date().toISOString() })
           .where("id", "=", fact.id)
           .execute();
-        summary.materialized++;
+        if (
+          result.kind !== "task_materialized" &&
+          result.kind !== "commitment_materialized" &&
+          result.kind !== "feature_materialized" &&
+          result.kind !== "decision_materialized" &&
+          result.kind !== "milestone_materialized"
+        )
+          summary.materialized++;
       } else {
         summary.deferred++;
       }
@@ -243,6 +320,11 @@ export function shouldMarkMaterialized(result: MaterializeResult): boolean {
     result.kind === "entity_linked" ||
     result.kind === "queued" ||
     result.kind === "relationship_materialized" ||
+    result.kind === "task_materialized" ||
+    result.kind === "commitment_materialized" ||
+    result.kind === "feature_materialized" ||
+    result.kind === "decision_materialized" ||
+    result.kind === "milestone_materialized" ||
     result.kind === "structural"
   ) {
     return true;
