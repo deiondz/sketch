@@ -9,7 +9,7 @@
 import SQLite from "better-sqlite3";
 import { Kysely, SqliteDialect, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runMigrations } from "../migrate";
+import { createMigrator, runMigrations } from "../migrate";
 import type { DB } from "../schema";
 
 const EXPECTED_MIGRATION_COUNT = 127;
@@ -613,8 +613,23 @@ describe("runMigrations — incremental upgrade", () => {
   });
 
   it("finishes the scheduled task revision migration when its columns already exist", async () => {
-    await runMigrations(db, { quiet: true });
+    /**
+     * This models a real incident: migrations 107-120 (the tail *at the time*)
+     * ran their DDL but the ledger writes for some of them were lost, so on
+     * restart Kysely saw the columns/tables already present. 107-120 is
+     * therefore a fixed historical range, not "however many migrations exist
+     * today" — stopping exactly at 120 keeps the ledger free of anything after
+     * it, so migrations landing later (121+) can never destabilize this
+     * fixture: they're simply never reached before the simulated crash below.
+     */
+    const migrator = createMigrator(db);
+    const { error: upTo120Error } = await migrator.migrateTo("120-agent-output-period-key");
+    if (upTo120Error) throw upTo120Error;
 
+    // Simulate the recovery scenario: the ledger rows for 107-120 are gone, but
+    // most of their schema changes (plain column adds) are still present. The
+    // migrations that created whole tables/indexes are additionally torn down
+    // here so their up() genuinely has work to redo.
     await sql`
       DELETE FROM kysely_migration
       WHERE name IN (
@@ -678,5 +693,10 @@ describe("runMigrations — incremental upgrade", () => {
       { name: "119-agent-outputs-source-scope" },
       { name: "120-agent-output-period-key" },
     ]);
+
+    // runMigrations() always migrates to latest, so recovering 107-120 above
+    // should also carry cleanly through every migration added after it.
+    const allRows = await sql<{ name: string }>`SELECT name FROM kysely_migration`.execute(db);
+    expect(allRows.rows).toHaveLength(EXPECTED_MIGRATION_COUNT);
   });
 });
