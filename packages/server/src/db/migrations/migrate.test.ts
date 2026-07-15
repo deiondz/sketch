@@ -24,7 +24,7 @@ import * as m120 from "./120-agent-output-period-key";
 import * as chatSessionRuntimeMigration from "./133-chat-session-runtime";
 import * as chatSessionArchiveMigration from "./134-chat-session-archived-at";
 
-const EXPECTED_MIGRATION_COUNT = 132;
+const EXPECTED_MIGRATION_COUNT = 139;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({
@@ -198,13 +198,40 @@ describe("runMigrations — full sequence", () => {
     expect(names[127]).toBe("132-agent-messages");
     expect(names[128]).toBe("133-chat-session-runtime");
     expect(names[129]).toBe("134-chat-session-archived-at");
-    expect(names[130]).toBe("135-tasks-proposed-assignee");
-    expect(names[131]).toBe("136-retire-unassigned-agent-tasks");
+    expect(names[130]).toBe("135-whatsapp-context-graph-indexing");
+    expect(names[131]).toBe("136-whatsapp-slice-denoised-message-ids");
+    expect(names[132]).toBe("137-whatsapp-group-participants");
+    expect(names[133]).toBe("138-whatsapp-identity-candidates");
+    expect(names[134]).toBe("139-tasks-proposed-assignee");
+    expect(names[135]).toBe("140-retire-unassigned-agent-tasks");
+    expect(names[136]).toBe("141-fact-materialization-quarantine");
+    expect(names[137]).toBe("142-verdict-safe-fact-upserts");
+    expect(names[138]).toBe("143-indexed-corroboration");
   });
 
-  it("migration 136 retires unassigned local agent tasks without touching structural tasks", async () => {
+  it("creates the bounded open-materializable partial index", async () => {
+    await runMigrations(db, { quiet: true });
+
+    const result = await sql<{ name: string; sql: string }>`
+      SELECT name, sql
+      FROM sqlite_master
+      WHERE type = 'index'
+        AND name = 'idx_indexed_file_facts_open_materializable'
+    `.execute(db);
+
+    expect(result.rows).toHaveLength(1);
+    const indexSql = result.rows[0].sql.toLowerCase().replaceAll('"', "");
+    expect(indexSql).toContain("fact_type");
+    expect(indexSql).toContain("created_at");
+    expect(indexSql).toContain("id");
+    expect(indexSql).toContain("deleted_at is null");
+    expect(indexSql).toContain("materialized_at is null");
+    expect(indexSql).toContain("materialization_attempts < 5");
+  });
+
+  it("migration 140 retires unassigned local agent tasks without touching structural tasks", async () => {
     const migrator = createMigrator(db);
-    const partial = await migrator.migrateTo("135-tasks-proposed-assignee");
+    const partial = await migrator.migrateTo("139-tasks-proposed-assignee");
     expect(partial.error).toBeUndefined();
 
     await sql`
@@ -230,6 +257,55 @@ describe("runMigrations — full sequence", () => {
       { id: "brief-unassigned", valid_to: expect.any(String) },
       { id: "structural-unassigned", valid_to: null },
       { id: "summary-unassigned", valid_to: expect.any(String) },
+    ]);
+  });
+
+  it("migration 141 reassigns sentinel connector and fact owners to the earliest admin user", async () => {
+    const migrator = createMigrator(db);
+    const partial = await migrator.migrateTo("140-retire-unassigned-agent-tasks");
+    expect(partial.error).toBeUndefined();
+
+    await sql`
+      INSERT INTO users (id, name, email, auth_role, created_at)
+      VALUES
+        ('member-1', 'Member', 'member@example.com', 'member', '2026-01-01T00:00:00.000Z'),
+        ('admin-late', 'Admin Late', 'admin-late@example.com', 'admin', '2026-03-01T00:00:00.000Z'),
+        ('admin-early', 'Admin Early', 'admin-early@example.com', 'admin', '2026-02-01T00:00:00.000Z')
+    `.execute(db);
+    await sql`
+      INSERT INTO connector_configs (id, connector_type, auth_type, credentials, scope_config, created_by)
+      VALUES
+        ('conn-admin', 'clickup', 'api_key', '{}', '{}', 'admin'),
+        ('conn-api-key', 'gmail', 'oauth', '{}', '{}', 'sketch-api-key'),
+        ('conn-owned', 'linear', 'api_key', '{}', '{}', 'member-1')
+    `.execute(db);
+    await sql`
+      INSERT INTO indexed_file_facts (id, source, fact_type, relation, fact_key, created_by_user_id)
+      VALUES
+        ('fact-admin', 'clickup', 'llm_task', 'mentioned', 'key-1', 'admin'),
+        ('fact-api-key', 'gmail', 'commitment', 'mentioned', 'key-2', 'sketch-api-key'),
+        ('fact-owned', 'linear', 'commitment', 'mentioned', 'key-3', 'member-1')
+    `.execute(db);
+
+    const latest = await migrator.migrateToLatest();
+    expect(latest.error).toBeUndefined();
+
+    const configs = await sql<{ id: string; created_by: string }>`
+      SELECT id, created_by FROM connector_configs ORDER BY id ASC
+    `.execute(db);
+    expect(configs.rows).toEqual([
+      { id: "conn-admin", created_by: "admin-early" },
+      { id: "conn-api-key", created_by: "admin-early" },
+      { id: "conn-owned", created_by: "member-1" },
+    ]);
+
+    const facts = await sql<{ id: string; created_by_user_id: string; materialization_attempts: number }>`
+      SELECT id, created_by_user_id, materialization_attempts FROM indexed_file_facts ORDER BY id ASC
+    `.execute(db);
+    expect(facts.rows).toEqual([
+      { id: "fact-admin", created_by_user_id: "admin-early", materialization_attempts: 0 },
+      { id: "fact-api-key", created_by_user_id: "admin-early", materialization_attempts: 0 },
+      { id: "fact-owned", created_by_user_id: "member-1", materialization_attempts: 0 },
     ]);
   });
 
@@ -889,8 +965,12 @@ describe("runMigrations — incremental upgrade", () => {
         '132-agent-messages',
         '133-chat-session-runtime',
         '134-chat-session-archived-at',
-        '135-tasks-proposed-assignee',
-        '136-retire-unassigned-agent-tasks'
+        '135-whatsapp-context-graph-indexing',
+        '136-whatsapp-slice-denoised-message-ids',
+        '137-whatsapp-group-participants',
+        '138-whatsapp-identity-candidates',
+        '139-tasks-proposed-assignee',
+        '140-retire-unassigned-agent-tasks'
       )
       ORDER BY name ASC
     `.execute(db);
@@ -923,8 +1003,12 @@ describe("runMigrations — incremental upgrade", () => {
       { name: "132-agent-messages" },
       { name: "133-chat-session-runtime" },
       { name: "134-chat-session-archived-at" },
-      { name: "135-tasks-proposed-assignee" },
-      { name: "136-retire-unassigned-agent-tasks" },
+      { name: "135-whatsapp-context-graph-indexing" },
+      { name: "136-whatsapp-slice-denoised-message-ids" },
+      { name: "137-whatsapp-group-participants" },
+      { name: "138-whatsapp-identity-candidates" },
+      { name: "139-tasks-proposed-assignee" },
+      { name: "140-retire-unassigned-agent-tasks" },
     ]);
 
     // runMigrations() always migrates to latest, so recovering 107-120 above

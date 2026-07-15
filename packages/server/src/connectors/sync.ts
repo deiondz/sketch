@@ -37,7 +37,12 @@ import {
 } from "./enrichment-providers";
 import { createGeminiGenerator } from "./gemini-generate";
 import { applyMicrosoftOAuthConfig, resolveMicrosoftOAuthConfig } from "./microsoft-graph";
-import { runPostSyncGraphPipeline } from "./post-sync";
+import {
+  type PostSyncGraphInputCollector,
+  createPostSyncGraphInputCollector,
+  runPostSyncGraphPipeline,
+} from "./post-sync";
+import { getPostSyncCoordinator } from "./post-sync-coordinator";
 import { getConnector } from "./registry";
 import { emitFactsForSyncedItem } from "./sync-facts";
 import { getSyncIdentityForItem, syncIdentityKey } from "./sync-identity";
@@ -101,6 +106,11 @@ export async function seedTeamDirectoryEntities(db: Kysely<DB>, logger: Logger):
 
 export { getConnector } from "./registry";
 
+export interface RunConnectorSyncOptions {
+  postSyncMode?: "inline" | "deferred";
+  postSyncInputCollector?: PostSyncGraphInputCollector;
+}
+
 /**
  * Run a sync for a single connector config.
  */
@@ -128,11 +138,18 @@ export async function runConnectorSync(
       | "OUTLOOK_MAX_INFLIGHT"
       | "TEAMS_INITIAL_LOOKBACK_DAYS"
       | "TEAMS_MAX_INFLIGHT"
+      | "WHATSAPP_SLICE_GAP_MINUTES"
+      | "WHATSAPP_SLICE_MAX_AGE_MINUTES"
+      | "WHATSAPP_SLICE_MAX_MESSAGES"
+      | "WHATSAPP_SALIENCE_BATCH_LIMIT"
+      | "WHATSAPP_EMISSION_REFRESH_DAYS"
       | "MICROSOFT_CLIENT_ID"
       | "MICROSOFT_CLIENT_SECRET"
       | "MICROSOFT_TENANT"
+      | "OPENROUTER_API_KEY"
     >
   >,
+  options: RunConnectorSyncOptions = {},
 ): Promise<SyncResult> {
   if (isRecreateActive()) {
     logger.info({ connectorId: connectorConfigId }, "Skipping connector sync during entity recreate");
@@ -172,7 +189,16 @@ export async function runConnectorSync(
             initialDays: storedScopeConfig.initialDays ?? appConfig?.TEAMS_INITIAL_LOOKBACK_DAYS,
             maxInflight: storedScopeConfig.maxInflight ?? appConfig?.TEAMS_MAX_INFLIGHT,
           }
-        : storedScopeConfig;
+        : config.connector_type === "whatsapp"
+          ? {
+              ...storedScopeConfig,
+              sliceGapMinutes: storedScopeConfig.sliceGapMinutes ?? appConfig?.WHATSAPP_SLICE_GAP_MINUTES,
+              sliceMaxAgeMinutes: storedScopeConfig.sliceMaxAgeMinutes ?? appConfig?.WHATSAPP_SLICE_MAX_AGE_MINUTES,
+              sliceMaxMessages: storedScopeConfig.sliceMaxMessages ?? appConfig?.WHATSAPP_SLICE_MAX_MESSAGES,
+              salienceBatchLimit: storedScopeConfig.salienceBatchLimit ?? appConfig?.WHATSAPP_SALIENCE_BATCH_LIMIT,
+              emissionRefreshDays: storedScopeConfig.emissionRefreshDays ?? appConfig?.WHATSAPP_EMISSION_REFRESH_DAYS,
+            }
+          : storedScopeConfig;
   const owner = await userRepo.findById(config.created_by);
   const ownerEmail = owner?.email ?? null;
 
@@ -192,6 +218,10 @@ export async function runConnectorSync(
     startedAt: new Date().toISOString(),
   };
   activeSyncs.set(config.id, progress);
+
+  const affectedIndexedFileIds = new Set<string>();
+  let syncReconciled = false;
+  const syncRunId = randomUUID();
 
   try {
     const resolvedCredentials = await resolveConnectorCredentials({
@@ -229,13 +259,10 @@ export async function runConnectorSync(
     };
 
     const seenSyncIdentityKeys = new Set<string>();
-    const affectedIndexedFileIds = new Set<string>();
     const dirtyCrmRollupGroupIds = new Set<string>();
-    let syncReconciled = false;
 
     const existingHashes = await loadExistingContentHashes(db, connectorType, config.id);
     const resolveNameToEmail = await buildSyncNameResolver(db);
-    const syncRunId = randomUUID();
     const factContext = {
       connectorConfigId: config.id,
       createdByUserId: config.created_by,
@@ -249,8 +276,21 @@ export async function runConnectorSync(
             maxRetries: appConfig?.GEMINI_MAX_RETRIES,
           })
         : undefined;
+    const salienceOpenRouterConfig = resolveOpenRouterEnrichmentConfig(settings, appConfig?.OPENROUTER_API_KEY);
+    const salienceGenerator =
+      settings?.enrichment_enabled !== 0
+        ? createEnrichmentGenerator({
+            geminiApiKey: settings?.gemini_api_key,
+            geminiMaxRpm: appConfig?.GEMINI_MAX_RPM,
+            geminiMaxRetries: appConfig?.GEMINI_MAX_RETRIES,
+            openRouterApiKey: salienceOpenRouterConfig.openRouterApiKey,
+            openRouterModel: salienceOpenRouterConfig.openRouterModel,
+            logger: syncLogger,
+          })
+        : null;
 
     for await (const item of connector.sync({
+      db,
       connectorConfigId: config.id,
       credentials,
       accessTokenProvider: resolvedCredentials.accessTokenProvider,
@@ -259,6 +299,7 @@ export async function runConnectorSync(
       logger: syncLogger,
       ownerEmail,
       resolveNameToEmail,
+      salienceGenerator,
       onEntitySeed: async (seed) => {
         await factRepo.upsertFact({
           ...factContext,
@@ -321,6 +362,10 @@ export async function runConnectorSync(
           continue;
         }
 
+        if (connectorType === "whatsapp") {
+          await linkWhatsAppSliceIndexedFile(db, item.providerFileId, itemResult.indexedFileId, syncLogger);
+        }
+
         affectedIndexedFileIds.add(itemResult.indexedFileId);
         for (const groupId of itemResult.rollupGroupIds) dirtyCrmRollupGroupIds.add(groupId);
 
@@ -372,7 +417,7 @@ export async function runConnectorSync(
       }
     }
 
-    if (!config.sync_cursor && seenSyncIdentityKeys.size > 0) {
+    if (connector.syncIsCompleteSnapshot !== false && !config.sync_cursor && seenSyncIdentityKeys.size > 0) {
       const reconcileResult = await reconcileConnectorSync({
         db,
         factRepo,
@@ -390,17 +435,17 @@ export async function runConnectorSync(
       for (const indexedFileId of reconcileResult.affectedIndexedFileIds) affectedIndexedFileIds.add(indexedFileId);
     }
 
-    await runPostSyncGraphPipeline({
-      db,
-      syncLogger,
-      affectedIndexedFileIds: [...affectedIndexedFileIds],
-      coMentionContributesToThreshold: appConfig?.CO_MENTION_CONTRIBUTES_TO_THRESHOLD,
-      floorRetryMaxFilesPerDomain: appConfig?.FLOOR_RETRY_MAX_FILES_PER_DOMAIN,
-      source: connectorType,
-      syncRunId,
-      connectorConfigId: config.id,
-      runCycleReconcile: syncReconciled,
-    });
+    if (options.postSyncMode !== "deferred") {
+      await runPostSyncGraphPipeline({
+        db,
+        syncLogger,
+        affectedIndexedFileIds: [...affectedIndexedFileIds],
+        sources: [connectorType],
+        workCycleReconciles: syncReconciled ? [{ connectorConfigId: config.id, syncRunId }] : [],
+        coMentionContributesToThreshold: appConfig?.CO_MENTION_CONTRIBUTES_TO_THRESHOLD,
+        floorRetryMaxFilesPerDomain: appConfig?.FLOOR_RETRY_MAX_FILES_PER_DOMAIN,
+      });
+    }
 
     if (connectorType === "zoho_crm") {
       await refreshCrmRollupsForSync({
@@ -454,6 +499,14 @@ export async function runConnectorSync(
     });
 
     throw err;
+  } finally {
+    if (options.postSyncMode === "deferred") {
+      options.postSyncInputCollector?.add({
+        affectedIndexedFileIds: [...affectedIndexedFileIds],
+        sources: [connectorType],
+        workCycleReconciles: syncReconciled ? [{ connectorConfigId: config.id, syncRunId }] : [],
+      });
+    }
   }
 }
 
@@ -505,6 +558,22 @@ async function refreshCrmRollupsForSync(params: {
   }
 }
 
+async function linkWhatsAppSliceIndexedFile(
+  db: Kysely<DB>,
+  sliceId: string,
+  indexedFileId: string,
+  logger: Logger,
+): Promise<void> {
+  const result = await db
+    .updateTable("conversation_slices")
+    .set({ indexed_file_id: indexedFileId })
+    .where("id", "=", sliceId)
+    .executeTakeFirst();
+  if (Number(result.numUpdatedRows ?? 0) === 0) {
+    logger.warn({ sliceId, indexedFileId }, "WhatsApp synced item did not match a conversation slice");
+  }
+}
+
 export interface SyncSchedulerDeps {
   /** Download image from Google Drive for embedding. */
   downloadImage?: (providerFileId: string, connectorConfigId: string) => Promise<{ buffer: Buffer; mimeType: string }>;
@@ -527,6 +596,8 @@ export interface SyncSchedulerDeps {
       | "OUTLOOK_MAX_INFLIGHT"
       | "TEAMS_INITIAL_LOOKBACK_DAYS"
       | "TEAMS_MAX_INFLIGHT"
+      | "WHATSAPP_SALIENCE_BATCH_LIMIT"
+      | "WHATSAPP_EMISSION_REFRESH_DAYS"
       | "MICROSOFT_CLIENT_ID"
       | "MICROSOFT_CLIENT_SECRET"
       | "MICROSOFT_TENANT"
@@ -601,13 +672,36 @@ export async function runAllSyncs(db: Kysely<DB>, logger: Logger, deps?: SyncSch
 
   await seedTeamDirectoryEntities(db, logger);
 
+  const postSyncInputs = createPostSyncGraphInputCollector();
+
   await runWithConcurrency(configs, SYNC_CONCURRENCY, async (config) => {
+    postSyncInputs.add({ affectedIndexedFileIds: [], sources: [config.connector_type], workCycleReconciles: [] });
     try {
-      await runConnectorSync(db, config.id, logger, deps?.appConfig);
+      await runConnectorSync(db, config.id, logger, deps?.appConfig, {
+        postSyncMode: "deferred",
+        postSyncInputCollector: postSyncInputs,
+      });
     } catch (err) {
       logger.error({ err, connectorId: config.id }, "Scheduled sync failed for connector");
     }
   });
+
+  const postSyncCoordinator = getPostSyncCoordinator(db);
+  const postSyncContext = {
+    db,
+    logger,
+    coMentionContributesToThreshold: deps?.appConfig?.CO_MENTION_CONTRIBUTES_TO_THRESHOLD,
+    floorRetryMaxFilesPerDomain: deps?.appConfig?.FLOOR_RETRY_MAX_FILES_PER_DOMAIN,
+  };
+  try {
+    if (postSyncInputs.hasInputs()) {
+      await postSyncCoordinator.enqueue(postSyncInputs.take(), postSyncContext);
+    } else {
+      await postSyncCoordinator.drain(postSyncContext);
+    }
+  } catch (err) {
+    logger.error({ err }, "Scheduled post-sync graph pipeline failed");
+  }
 
   try {
     const entityRepo = createEntityRepository(db);

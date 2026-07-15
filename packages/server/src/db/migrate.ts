@@ -134,8 +134,15 @@ import * as m131 from "./migrations/131-trunk-name-embeddings";
 import * as m132 from "./migrations/132-agent-messages";
 import * as m133 from "./migrations/133-chat-session-runtime";
 import * as m134 from "./migrations/134-chat-session-archived-at";
-import * as m135 from "./migrations/135-tasks-proposed-assignee";
-import * as m136 from "./migrations/136-retire-unassigned-agent-tasks";
+import * as m135 from "./migrations/135-whatsapp-context-graph-indexing";
+import * as m136 from "./migrations/136-whatsapp-slice-denoised-message-ids";
+import * as m137 from "./migrations/137-whatsapp-group-participants";
+import * as m138 from "./migrations/138-whatsapp-identity-candidates";
+import * as m139 from "./migrations/139-tasks-proposed-assignee";
+import * as m140 from "./migrations/140-retire-unassigned-agent-tasks";
+import * as m141 from "./migrations/141-fact-materialization-quarantine";
+import * as m142 from "./migrations/142-verdict-safe-fact-upserts";
+import * as m143 from "./migrations/143-indexed-corroboration";
 import type { DB } from "./schema";
 
 /**
@@ -279,8 +286,15 @@ export function createMigrator(db: Kysely<DB>): Migrator {
           "132-agent-messages": m132,
           "133-chat-session-runtime": m133,
           "134-chat-session-archived-at": m134,
-          "135-tasks-proposed-assignee": m135,
-          "136-retire-unassigned-agent-tasks": m136,
+          "135-whatsapp-context-graph-indexing": m135,
+          "136-whatsapp-slice-denoised-message-ids": m136,
+          "137-whatsapp-group-participants": m137,
+          "138-whatsapp-identity-candidates": m138,
+          "139-tasks-proposed-assignee": m139,
+          "140-retire-unassigned-agent-tasks": m140,
+          "141-fact-materialization-quarantine": m141,
+          "142-verdict-safe-fact-upserts": m142,
+          "143-indexed-corroboration": m143,
         };
       },
     },
