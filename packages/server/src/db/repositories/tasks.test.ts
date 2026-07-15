@@ -1,5 +1,7 @@
+import { Hono } from "hono";
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createTaskRoutes } from "../../api/entities/task-routes";
 import { createTestDb } from "../../test-utils";
 import type { DB } from "../schema";
 import { createTaskRepository } from "./tasks";
@@ -248,7 +250,7 @@ describe("createTaskRepository sqlite", () => {
     expect(briefRow.valid_to).toBeNull();
   });
 
-  it("skips Brief tasks without an eligible internal assignee", async () => {
+  it("mints Brief tasks without an eligible internal assignee", async () => {
     await seedUser(db, "brief-u1", "u1@example.com");
     await seedProject(db, "project-x", "Project X");
     await seedIndexedFile(db, "brief-file-1");
@@ -270,9 +272,23 @@ describe("createTaskRepository sqlite", () => {
 
     const rows = await db.selectFrom("tasks").selectAll().where("source", "=", "brief").execute();
 
-    expect(missingAssignee).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(graphOnlyAssignee).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(missingAssignee).toMatchObject({ status: "upserted" });
+    expect(graphOnlyAssignee).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.title === "Document Sketch acceptance criteria")).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: null,
+      created_by_user_id: "brief-u1",
+      valid_to: null,
+    });
+    expect(rows.find((row) => row.title === "Review Sketch dashboard copy")).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: "Vedant",
+      created_by_user_id: "brief-u1",
+      valid_to: null,
+    });
   });
 
   it("promotes Summarizer action items idempotently and collates them into structural tasks", async () => {
@@ -504,7 +520,7 @@ describe("createTaskRepository sqlite", () => {
     });
   });
 
-  it("skips Summarizer tasks when the matched user email is unverified", async () => {
+  it("mints Summarizer tasks with a proposed assignee when the matched user email is unverified", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedUser(db, "vedant-user", "vedant@canvasx.ai", { name: "Vedant" });
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
@@ -530,11 +546,18 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "=", "Vedant to test summarizer task creation")
       .execute();
 
-    expect(result).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: "Vedant",
+      created_by_user_id: "summary-u1",
+      valid_to: null,
+    });
   });
 
-  it("skips graph-only Summarizer assignees instead of minting tasks", async () => {
+  it("mints graph-only Summarizer assignees as proposed assignees", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
     await seedPerson(db, "person-vedant", "Vedant", ["vedant@canvasx.ai"]);
@@ -559,11 +582,18 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "=", "Vedant to test summarizer task creation")
       .execute();
 
-    expect(result).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: "Vedant",
+      created_by_user_id: "summary-u1",
+      valid_to: null,
+    });
   });
 
-  it("skips same-name roster users when no verified identity links to the person", async () => {
+  it("mints same-name roster users as proposed assignees when no verified identity links to the person", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedUser(db, "vedant-user", "vedant@canvasx.ai", { name: "Vedant", emailVerified: true });
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
@@ -589,11 +619,18 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "=", "Vedant to test summarizer task creation")
       .execute();
 
-    expect(result).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: "Vedant",
+      created_by_user_id: "summary-u1",
+      valid_to: null,
+    });
   });
 
-  it("skips Summarizer task creation when a person name is ambiguous", async () => {
+  it("mints Summarizer task creation with a proposed assignee when a person name is ambiguous", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
     await seedPerson(db, "person-apeksha-1", "Apeksha", ["apeksha@canvasx.ai"]);
@@ -619,11 +656,18 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "=", "Apeksha to deliver dashboard designs")
       .execute();
 
-    expect(result).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: "Apeksha",
+      created_by_user_id: "summary-u1",
+      valid_to: null,
+    });
   });
 
-  it("skips raw text-only Summarizer assignees instead of minting tasks", async () => {
+  it("mints raw text-only Summarizer assignees as proposed assignees", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
     const repo = createTaskRepository(db);
@@ -647,11 +691,18 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "=", "Roopak to review backend task extraction logic")
       .execute();
 
-    expect(result).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: "Roopak",
+      created_by_user_id: "summary-u1",
+      valid_to: null,
+    });
   });
 
-  it("skips Summarizer action items with no internal assignee", async () => {
+  it("mints ownerless Summarizer action items", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
     const repo = createTaskRepository(db);
@@ -674,8 +725,160 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "=", "Document acceptance criteria for Sketch task assignment")
       .execute();
 
-    expect(result).toEqual({ status: "skipped", reason: "ineligible_assignee" });
-    expect(rows).toHaveLength(0);
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      assignee_entity_id: null,
+      assignee_name: null,
+      proposed_assignee_name: null,
+      created_by_user_id: "summary-u1",
+      valid_to: null,
+    });
+  });
+
+  it("resolves a conversation participant by Slack id despite a global namesake", async () => {
+    await seedUser(db, "summary-u1", "summary@example.com", { emailVerified: true });
+    await seedUser(db, "rahul-one", "rahul.one@example.com", {
+      name: "Rahul",
+      emailVerified: true,
+      slackUserId: "U_RAHUL_ONE",
+    });
+    await seedUser(db, "rahul-two", "rahul.two@example.com", {
+      name: "Rahul",
+      emailVerified: true,
+      slackUserId: "U_RAHUL_TWO",
+    });
+    await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
+    await seedPerson(db, "person-rahul-one", "Rahul", ["rahul.one@example.com"]);
+    await seedPerson(db, "person-rahul-two", "Rahul", ["rahul.two@example.com"]);
+    const repo = createTaskRepository(db);
+
+    const result = await repo.promoteSummaryTask({
+      userId: "summary-u1",
+      item: summaryAction({
+        title: "Rahul to validate launch metrics",
+        structuredPayload: {
+          assigneeName: "Rahul",
+          assigneeSlackUserId: "U_RAHUL_TWO",
+          parentName: "LinkedIn Workflow",
+          messageIds: ["message-rahul"],
+        },
+      }),
+    });
+
+    const task = await db
+      .selectFrom("tasks")
+      .selectAll()
+      .where("id", "=", result.status === "upserted" ? result.taskId : "")
+      .executeTakeFirstOrThrow();
+
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(task).toMatchObject({
+      assignee_entity_id: "person-rahul-two",
+      assignee_name: "Rahul",
+      proposed_assignee_name: null,
+    });
+  });
+
+  it("keeps a resolved assignee when a later summary only has an unresolved proposed name", async () => {
+    await seedUser(db, "summary-u1", "summary@example.com", { emailVerified: true });
+    await seedUser(db, "vedant-user", "vedant@canvasx.ai", { name: "Vedant", emailVerified: true });
+    await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
+    await seedPerson(db, "person-vedant", "Vedant", ["vedant@canvasx.ai"]);
+    const repo = createTaskRepository(db);
+
+    const first = await repo.promoteSummaryTask({
+      userId: "summary-u1",
+      item: summaryAction({
+        title: "Review task minting behavior",
+        structuredPayload: {
+          assigneeName: "Vedant",
+          parentName: "LinkedIn Workflow",
+          messageIds: ["message-resolved"],
+        },
+      }),
+    });
+    const second = await repo.promoteSummaryTask({
+      userId: "summary-u1",
+      item: summaryAction({
+        title: "Review task minting behavior",
+        structuredPayload: {
+          assigneeName: "Unknown Owner",
+          parentName: "LinkedIn Workflow",
+          messageIds: ["message-unresolved"],
+        },
+      }),
+    });
+
+    const task = await db
+      .selectFrom("tasks")
+      .selectAll()
+      .where("id", "=", first.status === "upserted" ? first.taskId : "")
+      .executeTakeFirstOrThrow();
+
+    expect(second).toMatchObject({ status: "upserted", taskId: first.status === "upserted" ? first.taskId : "" });
+    expect(task).toMatchObject({
+      assignee_entity_id: "person-vedant",
+      assignee_name: "Vedant",
+      proposed_assignee_name: null,
+    });
+  });
+
+  it("mints external owner assignees and lets the creator patch status through the route", async () => {
+    await seedUser(db, "summary-u1", "summary@example.com", { emailVerified: true });
+    await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
+    await db
+      .updateTable("entities")
+      .set({ share_with_everyone: 1 })
+      .where("id", "=", "linkedin-workflow-connect")
+      .execute();
+    await seedPerson(db, "person-vendor", "Vendor Owner", ["vendor@example.com"]);
+    const repo = createTaskRepository(db);
+
+    const result = await repo.promoteSummaryTask({
+      userId: "summary-u1",
+      item: summaryAction({
+        title: "Vendor Owner to return the SOW",
+        structuredPayload: {
+          assigneeEntityId: "person-vendor",
+          parentName: "LinkedIn Workflow",
+          messageIds: ["message-vendor"],
+        },
+      }),
+    });
+    const taskId = result.status === "upserted" ? result.taskId : "";
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("sub", "summary-u1");
+      c.set("email", "summary@example.com");
+      c.set("role", "member");
+      c.set("adminCanReadAllFiles", false);
+      await next();
+    });
+    app.route("/", createTaskRoutes(db));
+
+    const patchRes = await app.request(`/linkedin-workflow-connect/tasks/${taskId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "done" }),
+    });
+    const patchBody = (await patchRes.json()) as { task: Record<string, unknown> };
+    const task = await db.selectFrom("tasks").selectAll().where("id", "=", taskId).executeTakeFirstOrThrow();
+
+    expect(result).toMatchObject({ status: "upserted" });
+    expect(task).toMatchObject({
+      assignee_entity_id: "person-vendor",
+      assignee_name: "Vendor Owner",
+      proposed_assignee_name: null,
+      parent_entity_id: "linkedin-workflow-connect",
+    });
+    expect(patchRes.status).toBe(200);
+    expect(patchBody.task).toMatchObject({
+      id: taskId,
+      status: "done",
+      readonlyReason: null,
+      canEditStatus: true,
+    });
   });
 
   it("leaves Summarizer task parents unlinked when qualified project names are ambiguous", async () => {

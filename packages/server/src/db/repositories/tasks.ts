@@ -206,7 +206,6 @@ export function createTaskRepository(db: Kysely<DB>) {
       }
 
       const assignee = await resolveSummaryTaskAssignee(db, input.todo);
-      if (!assignee.entityId || !assignee.name) return { status: "skipped", reason: "ineligible_assignee" };
 
       const result = await upsertBriefTask(db, {
         userId: input.userId,
@@ -214,6 +213,7 @@ export function createTaskRepository(db: Kysely<DB>) {
         parentKey,
         assigneeEntityId: assignee.entityId,
         assigneeName: assignee.name,
+        proposedAssigneeName: assignee.entityId ? null : assignee.proposedName,
         todo: input.todo,
         normalizedTitle,
       });
@@ -242,7 +242,6 @@ export function createTaskRepository(db: Kysely<DB>) {
       }
 
       const assignee = await resolveSummaryTaskAssignee(db, input.item);
-      if (!assignee.entityId || !assignee.name) return { status: "skipped", reason: "ineligible_assignee" };
 
       const result = await upsertSummaryTask(db, {
         userId: input.userId,
@@ -252,7 +251,7 @@ export function createTaskRepository(db: Kysely<DB>) {
         parentKey,
         assigneeEntityId: assignee.entityId,
         assigneeName: assignee.name,
-        proposedAssigneeName: null,
+        proposedAssigneeName: assignee.entityId ? null : assignee.proposedName,
         item: input.item,
         normalizedTitle,
       });
@@ -555,8 +554,9 @@ async function upsertBriefTask(
     userId: string;
     parentEntityId: string | null;
     parentKey: string;
-    assigneeEntityId: string;
-    assigneeName: string;
+    assigneeEntityId: string | null;
+    assigneeName: string | null;
+    proposedAssigneeName: string | null;
     todo: AgentOutputItemInput;
     normalizedTitle: string;
   },
@@ -577,6 +577,23 @@ async function upsertBriefTask(
   const statusAuthority = existing?.status_authority ?? "local";
   const statusChanged = !existing;
   const completedAt = existing ? existing.completed_at : status === "done" ? now : null;
+  const existingHasResolvedAssignee = Boolean(existing?.assignee_entity_id);
+  const hasAssigneeSignal = Boolean(input.assigneeEntityId || input.assigneeName || input.proposedAssigneeName);
+  const assigneeEntityId = input.assigneeEntityId ?? existing?.assignee_entity_id ?? null;
+  const assigneeName = input.assigneeEntityId
+    ? input.assigneeName
+    : existingHasResolvedAssignee
+      ? existing?.assignee_name
+      : hasAssigneeSignal
+        ? input.assigneeName
+        : (existing?.assignee_name ?? null);
+  const proposedAssigneeName = input.assigneeEntityId
+    ? null
+    : existingHasResolvedAssignee
+      ? null
+      : hasAssigneeSignal
+        ? input.proposedAssigneeName
+        : (existing?.proposed_assignee_name ?? null);
   const values = {
     parent_entity_id: input.parentEntityId,
     parent_source_ref: null,
@@ -588,9 +605,9 @@ async function upsertBriefTask(
     status,
     status_raw: statusRaw,
     status_authority: statusAuthority,
-    assignee_entity_id: input.assigneeEntityId,
-    assignee_name: input.assigneeName,
-    proposed_assignee_name: null,
+    assignee_entity_id: assigneeEntityId,
+    assignee_name: assigneeName,
+    proposed_assignee_name: proposedAssigneeName,
     priority: input.todo.priority,
     due_at: null,
     provenance: "brief",
@@ -667,6 +684,22 @@ async function upsertSummaryTask(
   const statusRaw = existing?.status_raw ?? input.item.label;
   const statusAuthority = existing?.status_authority ?? "local";
   const hasAssigneeSignal = Boolean(input.assigneeEntityId || input.assigneeName || input.proposedAssigneeName);
+  const existingHasResolvedAssignee = Boolean(existing?.assignee_entity_id);
+  const assigneeEntityId = input.assigneeEntityId ?? existing?.assignee_entity_id ?? null;
+  const assigneeName = input.assigneeEntityId
+    ? input.assigneeName
+    : existingHasResolvedAssignee
+      ? existing?.assignee_name
+      : hasAssigneeSignal
+        ? input.assigneeName
+        : (existing?.assignee_name ?? null);
+  const proposedAssigneeName = input.assigneeEntityId
+    ? null
+    : existingHasResolvedAssignee
+      ? null
+      : hasAssigneeSignal
+        ? input.proposedAssigneeName
+        : (existing?.proposed_assignee_name ?? null);
   const values = {
     parent_entity_id: input.parentEntityId,
     parent_source_ref: input.parentSourceRef,
@@ -678,9 +711,9 @@ async function upsertSummaryTask(
     status,
     status_raw: statusRaw,
     status_authority: statusAuthority,
-    assignee_entity_id: hasAssigneeSignal ? input.assigneeEntityId : (existing?.assignee_entity_id ?? null),
-    assignee_name: hasAssigneeSignal ? input.assigneeName : (existing?.assignee_name ?? null),
-    proposed_assignee_name: hasAssigneeSignal ? input.proposedAssigneeName : (existing?.proposed_assignee_name ?? null),
+    assignee_entity_id: assigneeEntityId,
+    assignee_name: assigneeName,
+    proposed_assignee_name: proposedAssigneeName,
     priority: input.item.priority,
     due_at: null,
     provenance: "summary",
@@ -866,6 +899,11 @@ async function resolveSummaryTaskAssignee(db: Kysely<DB>, item: AgentOutputItemI
   const proposedName = assigneeName ?? normalizeAssigneeEmail(assigneeEmail);
   const eligibilityHints = { assigneeName, assigneeSlackUserId, assigneeWhatsappNumber };
 
+  const providerPerson = await findLivePersonByProviderIdForTask(db, assigneeSlackUserId, assigneeWhatsappNumber);
+  if (providerPerson) {
+    return { entityId: providerPerson.id, name: assigneeName ?? providerPerson.name, proposedName: null };
+  }
+
   if (assigneeEntityId) {
     const row = await db
       .selectFrom("entities")
@@ -878,12 +916,15 @@ async function resolveSummaryTaskAssignee(db: Kysely<DB>, item: AgentOutputItemI
     if (row && (await isEligibleTaskAssignee(db, row, eligibilityHints))) {
       return { entityId: row.id, name: assigneeName ?? row.name, proposedName: null };
     }
-    if (row) return { entityId: null, name: null, proposedName: proposedName ?? row.name };
+    if (row) return { entityId: row.id, name: assigneeName ?? row.name, proposedName: null };
   }
 
   if (assigneeEmail) {
     const matches = await findLivePeopleByEmailForTask(db, assigneeEmail);
     if (matches.length === 1 && (await isEligibleTaskAssignee(db, matches[0], eligibilityHints))) {
+      return { entityId: matches[0].id, name: assigneeName ?? matches[0].name, proposedName: null };
+    }
+    if (matches.length === 1) {
       return { entityId: matches[0].id, name: assigneeName ?? matches[0].name, proposedName: null };
     }
     return { entityId: null, name: null, proposedName };
@@ -1004,19 +1045,72 @@ async function findEligibleUserIdsByPersonEmails(db: Kysely<DB>, person: TaskPer
   return [...new Set([...userRows.rows, ...providerRows.rows].map((row) => row.id))];
 }
 
-async function findEligibleUserIdsByProviderIds(
+async function findLivePersonByProviderIdForTask(
   db: Kysely<DB>,
   slackUserId: string | null,
   whatsappNumber: string | null,
-): Promise<string[]> {
-  const rows: Array<{ id: string }> = [];
+): Promise<TaskPersonCandidate | null> {
+  const users = await findInternalUsersByProviderIds(db, slackUserId, whatsappNumber);
+  const providerEmails = await findProviderEmailsByUserIds(
+    db,
+    users.map((user) => user.id),
+  );
+  const emails = [
+    ...new Set([
+      ...users.flatMap((user) => {
+        const email = normalizeAssigneeEmail(user.email);
+        return user.email_verified_at && email ? [email] : [];
+      }),
+      ...providerEmails.flatMap((providerEmail) => {
+        const email = normalizeAssigneeEmail(providerEmail);
+        return email ? [email] : [];
+      }),
+    ]),
+  ];
+  if (emails.length === 0) return null;
+  const people = dedupePeopleForTask(
+    (await Promise.all(emails.map((email) => findLivePeopleByEmailForTask(db, email)))).flat(),
+  );
+  return people.length === 1 ? people[0] : null;
+}
+
+async function findProviderEmailsByUserIds(db: Kysely<DB>, userIds: string[]): Promise<string[]> {
+  const ids = [...new Set(userIds)];
+  if (ids.length === 0) return [];
+  const rows = await db
+    .selectFrom("user_provider_identities")
+    .select("provider_email")
+    .where("user_id", "in", ids)
+    .where("provider_email", "is not", null)
+    .execute();
+  return rows.flatMap((row) => {
+    const email = normalizeAssigneeEmail(row.provider_email);
+    return email ? [email] : [];
+  });
+}
+
+async function findInternalUsersByProviderIds(
+  db: Kysely<DB>,
+  slackUserId: string | null,
+  whatsappNumber: string | null,
+): Promise<Array<{ id: string; email: string | null; email_verified_at: string | null }>> {
+  const rows: Array<{ id: string; email: string | null; email_verified_at: string | null }> = [];
   if (slackUserId) {
     rows.push(
       ...(await db
         .selectFrom("users")
-        .select("id")
+        .select(["id", "email", "email_verified_at"])
         .where("type", "!=", "external")
         .where("slack_user_id", "=", slackUserId)
+        .execute()),
+    );
+    rows.push(
+      ...(await db
+        .selectFrom("user_provider_identities")
+        .innerJoin("users", "users.id", "user_provider_identities.user_id")
+        .select(["users.id", "users.email", "users.email_verified_at"])
+        .where("users.type", "!=", "external")
+        .where("user_provider_identities.provider_user_id", "=", slackUserId)
         .execute()),
     );
   }
@@ -1024,13 +1118,21 @@ async function findEligibleUserIdsByProviderIds(
     rows.push(
       ...(await db
         .selectFrom("users")
-        .select("id")
+        .select(["id", "email", "email_verified_at"])
         .where("type", "!=", "external")
         .where("whatsapp_number", "=", whatsappNumber)
         .execute()),
     );
   }
-  return [...new Set(rows.map((row) => row.id))];
+  return [...new Map(rows.map((row) => [row.id, row])).values()];
+}
+
+async function findEligibleUserIdsByProviderIds(
+  db: Kysely<DB>,
+  slackUserId: string | null,
+  whatsappNumber: string | null,
+): Promise<string[]> {
+  return (await findInternalUsersByProviderIds(db, slackUserId, whatsappNumber)).map((row) => row.id);
 }
 
 async function listLivePeopleForTask(db: Kysely<DB>): Promise<TaskPersonCandidate[]> {
