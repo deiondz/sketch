@@ -178,6 +178,12 @@ describe("buildSystemContext", () => {
       expect(result).toContain("Sketch will automatically deliver your returned text");
       expect(result).toContain("do not try to find or use a chat-sending tool");
     });
+
+    it("tells reminder automations to use durable follow-up state before chat history", () => {
+      const result = buildSystemContext({ platform: "slack" });
+      expect(result).toContain("must call ListFollowups first");
+      expect(result).toContain("durable follow-up state is authoritative");
+    });
   });
 
   describe("file attachments section", () => {
@@ -349,6 +355,12 @@ describe("buildSystemContext", () => {
       const result = buildSystemContext({ platform: "web" });
       expect(result).not.toContain("<url|text>");
       expect(result).not.toContain("write URLs inline");
+    });
+
+    it("uses plain-language automation link guidance", () => {
+      const result = buildSystemContext({ platform: "web" });
+      expect(result).toContain("automation link");
+      expect(result).not.toContain("builder URL");
     });
 
     it("can mention delivery context without overriding web reply formatting", () => {
