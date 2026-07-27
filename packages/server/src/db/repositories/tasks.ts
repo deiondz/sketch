@@ -743,22 +743,36 @@ async function upsertSummaryTask(
   const statusRaw = existing?.status_raw ?? input.item.label;
   const statusAuthority = existing?.status_authority ?? "local";
   const hasAssigneeSignal = Boolean(input.assigneeEntityId || input.assigneeName || input.proposedAssigneeName);
+  const protections = existing
+    ? new Set(
+        (
+          await db
+            .selectFrom("task_field_protections")
+            .select("field")
+            .where("task_id", "=", existing.id)
+            .where("field", "in", ["title", "priority", "due_at"])
+            .execute()
+        ).map((row) => row.field),
+      )
+    : new Set<string>();
   const values = {
     parent_entity_id: input.parentEntityId,
     parent_source_ref: input.parentSourceRef,
     parent_name: input.parentName,
     source: "summary",
     external_ref: null,
-    title: input.item.title,
-    normalized_title: input.normalizedTitle,
+    title: protections.has("title") ? (existing?.title ?? input.item.title) : input.item.title,
+    normalized_title: protections.has("title")
+      ? (existing?.normalized_title ?? input.normalizedTitle)
+      : input.normalizedTitle,
     status,
     status_raw: statusRaw,
     status_authority: statusAuthority,
     assignee_entity_id: hasAssigneeSignal ? input.assigneeEntityId : (existing?.assignee_entity_id ?? null),
     assignee_name: hasAssigneeSignal ? input.assigneeName : (existing?.assignee_name ?? null),
     proposed_assignee_name: hasAssigneeSignal ? input.proposedAssigneeName : (existing?.proposed_assignee_name ?? null),
-    priority: input.item.priority,
-    due_at: input.dueAt ?? existing?.due_at ?? null,
+    priority: protections.has("priority") ? (existing?.priority ?? null) : input.item.priority,
+    due_at: protections.has("due_at") ? (existing?.due_at ?? null) : (input.dueAt ?? existing?.due_at ?? null),
     provenance: "summary",
     source_task_id: sourceTaskId,
     created_by_user_id: input.userId,
@@ -775,7 +789,23 @@ async function upsertSummaryTask(
   };
 
   if (existing) {
-    await db.updateTable("tasks").set(values).where("id", "=", existing.id).execute();
+    const meaningfulChange =
+      values.title !== existing.title ||
+      values.priority !== existing.priority ||
+      values.due_at !== existing.due_at ||
+      values.parent_entity_id !== existing.parent_entity_id ||
+      values.assignee_entity_id !== existing.assignee_entity_id ||
+      values.assignee_name !== existing.assignee_name ||
+      values.proposed_assignee_name !== existing.proposed_assignee_name;
+    await db
+      .updateTable("tasks")
+      .set({
+        ...values,
+        ...(meaningfulChange ? { revision: sql<number>`revision + 1` } : {}),
+      })
+      .where("id", "=", existing.id)
+      .where("revision", "=", existing.revision)
+      .execute();
     return { taskId: existing.id, created: false };
   }
 

@@ -962,14 +962,24 @@ async function applyTaskChange(
   }
   if (change.kind === "changed") {
     const metadata = change.metadata;
+    const protections = new Set(
+      (
+        await db
+          .selectFrom("task_field_protections")
+          .select("field")
+          .where("task_id", "=", task.id)
+          .where("field", "in", ["title", "priority", "due_at"])
+          .execute()
+      ).map((row) => row.field),
+    );
     const dueAt =
       Object.hasOwn(metadata, "dueAt") && metadata.dueAt
         ? await sourceSupportedDueDate(db, evidence.messageIds, metadata.dueAt)
         : null;
     const next = {
-      title: metadata.title?.trim() || task.title,
-      priority: metadata.priority ?? task.priority,
-      dueAt: dueAt ?? task.due_at,
+      title: protections.has("title") ? task.title : metadata.title?.trim() || task.title,
+      priority: protections.has("priority") ? task.priority : (metadata.priority ?? task.priority),
+      dueAt: protections.has("due_at") ? task.due_at : (dueAt ?? task.due_at),
       parentEntityId: metadata.parentEntityId ?? task.parent_entity_id,
       assigneeEntityId: metadata.assigneeEntityId ?? task.assignee_entity_id,
       assigneeName: metadata.assigneeName ?? task.assignee_name,
@@ -987,6 +997,7 @@ async function applyTaskChange(
         assignee_entity_id: next.assigneeEntityId,
         assignee_name: next.assigneeName,
         proposed_assignee_name: next.proposedAssigneeName,
+        ...(Object.keys(changes).length > 0 ? { revision: sql<number>`revision + 1` } : {}),
         updated_at: input.now,
       })
       .where("id", "=", task.id)
@@ -994,6 +1005,7 @@ async function applyTaskChange(
       .where("status", "in", ["open", "in_progress"])
       .where("status_authority", "=", "local")
       .where("provenance", "=", "summary")
+      .where("revision", "=", task.revision)
       .where((eb) =>
         eb.or([
           eb("created_by_user_id", "=", input.userId),
