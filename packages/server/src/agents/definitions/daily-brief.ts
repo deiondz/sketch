@@ -924,10 +924,7 @@ function reconcileTaskAttentionItems(
       const { taskId: _ignored, ...safePayload } = payload;
       return [{ ...item, structuredPayload: safePayload }];
     }
-    if (
-      attention.attentionReasons.includes("pending_completion_review") ||
-      attention.attentionReasons.includes("pending_change_review")
-    ) {
+    if (attention.attentionReasons.includes("pending_completion_review")) {
       return [];
     }
     const entityIds = [...item.knowledgeRefs.entityIds, attention.parentEntityId, attention.assigneeEntityId].filter(

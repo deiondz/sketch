@@ -1041,7 +1041,7 @@ describe("dailyBriefDefinition.reconcileItems", () => {
     expect(result).toEqual(items);
   });
 
-  it("restores canonical Task Attention identity and drops pending-review or quiet task todos", async () => {
+  it("restores canonical Task Attention identity, retains change reviews, and drops completion-review or quiet todos", async () => {
     const todo = (title: string, taskId?: string): AgentOutputItemInput => ({
       sectionKey: "todos",
       title,
@@ -1057,13 +1057,19 @@ describe("dailyBriefDefinition.reconcileItems", () => {
         db,
         items: [
           todo("Active attention task", "task-active"),
-          todo("Pending review task", "task-pending"),
+          todo("Pending completion review task", "task-pending"),
+          todo("Pending change review task", "task-change"),
           todo("Quiet memory task", "task-quiet"),
           todo("Genuinely new work"),
         ],
         runtimeContext: {
           sections: ["todos"],
-          openDurableTasks: [{ id: "task-active" }, { id: "task-pending" }, { id: "task-quiet" }],
+          openDurableTasks: [
+            { id: "task-active" },
+            { id: "task-pending" },
+            { id: "task-change" },
+            { id: "task-quiet" },
+          ],
           taskAttention: {
             items: [
               {
@@ -1083,12 +1089,25 @@ describe("dailyBriefDefinition.reconcileItems", () => {
                 sourceAnchorKey: "whatsapp:43:root",
                 attentionReasons: ["pending_completion_review"],
               },
+              {
+                taskId: "task-change",
+                parentEntityId: null,
+                assigneeEntityId: null,
+                sourcePlatform: "slack",
+                sourceAnchorKey: "slack:44:root",
+                attentionReasons: ["pending_change_review"],
+                changedFields: ["title"],
+              },
             ],
           },
         },
       })) ?? [];
 
-    expect(result.map((item) => item.title)).toEqual(["Active attention task", "Genuinely new work"]);
+    expect(result.map((item) => item.title)).toEqual([
+      "Active attention task",
+      "Pending change review task",
+      "Genuinely new work",
+    ]);
     expect(result[0]).toMatchObject({
       canonicalTaskId: "task-active",
       structuredPayload: {
@@ -1099,6 +1118,14 @@ describe("dailyBriefDefinition.reconcileItems", () => {
         sourceAnchorKey: "slack:42:root",
         attentionReasons: ["meaningfully_changed"],
         changedFields: ["priority", "status"],
+      },
+    });
+    expect(result[1]).toMatchObject({
+      canonicalTaskId: "task-change",
+      structuredPayload: {
+        taskId: "task-change",
+        attentionReasons: ["pending_change_review"],
+        changedFields: ["title"],
       },
     });
   });

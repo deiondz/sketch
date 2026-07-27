@@ -212,7 +212,8 @@ export async function mutateHumanTaskInTransaction(
       )
       .execute();
   }
-  if (input.changes.status === "done" || input.changes.status === "dropped") {
+  const proposalBaseChanged = protectedFields.some((field) => field !== "status");
+  if (proposalBaseChanged || input.changes.status === "done" || input.changes.status === "dropped") {
     await supersedePendingTaskChangeProposal(trx, existing.id, now);
   }
 
@@ -282,6 +283,7 @@ export async function mutateAgentTaskInTransaction(
     if (proposed === current) continue;
     const protectedField =
       field === "title" || field === "priority" || field === "dueAt" ? logicalFieldToProtectedField(field) : null;
+    if (current !== input.observedValues[field]) return { status: "conflict", task: existing };
     if (protectedField && protections.has(protectedField)) {
       blocked.push({
         field: protectedField as "title" | "priority" | "due_at",
@@ -291,7 +293,6 @@ export async function mutateAgentTaskInTransaction(
       });
       continue;
     }
-    if (current !== input.observedValues[field]) return { status: "conflict", task: existing };
     Object.assign(direct, { [field]: proposed });
   }
   if (Object.keys(direct).length === 0 && blocked.length === 0) {

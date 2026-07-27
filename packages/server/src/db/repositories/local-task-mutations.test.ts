@@ -155,6 +155,96 @@ describe("createLocalTaskMutationPolicy sqlite", () => {
     ]);
   });
 
+  it("rejects stale protected-field observations before creating a proposal", async () => {
+    const policy = createLocalTaskMutationPolicy(db);
+    await policy.mutateHumanTask({
+      taskId: "task-1",
+      userId: "owner",
+      changes: { title: "Human title" },
+      surface: "web",
+      mutationId: "protect-title",
+    });
+
+    const result = await policy.mutateAgentTask({
+      taskId: "task-1",
+      userId: "owner",
+      observedRevision: 0,
+      observedValues: {
+        title: "Original",
+        priority: null,
+        dueAt: null,
+        parentEntityId: null,
+        assigneeEntityId: null,
+        assigneeName: null,
+        proposedAssigneeName: null,
+      },
+      changes: { title: "Stale agent title" },
+      actorKey: "conversation_summary",
+      surface: "summarizer",
+      originAgentOutputId: null,
+      sourceOccurredAt: "2026-07-27T02:00:00.000Z",
+      mutationId: "stale-agent-title",
+      rationale: { title: "The old source used different wording." },
+      evidence: [{ kind: "conversation_message", refId: "101" }],
+      now: "2026-07-27T03:00:00.000Z",
+    });
+    const proposals = await db.selectFrom("task_change_proposals").select("id").execute();
+
+    expect(result).toMatchObject({ status: "conflict", task: { title: "Human title", revision: 1 } });
+    expect(proposals).toEqual([]);
+  });
+
+  it("supersedes a pending proposal when a human changes one of its base fields", async () => {
+    const policy = createLocalTaskMutationPolicy(db);
+    await policy.mutateHumanTask({
+      taskId: "task-1",
+      userId: "owner",
+      changes: { title: "Human title" },
+      surface: "web",
+      mutationId: "protect-title",
+    });
+    await policy.mutateAgentTask({
+      taskId: "task-1",
+      userId: "owner",
+      observedRevision: 1,
+      observedValues: {
+        title: "Human title",
+        priority: null,
+        dueAt: null,
+        parentEntityId: null,
+        assigneeEntityId: null,
+        assigneeName: null,
+        proposedAssigneeName: null,
+      },
+      changes: { title: "Agent title" },
+      actorKey: "conversation_summary",
+      surface: "summarizer",
+      originAgentOutputId: null,
+      sourceOccurredAt: "2026-07-27T02:00:00.000Z",
+      mutationId: "agent-title",
+      rationale: { title: "The source uses new wording." },
+      evidence: [{ kind: "conversation_message", refId: "101" }],
+      now: "2026-07-27T03:00:00.000Z",
+    });
+
+    await policy.mutateHumanTask({
+      taskId: "task-1",
+      userId: "owner",
+      expectedRevision: 1,
+      changes: { title: "Newest human title" },
+      surface: "web",
+      mutationId: "newer-human-title",
+      now: "2026-07-27T04:00:00.000Z",
+    });
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .select("state")
+      .where("task_id", "=", "task-1")
+      .executeTakeFirstOrThrow();
+
+    expect(proposal.state).toBe("superseded");
+  });
+
   it("supersedes a pending metadata proposal when a human makes the task terminal", async () => {
     const policy = createLocalTaskMutationPolicy(db);
     await policy.mutateHumanTask({
