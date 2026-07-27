@@ -218,6 +218,29 @@ describe("hydrateDailyBriefTaskState", () => {
     ]);
   });
 
+  it("marks proposal context partial and exposes no controls when proposal loading fails", async () => {
+    const loadPendingProposals = vi.fn(async () => {
+      throw new Error("proposal loader unavailable");
+    });
+    const result = await hydrateDailyBriefTaskState({
+      output: output({ todos: [item("canonical", "todos", { taskId: "task-1" })] }),
+      userId: "user-1",
+      access: ACCESS,
+      loadVisibleTasks: vi.fn(async () => [task()]),
+      loadPendingProposals,
+      logger: createTestLogger(),
+    });
+
+    expect(loadPendingProposals).toHaveBeenCalledOnce();
+    expect(result.sections.todos[0]).toMatchObject({
+      task: {
+        id: "task-1",
+        pendingProposal: null,
+        proposalContextPartial: true,
+      },
+    });
+  });
+
   it("rejects legacy fallback when the authenticated reader does not own the brief", async () => {
     const loadVisibleTasks = vi.fn(async () => [task({ id: "legacy-task" })]);
     const result = await hydrateDailyBriefTaskState({
@@ -402,6 +425,35 @@ describe("Daily Brief task hydration routes", () => {
           updated_at: "2026-07-17T08:00:00.000Z",
         })
         .execute();
+      await db
+        .insertInto("task_change_proposals")
+        .values({
+          id: "proposal-1",
+          task_id: created.taskId,
+          state: "pending",
+          logical_fingerprint: "proposal-1",
+          dedupe_key: "proposal-1",
+          supersedes_proposal_id: null,
+          reviewed_at: null,
+          reviewed_by_user_id: null,
+          review_surface: null,
+          created_at: "2026-07-17T08:00:00.000Z",
+          updated_at: "2026-07-17T08:00:00.000Z",
+        })
+        .execute();
+      await db
+        .insertInto("task_change_proposal_fields")
+        .values({
+          proposal_id: "proposal-1",
+          field: "title",
+          observed_revision: 0,
+          base_value_json: JSON.stringify("Current task title"),
+          proposed_value_json: JSON.stringify("Proposed task title"),
+          rationale: "New source wording.",
+          source_occurred_at: "2026-07-17T08:00:00.000Z",
+          origin_agent_output_id: null,
+        })
+        .execute();
       const acceptedTask = await createTaskRepository(db).upsertTask({
         parentEntityId: null,
         parentSourceRef: null,
@@ -507,7 +559,27 @@ describe("Daily Brief task hydration routes", () => {
       await expect(latest.json()).resolves.toMatchObject({
         brief: {
           sections: {
-            todos: [{ taskId: created.taskId, task: { status: "open" } }],
+            todos: [
+              {
+                taskId: created.taskId,
+                task: {
+                  status: "open",
+                  pendingProposal: {
+                    id: "proposal-1",
+                    state: "pending",
+                    changes: {
+                      title: {
+                        before: "Current task title",
+                        proposed: "Proposed task title",
+                        rationale: "New source wording.",
+                      },
+                    },
+                    canReview: true,
+                  },
+                  proposalContextPartial: false,
+                },
+              },
+            ],
             looks_resolved: [
               {
                 review: {
@@ -568,7 +640,12 @@ describe("Daily Brief task hydration routes", () => {
               {
                 title: "Snapshot route-item",
                 taskId: created.taskId,
-                task: { title: "Current task title", status: "done", completedAt: "2026-07-17T10:00:00.000Z" },
+                task: {
+                  title: "Current task title",
+                  status: "done",
+                  completedAt: "2026-07-17T10:00:00.000Z",
+                  pendingProposal: { id: "proposal-1", state: "pending", canReview: false },
+                },
               },
             ],
             looks_resolved: [

@@ -178,6 +178,10 @@ async function upsertTaskEvidence(
   taskId: string,
   evidence: { fileIds: string[]; entityIds: string[]; factIds: string[] },
 ): Promise<void> {
+  if (!deps.db.isTransaction) {
+    await deps.db.transaction().execute((trx) => upsertTaskEvidence({ ...deps, db: trx }, taskId, evidence));
+    return;
+  }
   const edges = [
     ...evidence.fileIds.map((refId) => ({ kind: "file", refId })),
     ...evidence.entityIds.map((refId) => ({ kind: "entity", refId })),

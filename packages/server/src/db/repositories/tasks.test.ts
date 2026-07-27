@@ -2,7 +2,8 @@ import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTestDb } from "../../test-utils";
 import type { DB } from "../schema";
-import { createTaskRepository } from "./tasks";
+import { createLocalTaskMutationPolicy } from "./local-task-mutations";
+import { createTaskRepository, upsertLlmTask } from "./tasks";
 
 describe("createTaskRepository sqlite", () => {
   let db: Kysely<DB>;
@@ -54,6 +55,57 @@ describe("createTaskRepository sqlite", () => {
     expect(second.created).toBe(false);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ id: first.taskId, title: "Renamed title", status: "done", valid_to: null });
+  });
+
+  it("cannot overwrite a local task by claiming structural provenance", async () => {
+    await db
+      .insertInto("tasks")
+      .values({
+        id: "protected-local-task",
+        parent_entity_id: null,
+        parent_source_ref: null,
+        parent_name: null,
+        source: "summary",
+        external_ref: null,
+        title: "Human title",
+        normalized_title: "human title",
+        status: "open",
+        status_raw: "action_item",
+        status_authority: "local",
+        assignee_entity_id: null,
+        priority: "medium",
+        due_at: null,
+        provenance: "summary",
+        source_task_id: "protected-source-key",
+        status_changed_at: null,
+        completed_at: null,
+        valid_from: null,
+        valid_to: null,
+        created_by_user_id: null,
+      })
+      .execute();
+
+    await expect(
+      createTaskRepository(db).upsertTask({
+        parentEntityId: null,
+        parentSourceRef: null,
+        parentName: null,
+        source: "summary",
+        externalRef: null,
+        title: "Overwritten title",
+        status: "open",
+        statusRaw: "open",
+        statusAuthority: "external",
+        assigneeEntityId: null,
+        priority: null,
+        dueAt: null,
+        provenance: "structural",
+        sourceTaskId: "protected-source-key",
+      }),
+    ).rejects.toThrow("Generic task upsert cannot update summary tasks.");
+    await expect(
+      db.selectFrom("tasks").select("title").where("id", "=", "protected-local-task").executeTakeFirstOrThrow(),
+    ).resolves.toEqual({ title: "Human title" });
   });
 
   it("promotes brief tasks with stable owner identity, read isolation, and a fileId gate", async () => {
@@ -250,6 +302,266 @@ describe("createTaskRepository sqlite", () => {
     expect(rows).toHaveLength(3);
   });
 
+  it("preserves protected Brief metadata and proposes the recurring agent wording", async () => {
+    await seedUser(db, "brief-u1", "u1@example.com", { emailVerified: true });
+    await seedPerson(db, "person-u1", "Brief Owner One", ["u1@example.com"]);
+    await seedProject(db, "project-x", "Project X");
+    await seedIndexedFile(db, "brief-file-1");
+    const repo = createTaskRepository(db);
+    const refs = { entityIds: ["project-x"], fileIds: ["brief-file-1"] };
+    const first = await repo.promoteBriefTask({
+      userId: "brief-u1",
+      todo: briefTodo({ priority: "medium", structuredPayload: { assigneeName: "Brief Owner One" } }),
+      knowledgeRefs: refs,
+    });
+    const taskId = first.status === "upserted" ? first.taskId : "";
+    await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId,
+      userId: "brief-u1",
+      expectedRevision: 0,
+      changes: { title: "Human launch wording" },
+      surface: "web",
+      mutationId: "brief-human-title",
+    });
+
+    await repo.promoteBriefTask({
+      userId: "brief-u1",
+      todo: briefTodo({ priority: "high", structuredPayload: { assigneeName: "Brief Owner One" } }),
+      knowledgeRefs: refs,
+    });
+    const task = await db
+      .selectFrom("tasks")
+      .select(["title", "priority", "revision"])
+      .where("id", "=", taskId)
+      .executeTakeFirstOrThrow();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .innerJoin("task_change_proposal_fields", "task_change_proposal_fields.proposal_id", "task_change_proposals.id")
+      .select(["task_change_proposals.state", "task_change_proposal_fields.field"])
+      .where("task_change_proposals.task_id", "=", taskId)
+      .execute();
+
+    expect(task).toEqual({ title: "Human launch wording", priority: "high", revision: 2 });
+    expect(proposal).toEqual([{ state: "pending", field: "title" }]);
+  });
+
+  it("uses canonical task identity after a human rename even when later agent wording differs", async () => {
+    await seedUser(db, "brief-u1", "u1@example.com", { emailVerified: true });
+    await seedPerson(db, "person-u1", "Brief Owner One", ["u1@example.com"]);
+    await seedProject(db, "project-x", "Project X");
+    await seedIndexedFile(db, "brief-file-1");
+    const repo = createTaskRepository(db);
+    const refs = { entityIds: ["project-x"], fileIds: ["brief-file-1"] };
+    const first = await repo.promoteBriefTask({
+      userId: "brief-u1",
+      todo: briefTodo({ structuredPayload: { assigneeName: "Brief Owner One" } }),
+      knowledgeRefs: refs,
+    });
+    const taskId = first.status === "upserted" ? first.taskId : "";
+    await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId,
+      userId: "brief-u1",
+      expectedRevision: 0,
+      changes: { title: "Human canonical wording" },
+      surface: "web",
+      mutationId: "canonical-human-title",
+    });
+
+    const recurrence = await repo.promoteBriefTask({
+      userId: "brief-u1",
+      todo: briefTodo({
+        title: "Completely different agent wording",
+        structuredPayload: { assigneeName: "Brief Owner One", taskId },
+      }),
+      knowledgeRefs: refs,
+    });
+    const rows = await db.selectFrom("tasks").select(["id", "title"]).where("source", "=", "brief").execute();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .innerJoin("task_change_proposal_fields", "task_change_proposal_fields.proposal_id", "task_change_proposals.id")
+      .select(["task_change_proposals.task_id", "task_change_proposal_fields.proposed_value_json"])
+      .where("task_change_proposals.state", "=", "pending")
+      .executeTakeFirstOrThrow();
+
+    expect(recurrence).toMatchObject({ status: "collated", taskId });
+    expect(rows).toEqual([{ id: taskId, title: "Human canonical wording" }]);
+    expect(proposal).toEqual({
+      task_id: taskId,
+      proposed_value_json: JSON.stringify("Completely different agent wording"),
+    });
+  });
+
+  it("uses canonical task identity for a resolved assignee after a human rename", async () => {
+    await seedUser(db, "task-owner", "owner@example.com", { emailVerified: true });
+    await seedUser(db, "task-assignee", "assignee@example.com", { emailVerified: true });
+    await seedPerson(db, "person-assignee", "Task Assignee", ["assignee@example.com"]);
+    await db
+      .insertInto("entity_contact_points")
+      .values({
+        id: "assignee-email",
+        entity_id: "person-assignee",
+        kind: "email",
+        value: "assignee@example.com",
+        source: "test",
+      })
+      .execute();
+    await seedProject(db, "project-x", "Project X");
+    await seedIndexedFile(db, "brief-file-1");
+    const repo = createTaskRepository(db);
+    const seeded = await repo.upsertTask({
+      parentEntityId: "project-x",
+      parentSourceRef: null,
+      parentName: null,
+      source: "summary",
+      externalRef: null,
+      title: "Original owner wording",
+      status: "open",
+      statusRaw: "action_item",
+      statusAuthority: "local",
+      assigneeEntityId: "person-assignee",
+      assigneeName: "Task Assignee",
+      priority: "medium",
+      dueAt: null,
+      provenance: "summary",
+      sourceTaskId: "assignee-canonical-source",
+      createdByUserId: "task-owner",
+    });
+    await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId: seeded.taskId,
+      userId: "task-assignee",
+      assigneeEntityIds: ["person-assignee"],
+      expectedRevision: 0,
+      changes: { title: "Assignee human wording" },
+      surface: "web",
+      mutationId: "assignee-human-title",
+    });
+
+    const brief = await repo.promoteBriefTask({
+      userId: "task-assignee",
+      todo: briefTodo({
+        title: "Later agent wording",
+        structuredPayload: { assigneeName: "Task Assignee", taskId: seeded.taskId },
+      }),
+      knowledgeRefs: { entityIds: ["project-x"], fileIds: ["brief-file-1"] },
+    });
+    const task = await db
+      .selectFrom("tasks")
+      .select(["title", "revision"])
+      .where("id", "=", seeded.taskId)
+      .executeTakeFirstOrThrow();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .select(["task_id", "state"])
+      .where("task_id", "=", seeded.taskId)
+      .executeTakeFirstOrThrow();
+
+    expect(brief).toMatchObject({ status: "collated", taskId: seeded.taskId });
+    expect(task).toEqual({ title: "Assignee human wording", revision: 2 });
+    expect(proposal).toEqual({ task_id: seeded.taskId, state: "pending" });
+  });
+
+  it("does not authorize a canonical task through a model-proposed assignee", async () => {
+    await seedUser(db, "victim-owner", "victim-owner@example.com", { emailVerified: true });
+    await seedUser(db, "attacker-user", "attacker@example.com", { emailVerified: true });
+    await seedPerson(db, "person-victim", "Victim Assignee", ["victim-owner@example.com"]);
+    await seedPerson(db, "person-attacker", "Attacker User", ["attacker@example.com"]);
+    await seedProject(db, "project-x", "Project X");
+    await seedIndexedFile(db, "brief-file-1");
+    const repo = createTaskRepository(db);
+    const victim = await repo.upsertTask({
+      parentEntityId: "project-x",
+      parentSourceRef: null,
+      parentName: null,
+      source: "summary",
+      externalRef: null,
+      title: "Victim task",
+      status: "open",
+      statusRaw: "action_item",
+      statusAuthority: "local",
+      assigneeEntityId: "person-victim",
+      assigneeName: "Victim Assignee",
+      priority: "medium",
+      dueAt: null,
+      provenance: "summary",
+      sourceTaskId: "victim-canonical-source",
+      createdByUserId: "victim-owner",
+    });
+
+    const result = await repo.promoteBriefTask({
+      userId: "attacker-user",
+      todo: briefTodo({
+        title: "Overwrite victim task",
+        structuredPayload: { assigneeName: "Victim Assignee", taskId: victim.taskId },
+      }),
+      knowledgeRefs: { entityIds: ["project-x"], fileIds: ["brief-file-1"] },
+    });
+    const victimTask = await db
+      .selectFrom("tasks")
+      .select(["title", "revision"])
+      .where("id", "=", victim.taskId)
+      .executeTakeFirstOrThrow();
+    const victimProposals = await db
+      .selectFrom("task_change_proposals")
+      .select("id")
+      .where("task_id", "=", victim.taskId)
+      .execute();
+
+    expect(result).toMatchObject({ status: "upserted", created: true });
+    expect(victimTask).toEqual({ title: "Victim task", revision: 0 });
+    expect(victimProposals).toEqual([]);
+  });
+
+  it("routes Brief changes through policy when collating into a protected Summary task", async () => {
+    await seedUser(db, "summary-u1", "summary@example.com", { emailVerified: true });
+    await seedPerson(db, "person-summary", "Summary Owner", ["summary@example.com"]);
+    await seedProject(db, "project-x", "Project X");
+    await seedIndexedFile(db, "brief-file-1");
+    const repo = createTaskRepository(db);
+    const summary = await repo.promoteSummaryTask({
+      userId: "summary-u1",
+      item: summaryAction({
+        title: "Ship Slack capture",
+        priority: "medium",
+        structuredPayload: { assigneeName: "Summary Owner", parentEntityId: "project-x" },
+        knowledgeRefs: { entityIds: ["project-x"], fileIds: [] },
+      }),
+    });
+    const taskId = summary.status === "upserted" ? summary.taskId : "";
+    await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId,
+      userId: "summary-u1",
+      expectedRevision: 0,
+      changes: { priority: "low" },
+      surface: "web",
+      mutationId: "summary-human-priority",
+    });
+
+    const brief = await repo.promoteBriefTask({
+      userId: "summary-u1",
+      todo: briefTodo({
+        title: "Ship Slack capture",
+        priority: "high",
+        structuredPayload: { assigneeName: "Summary Owner" },
+      }),
+      knowledgeRefs: { entityIds: ["project-x"], fileIds: ["brief-file-1"] },
+    });
+    const task = await db
+      .selectFrom("tasks")
+      .select(["priority", "revision"])
+      .where("id", "=", taskId)
+      .executeTakeFirstOrThrow();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .innerJoin("task_change_proposal_fields", "task_change_proposal_fields.proposal_id", "task_change_proposals.id")
+      .select(["task_change_proposal_fields.field", "task_change_proposal_fields.proposed_value_json"])
+      .where("task_change_proposals.task_id", "=", taskId)
+      .executeTakeFirstOrThrow();
+
+    expect(brief).toMatchObject({ status: "collated", taskId });
+    expect(task).toEqual({ priority: "low", revision: 1 });
+    expect(proposal).toEqual({ field: "priority", proposed_value_json: JSON.stringify("high") });
+  });
+
   it("collates brief todos into structural tasks and keeps orphan expiry off brief tasks", async () => {
     await seedUser(db, "brief-u1", "u1@example.com", { emailVerified: true });
     await seedPerson(db, "person-u1", "Brief Owner One", ["u1@example.com"]);
@@ -319,9 +631,7 @@ describe("createTaskRepository sqlite", () => {
     });
     expect(evidence).toEqual([
       { task_id: structural.taskId, kind: "entity", ref_id: "project-x" },
-      { task_id: structural.taskId, kind: "fact", ref_id: "fact-1" },
       { task_id: structural.taskId, kind: "file", ref_id: "brief-file-1" },
-      { task_id: structural.taskId, kind: "mention", ref_id: "mention-1" },
     ]);
     expect(briefRow.valid_to).toBeNull();
   });
@@ -436,14 +746,53 @@ describe("createTaskRepository sqlite", () => {
       parent_entity_id: "project-x",
     });
     expect(evidence).toEqual([
-      { task_id: first.status === "upserted" ? first.taskId : "", kind: "conversation_message", ref_id: "message-1" },
-      { task_id: first.status === "upserted" ? first.taskId : "", kind: "conversation_message", ref_id: "message-2" },
       { task_id: first.status === "upserted" ? first.taskId : "", kind: "entity", ref_id: "project-x" },
     ]);
     expect(collated).toMatchObject({ status: "collated", taskId: structural.taskId });
     await expect(
       db.selectFrom("tasks").selectAll().where("title", "=", "Ship Slack capture").execute(),
     ).resolves.toHaveLength(1);
+  });
+
+  it("preserves protected Summary metadata while applying supported unprotected changes", async () => {
+    await seedUser(db, "summary-u1", "summary@example.com", { emailVerified: true });
+    await seedProject(db, "project-x", "Project X");
+    const repo = createTaskRepository(db);
+    const item = summaryAction({
+      title: "Send launch notes",
+      priority: "medium",
+      structuredPayload: { parentEntityId: "project-x" },
+      knowledgeRefs: { entityIds: ["project-x"], fileIds: [] },
+    });
+    const first = await repo.promoteSummaryTask({ userId: "summary-u1", item });
+    const taskId = first.status === "upserted" ? first.taskId : "";
+    await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId,
+      userId: "summary-u1",
+      expectedRevision: 0,
+      changes: { title: "Human summary wording" },
+      surface: "web",
+      mutationId: "summary-human-title",
+    });
+
+    await repo.promoteSummaryTask({
+      userId: "summary-u1",
+      item: { ...item, priority: "high" },
+    });
+    const task = await db
+      .selectFrom("tasks")
+      .select(["title", "priority", "revision"])
+      .where("id", "=", taskId)
+      .executeTakeFirstOrThrow();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .innerJoin("task_change_proposal_fields", "task_change_proposal_fields.proposal_id", "task_change_proposals.id")
+      .select(["task_change_proposals.state", "task_change_proposal_fields.field"])
+      .where("task_change_proposals.task_id", "=", taskId)
+      .execute();
+
+    expect(task).toEqual({ title: "Human summary wording", priority: "high", revision: 2 });
+    expect(proposal).toEqual([{ state: "pending", field: "title" }]);
   });
 
   it("keeps same-title Summarizer tasks separate across conversation source anchors", async () => {
@@ -1077,10 +1426,7 @@ describe("createTaskRepository sqlite", () => {
       parent_entity_id: "project-x",
       parent_name: "Project X",
     });
-    expect(evidence).toEqual([
-      { task_id: first.status === "upserted" ? first.taskId : "", kind: "conversation_message", ref_id: "101" },
-      { task_id: first.status === "upserted" ? first.taskId : "", kind: "conversation_message", ref_id: "102" },
-    ]);
+    expect(evidence).toEqual([]);
   });
 
   it("reanchors a source-anchored null-parent Summarizer task without duplicating it", async () => {
@@ -1618,6 +1964,46 @@ describe("createTaskRepository sqlite", () => {
       status_authority: "local",
       completed_at: expect.any(String),
     });
+  });
+
+  it("upserts dormant LLM tasks with meaningful revisions and keeps them outside human editing", async () => {
+    await seedUser(db, "llm-owner", "llm-owner@example.com");
+    const input = {
+      candidate: { title: "Prepare LLM launch", dueAt: "2026-08-10", assigneeEntityId: null, assigneeName: null },
+      ownerUserId: "llm-owner",
+      parentEntityId: null,
+      parentKey: "global",
+      evidence: { fileIds: ["llm-file"], entityIds: [], factIds: ["llm-fact"] },
+    };
+    const created = await upsertLlmTask(db, input);
+    const replay = await upsertLlmTask(db, input);
+    const changed = await upsertLlmTask(db, {
+      ...input,
+      candidate: { ...input.candidate, dueAt: "2026-08-12" },
+    });
+    const human = await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId: created.taskId,
+      userId: "llm-owner",
+      changes: { title: "Human LLM title" },
+      surface: "web",
+    });
+    const task = await db.selectFrom("tasks").selectAll().where("id", "=", created.taskId).executeTakeFirstOrThrow();
+    const evidence = await db
+      .selectFrom("task_evidence")
+      .select(["kind", "ref_id"])
+      .where("task_id", "=", created.taskId)
+      .orderBy("kind")
+      .execute();
+
+    expect(created).toMatchObject({ created: true, taskId: expect.any(String) });
+    expect(replay).toEqual({ created: false, taskId: created.taskId });
+    expect(changed).toEqual({ created: false, taskId: created.taskId });
+    expect(task).toMatchObject({ provenance: "llm", due_at: "2026-08-12", revision: 1 });
+    expect(human).toEqual({ status: "not_editable" });
+    expect(evidence).toEqual([
+      { kind: "fact", ref_id: "llm-fact" },
+      { kind: "file", ref_id: "llm-file" },
+    ]);
   });
 });
 

@@ -92,4 +92,117 @@ describe("createLocalTaskMutationPolicy sqlite", () => {
     expect(replay).toEqual({ id: first.id, created: false });
     expect(rows).toEqual([{ id: first.id }]);
   });
+
+  it("applies unprotected agent fields while proposing protected fields in one revision", async () => {
+    const policy = createLocalTaskMutationPolicy(db);
+    await policy.mutateHumanTask({
+      taskId: "task-1",
+      userId: "owner",
+      expectedRevision: 0,
+      changes: { title: "Human title" },
+      surface: "web",
+      mutationId: "human-title",
+    });
+
+    const result = await policy.mutateAgentTask({
+      taskId: "task-1",
+      userId: "owner",
+      observedRevision: 1,
+      observedValues: {
+        title: "Human title",
+        priority: null,
+        dueAt: null,
+        parentEntityId: null,
+        assigneeEntityId: null,
+        assigneeName: null,
+        proposedAssigneeName: null,
+      },
+      changes: { title: "Agent title", priority: "high" },
+      actorKey: "conversation_summary",
+      surface: "summarizer",
+      originAgentOutputId: null,
+      sourceOccurredAt: "2026-07-27T02:00:00.000Z",
+      mutationId: "agent-mixed",
+      rationale: {
+        title: "The task wording changed.",
+        priority: "The owner marked this urgent.",
+      },
+      evidence: [{ kind: "conversation_message", refId: "101" }],
+      now: "2026-07-27T03:00:00.000Z",
+    });
+    const task = await db.selectFrom("tasks").selectAll().where("id", "=", "task-1").executeTakeFirstOrThrow();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .innerJoin("task_change_proposal_fields", "task_change_proposal_fields.proposal_id", "task_change_proposals.id")
+      .select([
+        "task_change_proposals.state",
+        "task_change_proposal_fields.field",
+        "task_change_proposal_fields.base_value_json",
+        "task_change_proposal_fields.proposed_value_json",
+      ])
+      .where("task_change_proposals.task_id", "=", "task-1")
+      .execute();
+
+    expect(result).toMatchObject({ status: "applied_with_proposal", task: { revision: 2 } });
+    expect(task).toMatchObject({ title: "Human title", priority: "high", revision: 2 });
+    expect(proposal).toEqual([
+      {
+        state: "pending",
+        field: "title",
+        base_value_json: JSON.stringify("Human title"),
+        proposed_value_json: JSON.stringify("Agent title"),
+      },
+    ]);
+  });
+
+  it("supersedes a pending metadata proposal when a human makes the task terminal", async () => {
+    const policy = createLocalTaskMutationPolicy(db);
+    await policy.mutateHumanTask({
+      taskId: "task-1",
+      userId: "owner",
+      changes: { title: "Human title" },
+      surface: "web",
+      mutationId: "protect-title",
+    });
+    await policy.mutateAgentTask({
+      taskId: "task-1",
+      userId: "owner",
+      observedRevision: 1,
+      observedValues: {
+        title: "Human title",
+        priority: null,
+        dueAt: null,
+        parentEntityId: null,
+        assigneeEntityId: null,
+        assigneeName: null,
+        proposedAssigneeName: null,
+      },
+      changes: { title: "Agent title" },
+      actorKey: "conversation_summary",
+      surface: "summarizer",
+      originAgentOutputId: null,
+      sourceOccurredAt: "2026-07-27T02:00:00.000Z",
+      mutationId: "agent-title",
+      rationale: { title: "The source uses new wording." },
+      evidence: [{ kind: "conversation_message", refId: "101" }],
+      now: "2026-07-27T03:00:00.000Z",
+    });
+
+    await policy.mutateHumanTask({
+      taskId: "task-1",
+      userId: "owner",
+      expectedRevision: 1,
+      changes: { status: "done" },
+      surface: "web",
+      mutationId: "finish-task",
+      now: "2026-07-27T04:00:00.000Z",
+    });
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .select("state")
+      .where("task_id", "=", "task-1")
+      .executeTakeFirstOrThrow();
+
+    expect(proposal.state).toBe("superseded");
+  });
 });

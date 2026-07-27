@@ -1,6 +1,7 @@
 import { sql } from "kysely";
 import type { Kysely, Selectable } from "kysely";
 import { fileAccessFilterSql } from "../connectors/search";
+import { reconcileNonActionableTaskChangeProposals } from "../db/repositories/task-change-proposal-store";
 import type { DB, TaskActivityEventsTable, TasksTable } from "../db/schema";
 import type { Logger } from "../logger";
 import { parseOnceSchedule } from "../scheduler/parse-once";
@@ -14,7 +15,7 @@ const MAX_ATTENTION_ITEMS = 50;
 const HIGH_PRIORITY_VALUES = ["high", "urgent", "critical", "p0", "p1"] as const;
 const ATTENTION_RANK_KEYS = [
   "overdue",
-  "pending_completion_review",
+  "needs_review",
   "recent_change",
   "due_soon",
   "high_priority",
@@ -31,6 +32,7 @@ export type DailyBriefTaskAttentionReason =
   | "overdue"
   | "high_priority"
   | "pending_completion_review"
+  | "pending_change_review"
   | "carried_from_previous_brief";
 
 export interface DailyBriefTaskAttentionItem {
@@ -100,6 +102,10 @@ export async function resolveDailyBriefTaskAttention(input: {
   }));
   const windowStart = previous.generatedAt ?? fallbackWindowStart;
   let partial = previous.partial || input.initialPartial === true;
+  const reconciliation = await reconcileNonActionableTaskChangeProposals(input.db, {
+    now: input.generatedAt,
+  }).catch(() => ({ superseded: 0, partial: true }));
+  if (reconciliation.partial) partial = true;
 
   let activityFailed = false;
   let candidateRows: CandidateTask[];
@@ -189,6 +195,21 @@ export async function resolveDailyBriefTaskAttention(input: {
     });
   if (pendingRows.length > PENDING_REVIEW_LIMIT) partial = true;
   const pendingTaskIds = new Set(pendingRows.slice(0, PENDING_REVIEW_LIMIT).map((row) => row.task_id));
+  const pendingChangeRows = await input.db
+    .selectFrom("task_change_proposals")
+    .select(["id", "task_id"])
+    .where("task_id", "in", candidateIds)
+    .where("state", "=", "pending")
+    .orderBy("created_at", "desc")
+    .orderBy("id", "desc")
+    .limit(PENDING_REVIEW_LIMIT + 1)
+    .execute()
+    .catch(() => {
+      partial = true;
+      return [];
+    });
+  if (pendingChangeRows.length > PENDING_REVIEW_LIMIT) partial = true;
+  const pendingChangeTaskIds = new Set(pendingChangeRows.slice(0, PENDING_REVIEW_LIMIT).map((row) => row.task_id));
   const carriedTaskIds = new Set(previous.failed ? [] : previous.taskIds);
   const eventsByTask = groupEvents(events);
   const cap = Math.min(Math.max(1, input.maxItemsPerSection * 4), MAX_ATTENTION_ITEMS);
@@ -204,6 +225,7 @@ export async function resolveDailyBriefTaskAttention(input: {
         inWindow,
         outputDate: input.outputDate,
         pending: pendingTaskIds.has(task.id),
+        pendingChange: pendingChangeTaskIds.has(task.id),
         carried: carriedTaskIds.has(task.id),
       });
       if (reasons.length === 0) return [];
@@ -358,13 +380,18 @@ async function loadCandidateTasks(
   const dueDate = sql<string | null>`substr(t.due_at, 1, 10)`;
   const rankExpressions = {
     overdue: sql<number>`case when t.due_at is not null and ${dueDate} < ${input.outputDate} then 1 else 0 end`,
-    pending_completion_review: sql<number>`case when exists (
+    needs_review: sql<number>`case when exists (
       select 1
       from task_completion_recommendations tcr
       where tcr.task_id = t.id
         and tcr.review_state = 'pending'
         and tcr.expires_at > ${input.generatedAt}
         and tcr.delivery_count <= 3
+    ) or exists (
+      select 1
+      from task_change_proposals tcp
+      where tcp.task_id = t.id
+        and tcp.state = 'pending'
     ) then 1 else 0 end`,
     recent_change: changedRank,
     due_soon: sql<number>`case when t.due_at is not null
@@ -446,6 +473,7 @@ function attentionReasons(input: {
   inWindow: ActivityEvent[];
   outputDate: string;
   pending: boolean;
+  pendingChange: boolean;
   carried: boolean;
 }): DailyBriefTaskAttentionReason[] {
   const reasons: DailyBriefTaskAttentionReason[] = [];
@@ -459,6 +487,7 @@ function attentionReasons(input: {
   else if (dueDate && dueDate <= addCalendarDays(input.outputDate, 7)) reasons.push("due_soon");
   if (isHighPriority(input.task.priority)) reasons.push("high_priority");
   if (input.pending) reasons.push("pending_completion_review");
+  if (input.pendingChange) reasons.push("pending_change_review");
   if (input.carried) reasons.push("carried_from_previous_brief");
   return reasons;
 }
@@ -485,6 +514,12 @@ function compareAttentionItems(left: DailyBriefTaskAttentionItem, right: DailyBr
 }
 
 function hasAttentionRank(item: DailyBriefTaskAttentionItem, key: AttentionRankKey): boolean {
+  if (key === "needs_review") {
+    return (
+      item.attentionReasons.includes("pending_completion_review") ||
+      item.attentionReasons.includes("pending_change_review")
+    );
+  }
   if (key === "recent_change") {
     return (
       item.attentionReasons.includes("new_since_last_brief") || item.attentionReasons.includes("meaningfully_changed")

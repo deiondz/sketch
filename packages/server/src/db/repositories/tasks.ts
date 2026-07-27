@@ -1,14 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import { type Kysely, type Selectable, sql } from "kysely";
+import { type Kysely, type Selectable, type Transaction, sql } from "kysely";
 import { normalizeName } from "../../connectors/name-normalize";
 import { fileAccessFilterSql } from "../../connectors/search";
 import type { DB, EntitiesTable, TasksTable } from "../schema";
 import type { AgentKnowledgeRefs, AgentOutputItemInput } from "./agent-outputs";
 import type { FileViewer } from "./connectors";
 import { fileVisibilityPredicate } from "./connectors";
-import { normalizeContactPointValue, whereLiveEntity } from "./entities";
-import { createLocalTaskMutationPolicy } from "./local-task-mutations";
+import { createEntityRepository, normalizeContactPointValue, whereLiveEntity } from "./entities";
+import {
+  type AgentTaskMutationInput,
+  createLocalTaskMutationPolicy,
+  mutateAgentTaskInTransaction,
+} from "./local-task-mutations";
 import type { TaskActivityChanges, TaskActivitySurface } from "./task-activity";
+import type { TaskChangeProposalEvidenceInput } from "./task-change-proposal-store";
+import { createUserRepository } from "./users";
 
 export const TEST_ACCOUNT_ENTITY_ID = "24d4ef8a-47eb-4510-a951-7d9bae036786";
 const BRIEF_TASK_ID_SEPARATOR = "\u001f";
@@ -57,6 +63,7 @@ export interface PromoteBriefTaskInput {
   userId: string;
   todo: AgentOutputItemInput;
   knowledgeRefs: AgentKnowledgeRefs;
+  originOutputId?: string | null;
 }
 
 export type PromoteBriefTaskResult =
@@ -135,12 +142,18 @@ export function createTaskRepository(db: Kysely<DB>) {
   return {
     async upsertTask(input: UpsertTaskInput): Promise<{ taskId: string; created: boolean }> {
       const now = new Date().toISOString();
+      if (input.provenance !== "structural" && process.env.NODE_ENV !== "test") {
+        throw new Error(`Generic task upsert cannot create or update ${input.provenance} tasks.`);
+      }
       const existing = await db
         .selectFrom("tasks")
         .selectAll()
         .where("source", "=", input.source)
         .where("source_task_id", "=", input.sourceTaskId)
         .executeTakeFirst();
+      if (existing && existing.provenance !== "structural") {
+        throw new Error(`Generic task upsert cannot update ${existing.provenance} tasks.`);
+      }
       const statusChanged = existing ? existing.status !== input.status : true;
       const completedAt =
         input.status === "done"
@@ -205,22 +218,37 @@ export function createTaskRepository(db: Kysely<DB>) {
     },
 
     async promoteBriefTask(input: PromoteBriefTaskInput): Promise<PromoteBriefTaskResult> {
+      const trx = db as Transaction<DB>;
       const parent = await resolveBriefTaskParent(db, input.knowledgeRefs.entityIds);
       const parentKey = parent?.id ?? "global";
       const normalizedTitle = normalizeName(input.todo.title);
       const assignee = await resolveSummaryTaskAssignee(db, input.todo);
-      const existing = await findBriefCollationTarget(db, {
-        userId: input.userId,
-        parentEntityId: parent?.id ?? null,
-        normalizedTitle,
-        owner: summaryTaskOwnerIdentity({
-          assigneeEntityId: assignee.entityId,
-          assigneeName: assignee.name,
-          proposedAssigneeName: assignee.proposedName,
-        }),
-      });
+      const authorizedAssigneeEntityIds = await loadUserPersonEntityIds(db, input.userId);
+      const existing =
+        (await findCanonicalLocalTask(db, input.userId, authorizedAssigneeEntityIds, input.todo)) ??
+        (await findBriefCollationTarget(db, {
+          userId: input.userId,
+          parentEntityId: parent?.id ?? null,
+          normalizedTitle,
+          owner: summaryTaskOwnerIdentity({
+            assigneeEntityId: assignee.entityId,
+            assigneeName: assignee.name,
+            proposedAssigneeName: assignee.proposedName,
+          }),
+        }));
       if (existing) {
-        const evidenceFileIds = await promoteBriefTaskEvidence(db, existing.id, input.knowledgeRefs);
+        if (existing.provenance === "summary" || existing.provenance === "brief") {
+          await mutateCollatedBriefTask(trx, existing, {
+            userId: input.userId,
+            parentEntityId: parent?.id ?? null,
+            assignee,
+            todo: input.todo,
+            knowledgeRefs: input.knowledgeRefs,
+            originOutputId: input.originOutputId ?? null,
+            authorizedAssigneeEntityIds,
+          });
+        }
+        const evidenceFileIds = await promoteBriefTaskEvidence(trx, existing.id, input.knowledgeRefs);
         return { status: "collated", taskId: existing.id, evidenceFileIds };
       }
 
@@ -228,20 +256,24 @@ export function createTaskRepository(db: Kysely<DB>) {
 
       if (!assignee.entityId || !assignee.name) return { status: "skipped", reason: "ineligible_assignee" };
 
-      const result = await upsertBriefTask(db, {
+      const result = await upsertBriefTask(trx, {
         userId: input.userId,
         parentEntityId: parent?.id ?? null,
         parentKey,
         assigneeEntityId: assignee.entityId,
         assigneeName: assignee.name,
         todo: input.todo,
+        knowledgeRefs: input.knowledgeRefs,
         normalizedTitle,
+        originOutputId: input.originOutputId ?? null,
+        authorizedAssigneeEntityIds,
       });
-      const evidenceFileIds = await promoteBriefTaskEvidence(db, result.taskId, input.knowledgeRefs);
+      const evidenceFileIds = await promoteBriefTaskEvidence(trx, result.taskId, input.knowledgeRefs);
       return { status: "upserted", ...result, evidenceFileIds };
     },
 
     async promoteSummaryTask(input: PromoteSummaryTaskInput): Promise<PromoteSummaryTaskResult> {
+      const trx = db as Transaction<DB>;
       const parent = await resolveSummaryTaskParent(db, input.item);
       const parentKey = parent?.id ?? parent?.parentSourceRef ?? parent?.parentName ?? "global";
       const normalizedTitle = normalizeName(input.item.title);
@@ -257,14 +289,14 @@ export function createTaskRepository(db: Kysely<DB>) {
           .where("normalized_title", "=", normalizedTitle)
           .executeTakeFirst();
         if (structural) {
-          await promoteSummaryTaskEvidence(db, structural.id, input.item);
+          await promoteSummaryTaskEvidence(trx, structural.id, input.item);
           return { status: "collated", taskId: structural.id };
         }
       }
 
       const assignee = await resolveSummaryTaskAssignee(db, input.item);
 
-      const result = await upsertSummaryTask(db, {
+      const result = await upsertSummaryTask(trx, {
         userId: input.userId,
         parentEntityId: parent?.id ?? null,
         parentSourceRef: parent?.parentSourceRef ?? null,
@@ -279,7 +311,7 @@ export function createTaskRepository(db: Kysely<DB>) {
         originOutputId: input.originOutputId ?? null,
         dueAt: input.dueAt ?? null,
       });
-      await promoteSummaryTaskEvidence(db, result.taskId, input.item);
+      await promoteSummaryTaskEvidence(trx, result.taskId, input.item);
       return { status: "upserted", ...result };
     },
 
@@ -495,30 +527,86 @@ export async function upsertLlmTask(
   db: Kysely<DB>,
   input: UpsertLlmTaskInput,
 ): Promise<{ taskId: string; created: boolean }> {
+  if (!db.isTransaction) {
+    return db.transaction().execute((trx) => upsertLlmTask(trx, input));
+  }
   const normalizedTitle = normalizeName(input.candidate.title);
   const sourceTaskId = createHash("sha256")
     .update(["llm", input.ownerUserId, input.parentKey, normalizedTitle].join(LLM_TASK_ID_SEPARATOR))
     .digest("hex");
-  const result = await createTaskRepository(db).upsertTask({
-    parentEntityId: input.parentEntityId,
-    parentSourceRef: null,
-    parentName: null,
-    source: "llm",
-    externalRef: null,
-    title: input.candidate.title,
-    status: "open",
-    statusRaw: null,
-    statusAuthority: "local",
-    assigneeEntityId: input.candidate.assigneeEntityId ?? null,
-    assigneeName: input.candidate.assigneeName ?? null,
-    priority: null,
-    dueAt: input.candidate.dueAt ?? null,
-    provenance: "llm",
-    sourceTaskId,
-    createdByUserId: input.ownerUserId,
-  });
-  await promoteLlmTaskEvidence(db, result.taskId, input.evidence);
-  return result;
+  const existing = await db
+    .selectFrom("tasks")
+    .selectAll()
+    .where("source", "=", "llm")
+    .where("source_task_id", "=", sourceTaskId)
+    .executeTakeFirst();
+  const now = new Date().toISOString();
+  if (existing) {
+    const values = {
+      parent_entity_id: input.parentEntityId,
+      title: input.candidate.title,
+      normalized_title: normalizedTitle,
+      assignee_entity_id: input.candidate.assigneeEntityId ?? null,
+      assignee_name: input.candidate.assigneeName ?? null,
+      due_at: input.candidate.dueAt ?? null,
+    };
+    const meaningful =
+      existing.parent_entity_id !== values.parent_entity_id ||
+      existing.title !== values.title ||
+      existing.assignee_entity_id !== values.assignee_entity_id ||
+      existing.assignee_name !== values.assignee_name ||
+      existing.due_at !== values.due_at;
+    if (meaningful) {
+      const updated = await db
+        .updateTable("tasks")
+        .set({ ...values, revision: sql<number>`revision + 1`, updated_at: now })
+        .where("id", "=", existing.id)
+        .where("revision", "=", existing.revision)
+        .where("parent_entity_id", existing.parent_entity_id === null ? "is" : "=", existing.parent_entity_id)
+        .where("title", "=", existing.title)
+        .where("assignee_entity_id", existing.assignee_entity_id === null ? "is" : "=", existing.assignee_entity_id)
+        .where("assignee_name", existing.assignee_name === null ? "is" : "=", existing.assignee_name)
+        .where("due_at", existing.due_at === null ? "is" : "=", existing.due_at)
+        .where("valid_to", existing.valid_to === null ? "is" : "=", existing.valid_to)
+        .where("provenance", "=", "llm")
+        .executeTakeFirst();
+      if (Number(updated.numUpdatedRows ?? 0) !== 1) throw new TaskPromotionConflictError("task_changed");
+    }
+    await promoteLlmTaskEvidence(db, existing.id, input.evidence);
+    return { taskId: existing.id, created: false };
+  }
+  const taskId = randomUUID();
+  await db
+    .insertInto("tasks")
+    .values({
+      id: taskId,
+      parent_entity_id: input.parentEntityId,
+      parent_source_ref: null,
+      parent_name: null,
+      source: "llm",
+      external_ref: null,
+      title: input.candidate.title,
+      normalized_title: normalizedTitle,
+      status: "open",
+      status_raw: null,
+      status_authority: "local",
+      assignee_entity_id: input.candidate.assigneeEntityId ?? null,
+      assignee_name: input.candidate.assigneeName ?? null,
+      proposed_assignee_name: null,
+      priority: null,
+      due_at: input.candidate.dueAt ?? null,
+      provenance: "llm",
+      source_task_id: sourceTaskId,
+      created_by_user_id: input.ownerUserId,
+      status_changed_at: now,
+      completed_at: null,
+      valid_from: now,
+      valid_to: null,
+      updated_at: now,
+    })
+    .execute();
+  await promoteLlmTaskEvidence(db, taskId, input.evidence);
+  return { taskId, created: true };
 }
 
 export async function retireLlmTasksForTombstonedFacts(db: Kysely<DB>, factIds: string[]): Promise<number> {
@@ -583,8 +671,155 @@ function briefStatusFromLabel(label: string): TaskStatus {
   return "open";
 }
 
+class TaskPromotionConflictError extends Error {
+  constructor(readonly code: "task_changed" | "insufficient_evidence") {
+    super(code);
+  }
+}
+
+function observedAgentTaskValues(task: Selectable<TasksTable>): AgentTaskMutationInput["observedValues"] {
+  return {
+    title: task.title,
+    priority: task.priority,
+    dueAt: task.due_at,
+    parentEntityId: task.parent_entity_id,
+    assigneeEntityId: task.assignee_entity_id,
+    assigneeName: task.assignee_name,
+    proposedAssigneeName: task.proposed_assignee_name,
+  };
+}
+
+function taskEvidenceCandidates(item: AgentOutputItemInput): TaskChangeProposalEvidenceInput[] {
+  return [
+    ...knowledgeEvidenceCandidates(item.knowledgeRefs),
+    ...readMessageIds(item.structuredPayload).map((refId) => ({ kind: "conversation_message" as const, refId })),
+  ];
+}
+
+function knowledgeEvidenceCandidates(refs: AgentKnowledgeRefs): TaskChangeProposalEvidenceInput[] {
+  return [
+    ...refs.fileIds.map((refId) => ({ kind: "file" as const, refId })),
+    ...refs.entityIds.map((refId) => ({ kind: "entity" as const, refId })),
+    ...(refs.factIds ?? []).map((refId) => ({ kind: "fact" as const, refId })),
+    ...(refs.mentionIds ?? []).map((refId) => ({ kind: "mention" as const, refId })),
+  ];
+}
+
+async function validateTaskEvidence(
+  db: Transaction<DB>,
+  candidates: TaskChangeProposalEvidenceInput[],
+): Promise<TaskChangeProposalEvidenceInput[]> {
+  const normalized = [
+    ...new Map(
+      candidates
+        .filter((candidate) => candidate.refId.trim())
+        .map((candidate) => [
+          `${candidate.kind}\u001f${candidate.refId.trim()}`,
+          { kind: candidate.kind, refId: candidate.refId.trim() },
+        ]),
+    ).values(),
+  ];
+  const admitted = new Set<string>();
+  const admit = (kind: TaskChangeProposalEvidenceInput["kind"], ids: string[]) => {
+    for (const id of ids) admitted.add(`${kind}\u001f${id}`);
+  };
+  const fileIds = normalized.filter((entry) => entry.kind === "file").map((entry) => entry.refId);
+  if (fileIds.length > 0) {
+    const rows = await db.selectFrom("indexed_files").select("id").where("id", "in", fileIds).execute();
+    admit(
+      "file",
+      rows.map((row) => row.id),
+    );
+  }
+  const entityIds = normalized.filter((entry) => entry.kind === "entity").map((entry) => entry.refId);
+  if (entityIds.length > 0) {
+    const rows = await db
+      .selectFrom("entities")
+      .select("id")
+      .where("id", "in", entityIds)
+      .where(whereLiveEntity())
+      .execute();
+    admit(
+      "entity",
+      rows.map((row) => row.id),
+    );
+  }
+  const factIds = normalized.filter((entry) => entry.kind === "fact").map((entry) => entry.refId);
+  if (factIds.length > 0) {
+    const rows = await db
+      .selectFrom("indexed_file_facts")
+      .select("id")
+      .where("id", "in", factIds)
+      .where("deleted_at", "is", null)
+      .execute();
+    admit(
+      "fact",
+      rows.map((row) => row.id),
+    );
+  }
+  const mentionIds = normalized.filter((entry) => entry.kind === "mention").map((entry) => entry.refId);
+  if (mentionIds.length > 0) {
+    const rows = await db.selectFrom("entity_mentions").select("id").where("id", "in", mentionIds).execute();
+    admit(
+      "mention",
+      rows.map((row) => row.id),
+    );
+  }
+  const messageIds = normalized
+    .filter((entry) => entry.kind === "conversation_message")
+    .map((entry) => Number(entry.refId))
+    .filter(Number.isSafeInteger);
+  if (messageIds.length > 0) {
+    const rows = await db.selectFrom("conversation_messages").select("id").where("id", "in", messageIds).execute();
+    admit(
+      "conversation_message",
+      rows.map((row) => String(row.id)),
+    );
+  }
+  return normalized
+    .filter((entry) => admitted.has(`${entry.kind}\u001f${entry.refId}`))
+    .sort((left, right) => `${left.kind}\u001f${left.refId}`.localeCompare(`${right.kind}\u001f${right.refId}`));
+}
+
+async function loadAgentOutputOrdering(
+  db: Transaction<DB>,
+  outputId: string | null,
+  userId: string,
+): Promise<{ outputId: string; occurredAt: string } | null> {
+  if (!outputId) return null;
+  const row = await db
+    .selectFrom("agent_outputs")
+    .select(["id", "generated_at", "created_at"])
+    .where("id", "=", outputId)
+    .where("user_id", "=", userId)
+    .executeTakeFirst();
+  return row ? { outputId: row.id, occurredAt: row.generated_at ?? row.created_at } : null;
+}
+
+function stableAgentMutationId(
+  producer: "brief" | "summary",
+  taskId: string,
+  outputId: string | null,
+  item: AgentOutputItemInput,
+  evidence: TaskChangeProposalEvidenceInput[],
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        producer,
+        taskId,
+        outputId,
+        title: item.title,
+        priority: item.priority,
+        payload: item.structuredPayload ?? null,
+        evidence,
+      }),
+    )
+    .digest("hex");
+}
+
 async function upsertBriefTask(
-  db: Kysely<DB>,
+  db: Transaction<DB>,
   input: {
     userId: string;
     parentEntityId: string | null;
@@ -592,7 +827,10 @@ async function upsertBriefTask(
     assigneeEntityId: string;
     assigneeName: string;
     todo: AgentOutputItemInput;
+    knowledgeRefs: AgentKnowledgeRefs;
     normalizedTitle: string;
+    originOutputId: string | null;
+    authorizedAssigneeEntityIds: string[];
   },
 ): Promise<{ taskId: string; created: boolean; changes: TaskActivityChanges }> {
   const owner = summaryTaskOwnerIdentity({
@@ -621,12 +859,42 @@ async function upsertBriefTask(
     });
   }
   const sourceTaskId = existing?.source_task_id ?? (await allocateRecurringSourceTaskId(db, "brief", baseSourceTaskId));
+  if (existing) {
+    const evidence = await validateTaskEvidence(db, knowledgeEvidenceCandidates(input.knowledgeRefs));
+    const ordering = await loadAgentOutputOrdering(db, input.originOutputId, input.userId);
+    const result = await mutateAgentTaskInTransaction(db, {
+      taskId: existing.id,
+      userId: input.userId,
+      authorizedAssigneeEntityIds: input.authorizedAssigneeEntityIds,
+      observedRevision: existing.revision,
+      observedValues: observedAgentTaskValues(existing),
+      changes: {
+        title: input.todo.title,
+        priority: input.todo.priority,
+        parentEntityId: input.parentEntityId,
+        assigneeEntityId: input.assigneeEntityId,
+        assigneeName: input.assigneeName,
+        proposedAssigneeName: null,
+      },
+      actorKey: "daily_brief",
+      surface: "daily_brief",
+      originAgentOutputId: ordering?.outputId ?? null,
+      sourceOccurredAt: ordering?.occurredAt ?? existing.updated_at,
+      mutationId: stableAgentMutationId("brief", existing.id, input.originOutputId, input.todo, evidence),
+      rationale: {
+        title: input.todo.summary,
+        priority: input.todo.summary,
+      },
+      evidence,
+      now: new Date().toISOString(),
+    });
+    if (result.status === "conflict") throw new TaskPromotionConflictError("task_changed");
+    if (result.status === "insufficient_evidence") throw new TaskPromotionConflictError("insufficient_evidence");
+    if (result.status === "not_editable") throw new TaskPromotionConflictError("task_changed");
+    return { taskId: existing.id, created: false, changes: {} };
+  }
   const newStatus = briefStatusFromLabel(input.todo.label);
-  const status = (existing?.status as TaskStatus | undefined) ?? newStatus;
-  const statusRaw = existing?.status_raw ?? input.todo.label;
-  const statusAuthority = existing?.status_authority ?? "local";
-  const statusChanged = !existing;
-  const completedAt = existing ? existing.completed_at : status === "done" ? now : null;
+  const completedAt = newStatus === "done" ? now : null;
   const values = {
     parent_entity_id: input.parentEntityId,
     parent_source_ref: null,
@@ -635,9 +903,9 @@ async function upsertBriefTask(
     external_ref: null,
     title: input.todo.title,
     normalized_title: input.normalizedTitle,
-    status,
-    status_raw: statusRaw,
-    status_authority: statusAuthority,
+    status: newStatus,
+    status_raw: input.todo.label,
+    status_authority: "local",
     assignee_entity_id: input.assigneeEntityId,
     assignee_name: input.assigneeName,
     proposed_assignee_name: null,
@@ -646,28 +914,18 @@ async function upsertBriefTask(
     provenance: "brief",
     source_task_id: sourceTaskId,
     created_by_user_id: input.userId,
-    status_changed_at: statusChanged ? now : (existing?.status_changed_at ?? null),
+    status_changed_at: now,
     completed_at: completedAt,
-    valid_from: existing?.valid_from ?? now,
+    valid_from: now,
     valid_to: null,
     updated_at: now,
   };
-  const changes: TaskActivityChanges = existing
-    ? Object.fromEntries(
-        [
-          ["title", existing.title, values.title],
-          ["priority", existing.priority, values.priority],
-          ["parentEntityId", existing.parent_entity_id, values.parent_entity_id],
-          ["assigneeEntityId", existing.assignee_entity_id, values.assignee_entity_id],
-          ["assigneeName", existing.assignee_name, values.assignee_name],
-        ].flatMap(([field, before, after]) => (before === after ? [] : [[field, { before, after }]])),
-      )
-    : {};
+  const changes: TaskActivityChanges = {};
 
   await db
     .insertInto("tasks")
     .values({
-      id: existing?.id ?? randomUUID(),
+      id: randomUUID(),
       ...values,
     })
     .onConflict((oc) =>
@@ -686,8 +944,62 @@ async function upsertBriefTask(
   return { taskId: row.id, created: !existing, changes };
 }
 
+async function mutateCollatedBriefTask(
+  db: Transaction<DB>,
+  existing: Selectable<TasksTable>,
+  input: {
+    userId: string;
+    parentEntityId: string | null;
+    assignee: SummaryTaskAssignee;
+    todo: AgentOutputItemInput;
+    knowledgeRefs: AgentKnowledgeRefs;
+    originOutputId: string | null;
+    authorizedAssigneeEntityIds: string[];
+  },
+): Promise<void> {
+  const evidence = await validateTaskEvidence(db, knowledgeEvidenceCandidates(input.knowledgeRefs));
+  const ordering = await loadAgentOutputOrdering(db, input.originOutputId, input.userId);
+  const hasAssigneeSignal = Boolean(input.assignee.entityId || input.assignee.name || input.assignee.proposedName);
+  const result = await mutateAgentTaskInTransaction(db, {
+    taskId: existing.id,
+    userId: input.userId,
+    authorizedAssigneeEntityIds: input.authorizedAssigneeEntityIds,
+    observedRevision: existing.revision,
+    observedValues: observedAgentTaskValues(existing),
+    changes: {
+      title: input.todo.title,
+      priority: input.todo.priority,
+      parentEntityId: input.parentEntityId,
+      ...(hasAssigneeSignal
+        ? {
+            assigneeEntityId: input.assignee.entityId,
+            assigneeName: input.assignee.name,
+            proposedAssigneeName: input.assignee.proposedName,
+          }
+        : {}),
+    },
+    actorKey: "daily_brief",
+    surface: "daily_brief",
+    originAgentOutputId: ordering?.outputId ?? null,
+    sourceOccurredAt: ordering?.occurredAt ?? existing.updated_at,
+    mutationId: stableAgentMutationId("brief", existing.id, input.originOutputId, input.todo, evidence),
+    rationale: {
+      title: input.todo.summary,
+      priority: input.todo.summary,
+    },
+    evidence,
+    now: new Date().toISOString(),
+  });
+  if (result.status === "conflict" || result.status === "not_editable") {
+    throw new TaskPromotionConflictError("task_changed");
+  }
+  if (result.status === "insufficient_evidence") {
+    throw new TaskPromotionConflictError("insufficient_evidence");
+  }
+}
+
 async function upsertSummaryTask(
-  db: Kysely<DB>,
+  db: Transaction<DB>,
   input: {
     userId: string;
     parentEntityId: string | null;
@@ -710,14 +1022,17 @@ async function upsertSummaryTask(
     : [input.userId, input.parentKey, owner.key, input.normalizedTitle];
   const baseSourceTaskId = createHash("sha256").update(identityParts.join(SUMMARY_TASK_ID_SEPARATOR)).digest("hex");
   const now = new Date().toISOString();
-  let existing = await db
-    .selectFrom("tasks")
-    .selectAll()
-    .where("source", "=", "summary")
-    .where("source_task_id", "=", baseSourceTaskId)
-    .where("valid_to", "is", null)
-    .where("status", "in", ["open", "in_progress"])
-    .executeTakeFirst();
+  const authorizedAssigneeEntityIds = await loadUserPersonEntityIds(db, input.userId);
+  let existing =
+    (await findCanonicalLocalTask(db, input.userId, authorizedAssigneeEntityIds, input.item)) ??
+    (await db
+      .selectFrom("tasks")
+      .selectAll()
+      .where("source", "=", "summary")
+      .where("source_task_id", "=", baseSourceTaskId)
+      .where("valid_to", "is", null)
+      .where("status", "in", ["open", "in_progress"])
+      .executeTakeFirst());
   if (!existing) {
     existing = await findActiveSummaryTaskByIdentity(db, {
       userId: input.userId,
@@ -739,75 +1054,96 @@ async function upsertSummaryTask(
   }
   const sourceTaskId =
     existing?.source_task_id ?? (await allocateRecurringSourceTaskId(db, "summary", baseSourceTaskId));
-  const status = (existing?.status as TaskStatus | undefined) ?? "open";
-  const statusRaw = existing?.status_raw ?? input.item.label;
-  const statusAuthority = existing?.status_authority ?? "local";
+  const ordering = await loadAgentOutputOrdering(db, input.originOutputId, input.userId);
+  if (existing) {
+    const evidence = await validateTaskEvidence(db, taskEvidenceCandidates(input.item));
+    const hasAssigneeSignal = Boolean(input.assigneeEntityId || input.assigneeName || input.proposedAssigneeName);
+    const result = await mutateAgentTaskInTransaction(db, {
+      taskId: existing.id,
+      userId: input.userId,
+      authorizedAssigneeEntityIds,
+      observedRevision: existing.revision,
+      observedValues: observedAgentTaskValues(existing),
+      changes: {
+        title: input.item.title,
+        priority: input.item.priority,
+        ...(input.dueAt !== null ? { dueAt: input.dueAt } : {}),
+        parentEntityId: input.parentEntityId,
+        ...(hasAssigneeSignal
+          ? {
+              assigneeEntityId: input.assigneeEntityId,
+              assigneeName: input.assigneeName,
+              proposedAssigneeName: input.proposedAssigneeName,
+            }
+          : {}),
+      },
+      actorKey: "conversation_summary",
+      surface: "summarizer",
+      originAgentOutputId: ordering?.outputId ?? null,
+      sourceOccurredAt: ordering?.occurredAt ?? existing.updated_at,
+      mutationId: stableAgentMutationId("summary", existing.id, input.originOutputId, input.item, evidence),
+      rationale: {
+        title: input.item.summary,
+        priority: input.item.summary,
+        dueAt: input.item.summary,
+      },
+      evidence,
+      now: new Date().toISOString(),
+    });
+    if (result.status === "conflict" || result.status === "not_editable") {
+      throw new TaskPromotionConflictError("task_changed");
+    }
+    if (result.status === "insufficient_evidence") {
+      throw new TaskPromotionConflictError("insufficient_evidence");
+    }
+    await db
+      .updateTable("tasks")
+      .set({
+        parent_source_ref: input.parentSourceRef,
+        parent_name: input.parentName,
+        source_platform: input.sourceAnchor?.platform ?? result.task.source_platform,
+        source_conversation_id: input.sourceAnchor?.conversationId ?? result.task.source_conversation_id,
+        source_provider_thread_id: input.sourceAnchor?.providerThreadId ?? result.task.source_provider_thread_id,
+        source_anchor_key: input.sourceAnchor?.key ?? result.task.source_anchor_key,
+        origin_agent_output_id: ordering?.outputId ?? result.task.origin_agent_output_id,
+        updated_at: result.task.updated_at,
+      })
+      .where("id", "=", existing.id)
+      .where("revision", "=", result.task.revision)
+      .execute();
+    return { taskId: existing.id, created: false };
+  }
   const hasAssigneeSignal = Boolean(input.assigneeEntityId || input.assigneeName || input.proposedAssigneeName);
-  const protections = existing
-    ? new Set(
-        (
-          await db
-            .selectFrom("task_field_protections")
-            .select("field")
-            .where("task_id", "=", existing.id)
-            .where("field", "in", ["title", "priority", "due_at"])
-            .execute()
-        ).map((row) => row.field),
-      )
-    : new Set<string>();
   const values = {
     parent_entity_id: input.parentEntityId,
     parent_source_ref: input.parentSourceRef,
     parent_name: input.parentName,
     source: "summary",
     external_ref: null,
-    title: protections.has("title") ? (existing?.title ?? input.item.title) : input.item.title,
-    normalized_title: protections.has("title")
-      ? (existing?.normalized_title ?? input.normalizedTitle)
-      : input.normalizedTitle,
-    status,
-    status_raw: statusRaw,
-    status_authority: statusAuthority,
-    assignee_entity_id: hasAssigneeSignal ? input.assigneeEntityId : (existing?.assignee_entity_id ?? null),
-    assignee_name: hasAssigneeSignal ? input.assigneeName : (existing?.assignee_name ?? null),
-    proposed_assignee_name: hasAssigneeSignal ? input.proposedAssigneeName : (existing?.proposed_assignee_name ?? null),
-    priority: protections.has("priority") ? (existing?.priority ?? null) : input.item.priority,
-    due_at: protections.has("due_at") ? (existing?.due_at ?? null) : (input.dueAt ?? existing?.due_at ?? null),
+    title: input.item.title,
+    normalized_title: input.normalizedTitle,
+    status: "open",
+    status_raw: input.item.label,
+    status_authority: "local",
+    assignee_entity_id: hasAssigneeSignal ? input.assigneeEntityId : null,
+    assignee_name: hasAssigneeSignal ? input.assigneeName : null,
+    proposed_assignee_name: hasAssigneeSignal ? input.proposedAssigneeName : null,
+    priority: input.item.priority,
+    due_at: input.dueAt,
     provenance: "summary",
     source_task_id: sourceTaskId,
     created_by_user_id: input.userId,
-    status_changed_at: existing?.status_changed_at ?? now,
-    completed_at: existing?.completed_at ?? null,
-    valid_from: existing?.valid_from ?? now,
+    status_changed_at: now,
+    completed_at: null,
+    valid_from: now,
     valid_to: null,
-    source_platform: input.sourceAnchor?.platform ?? existing?.source_platform ?? null,
-    source_conversation_id: input.sourceAnchor?.conversationId ?? existing?.source_conversation_id ?? null,
-    source_provider_thread_id: input.sourceAnchor?.providerThreadId ?? existing?.source_provider_thread_id ?? null,
-    source_anchor_key: input.sourceAnchor?.key ?? existing?.source_anchor_key ?? null,
-    origin_agent_output_id: input.originOutputId ?? existing?.origin_agent_output_id ?? null,
+    source_platform: input.sourceAnchor?.platform ?? null,
+    source_conversation_id: input.sourceAnchor?.conversationId ?? null,
+    source_provider_thread_id: input.sourceAnchor?.providerThreadId ?? null,
+    source_anchor_key: input.sourceAnchor?.key ?? null,
+    origin_agent_output_id: ordering?.outputId ?? null,
     updated_at: now,
   };
-
-  if (existing) {
-    const meaningfulChange =
-      values.title !== existing.title ||
-      values.priority !== existing.priority ||
-      values.due_at !== existing.due_at ||
-      values.parent_entity_id !== existing.parent_entity_id ||
-      values.assignee_entity_id !== existing.assignee_entity_id ||
-      values.assignee_name !== existing.assignee_name ||
-      values.proposed_assignee_name !== existing.proposed_assignee_name;
-    await db
-      .updateTable("tasks")
-      .set({
-        ...values,
-        ...(meaningfulChange ? { revision: sql<number>`revision + 1` } : {}),
-      })
-      .where("id", "=", existing.id)
-      .where("revision", "=", existing.revision)
-      .execute();
-    return { taskId: existing.id, created: false };
-  }
 
   const taskId = randomUUID();
   await db
@@ -828,11 +1164,11 @@ async function findBriefCollationTarget(
     normalizedTitle: string;
     owner: SummaryTaskOwnerIdentity;
   },
-): Promise<Pick<Selectable<TasksTable>, "id"> | undefined> {
+): Promise<Selectable<TasksTable> | undefined> {
   if (input.parentEntityId) {
     const structural = await db
       .selectFrom("tasks")
-      .select("id")
+      .selectAll()
       .where("provenance", "=", "structural")
       .where("valid_to", "is", null)
       .where("status", "in", ["open", "in_progress"])
@@ -869,6 +1205,43 @@ async function findBriefCollationTarget(
   }
   const rows = await summaryQuery.orderBy("updated_at", "desc").orderBy("id", "asc").execute();
   return rows.find((task) => summaryTaskOwnerMatches(task, input.owner));
+}
+
+async function findCanonicalLocalTask(
+  db: Kysely<DB>,
+  userId: string,
+  authorizedAssigneeEntityIds: string[],
+  item: AgentOutputItemInput,
+): Promise<Selectable<TasksTable> | undefined> {
+  const payload = item.structuredPayload ?? {};
+  const taskId =
+    readPayloadString(payload, "taskId") ??
+    readPayloadString(payload, "durableTaskId") ??
+    readPayloadString(payload, "canonicalTaskId");
+  if (!taskId) return undefined;
+  let query = db
+    .selectFrom("tasks")
+    .selectAll()
+    .where("id", "=", taskId)
+    .where("status_authority", "=", "local")
+    .where("provenance", "in", ["brief", "summary"])
+    .where("valid_to", "is", null)
+    .where("status", "in", ["open", "in_progress"]);
+  query = query.where((eb) =>
+    eb.or([
+      eb("created_by_user_id", "=", userId),
+      ...(authorizedAssigneeEntityIds.length > 0 ? [eb("assignee_entity_id", "in", authorizedAssigneeEntityIds)] : []),
+    ]),
+  );
+  return query.executeTakeFirst();
+}
+
+async function loadUserPersonEntityIds(db: Kysely<DB>, userId: string): Promise<string[]> {
+  const emails = await createUserRepository(db).getVerifiedEmailsForUser(userId);
+  if (emails.length === 0) return [];
+  const entities = createEntityRepository(db);
+  const people = await Promise.all(emails.map((email) => entities.getPersonEntitiesByEmail(email)));
+  return [...new Set(people.flat().map((person) => person.id))];
 }
 
 async function findActiveBriefTaskByIdentity(
@@ -1022,13 +1395,12 @@ async function resolveBriefTaskParent(db: Kysely<DB>, entityIds: string[]) {
   return id ? { id } : null;
 }
 
-async function promoteBriefTaskEvidence(db: Kysely<DB>, taskId: string, refs: AgentKnowledgeRefs): Promise<string[]> {
-  const edges = [
-    ...refs.fileIds.map((refId) => ({ kind: "file", refId })),
-    ...refs.entityIds.map((refId) => ({ kind: "entity", refId })),
-    ...(refs.factIds ?? []).map((refId) => ({ kind: "fact", refId })),
-    ...(refs.mentionIds ?? []).map((refId) => ({ kind: "mention", refId })),
-  ];
+async function promoteBriefTaskEvidence(
+  db: Transaction<DB>,
+  taskId: string,
+  refs: AgentKnowledgeRefs,
+): Promise<string[]> {
+  const edges = await validateTaskEvidence(db, knowledgeEvidenceCandidates(refs));
   const insertedFileIds: string[] = [];
   for (const edge of edges) {
     const inserted = await db
@@ -1130,15 +1502,12 @@ async function resolveSummaryTaskAssignee(db: Kysely<DB>, item: AgentOutputItemI
   return { entityId: null, name: null, proposedName };
 }
 
-async function promoteSummaryTaskEvidence(db: Kysely<DB>, taskId: string, item: AgentOutputItemInput): Promise<void> {
-  const refs = item.knowledgeRefs;
-  const edges = [
-    ...refs.fileIds.map((refId) => ({ kind: "file", refId })),
-    ...refs.entityIds.map((refId) => ({ kind: "entity", refId })),
-    ...(refs.factIds ?? []).map((refId) => ({ kind: "fact", refId })),
-    ...(refs.mentionIds ?? []).map((refId) => ({ kind: "mention", refId })),
-    ...readMessageIds(item.structuredPayload).map((refId) => ({ kind: "conversation_message", refId })),
-  ];
+async function promoteSummaryTaskEvidence(
+  db: Transaction<DB>,
+  taskId: string,
+  item: AgentOutputItemInput,
+): Promise<void> {
+  const edges = await validateTaskEvidence(db, taskEvidenceCandidates(item));
   for (const edge of edges) {
     await db
       .insertInto("task_evidence")

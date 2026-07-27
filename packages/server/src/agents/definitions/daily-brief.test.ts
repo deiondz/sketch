@@ -157,6 +157,8 @@ describe("dailyBriefDefinition.onOutputSaved task linking", () => {
   beforeEach(async () => {
     db = await createTestDb();
     await seedUser(db);
+    await seedConnectorConfig(db);
+    await seedIndexedFile(db, { id: "file-1", sourceUpdatedAt: NOW.toISOString() });
     await db.updateTable("users").set({ email_verified_at: NOW.toISOString() }).where("id", "=", "user-1").execute();
     await db
       .insertInto("entities")
@@ -1777,6 +1779,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       });
     const overdue = await createTask("01-overdue", { dueAt: "2026-06-24" });
     const pending = await createTask("02-pending", {});
+    const pendingChange = await createTask("02-pending-change", {});
     const changed = await createTask("03-changed", { owner: "assigned" });
     const dueSoon = await createTask("04-due-soon", { dueAt: "2026-06-28" });
     const high = await createTask("05-high", { priority: "high" });
@@ -1853,6 +1856,20 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         expires_at: "2026-06-25T12:00:00.000Z",
       })
       .execute();
+    await db
+      .insertInto("task_change_proposals")
+      .values({
+        id: "attention-pending-change",
+        task_id: pendingChange.taskId,
+        state: "pending",
+        logical_fingerprint: "attention-pending-change",
+        dedupe_key: "attention-pending-change",
+        supersedes_proposal_id: null,
+        reviewed_at: null,
+        reviewed_by_user_id: null,
+        review_surface: null,
+      })
+      .execute();
     const outputRepo = createAgentOutputRepository(db);
     const previous = await outputRepo.createRunning({
       agentKey: "daily_brief",
@@ -1920,9 +1937,11 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
     expect((context?.openDurableTasks as Array<{ id: string }>).map((task) => task.id)).toContain(changed.taskId);
     expect(attention.windowStart).toBe("2026-06-25T06:00:00.000Z");
     expect(attention.partial).toBe(false);
-    expect(attention.items.map((item) => item.taskId)).toEqual([
-      overdue.taskId,
-      pending.taskId,
+    expect(attention.items.map((item) => item.taskId)[0]).toBe(overdue.taskId);
+    expect(attention.items.map((item) => item.taskId).slice(1, 3)).toEqual(
+      expect.arrayContaining([pending.taskId, pendingChange.taskId]),
+    );
+    expect(attention.items.map((item) => item.taskId).slice(3)).toEqual([
       changed.taskId,
       dueSoon.taskId,
       high.taskId,
@@ -1934,6 +1953,9 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
     });
     expect(attention.items.find((item) => item.taskId === pending.taskId)?.attentionReasons).toContain(
       "pending_completion_review",
+    );
+    expect(attention.items.find((item) => item.taskId === pendingChange.taskId)?.attentionReasons).toContain(
+      "pending_change_review",
     );
     expect(attention.items.find((item) => item.taskId === high.taskId)).toMatchObject({
       lastMeaningfulActivityAt: "2026-06-24T07:00:00.000Z",

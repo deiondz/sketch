@@ -218,10 +218,7 @@ describe("conversationSummaryDefinition", () => {
         status: "open",
         status_authority: "local",
       });
-      expect(evidence).toEqual([
-        { task_id: task.id, kind: "conversation_message", ref_id: "101" },
-        { task_id: task.id, kind: "conversation_message", ref_id: "102" },
-      ]);
+      expect(evidence).toEqual([]);
     } finally {
       await db.destroy();
     }
@@ -319,10 +316,7 @@ describe("conversationSummaryDefinition", () => {
         status: "open",
         status_authority: "local",
       });
-      expect(evidence).toEqual([
-        { kind: "conversation_message", ref_id: "201" },
-        { kind: "conversation_message", ref_id: "202" },
-      ]);
+      expect(evidence).toEqual([]);
     } finally {
       await db.destroy();
     }

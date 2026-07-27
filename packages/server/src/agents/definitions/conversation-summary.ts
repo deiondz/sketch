@@ -573,12 +573,17 @@ async function onOutputSaved(args: AgentOutputSavedArgs): Promise<void> {
       }
     }
   } else if (!durabilityEnabled) {
-    const taskRepo = createTaskRepository(args.db);
     const parentHint = collectOutputParentHint(args.items);
     const promotableItems = taskCandidateItems.length > 0 ? taskCandidateItems : actionItems;
     for (const item of promotableItems) {
       try {
-        await taskRepo.promoteSummaryTask({ userId: args.userId, item: withParentHint(item, parentHint) });
+        await args.db.transaction().execute((trx) =>
+          createTaskRepository(trx).promoteSummaryTask({
+            userId: args.userId,
+            item: withParentHint(item, parentHint),
+            originOutputId: args.outputId,
+          }),
+        );
       } catch (err) {
         args.logger.warn({ err, outputId: args.outputId, userId: args.userId }, "Summarizer: task promotion failed");
       }
@@ -685,23 +690,25 @@ function parseTaskChange(item: AgentOutputItemInput): SummarizerTaskChange[] {
     ];
   }
   if (kind !== "changed") return [];
+  const metadata: Extract<SummarizerTaskChange, { kind: "changed" }>["metadata"] = {
+    title: item.title,
+    priority: item.priority,
+    parentEntityId: readRuntimeString(payload.parentEntityId),
+    assigneeEntityId: readRuntimeString(payload.assigneeEntityId),
+    assigneeName: readRuntimeString(payload.assigneeName),
+    proposedAssigneeName:
+      readRuntimeString(payload.proposedAssigneeName) ??
+      readRuntimeString(payload.ownerName) ??
+      readRuntimeString(payload.owner),
+  };
+  if (Object.hasOwn(payload, "dueAt")) metadata.dueAt = readRuntimeString(payload.dueAt);
   return [
     {
       kind,
       taskId,
       evidenceMessageIds,
-      metadata: {
-        title: item.title,
-        priority: item.priority,
-        dueAt: readRuntimeString(payload.dueAt),
-        parentEntityId: readRuntimeString(payload.parentEntityId),
-        assigneeEntityId: readRuntimeString(payload.assigneeEntityId),
-        assigneeName: readRuntimeString(payload.assigneeName),
-        proposedAssigneeName:
-          readRuntimeString(payload.proposedAssigneeName) ??
-          readRuntimeString(payload.ownerName) ??
-          readRuntimeString(payload.owner),
-      },
+      metadata,
+      rationale: readRuntimeString(payload.rationale) ?? item.summary,
     },
   ];
 }

@@ -713,7 +713,7 @@ const DAILY_BRIEF_INSTRUCTIONS = [
 
 const DURABLE_TASKS_INSTRUCTION = [
   "- The runtime context includes followupReminder when conversation-derived follow-up tracking is available. Treat its pending, untracked, and looksResolved lists as authoritative; the server reconciles those sections after generation.",
-  "- Never place a looksResolved task or a task with the taskAttention reason pending_completion_review in todos. Preserve exact taskId, sourceKey, sourceAnchorKey, parentEntityId, and assigneeEntityId identities from runtime context in structuredPayload when rendering related items.",
+  "- Never place a looksResolved task or a task with the taskAttention reason pending_completion_review or pending_change_review in todos. Preserve exact taskId, sourceKey, sourceAnchorKey, parentEntityId, and assigneeEntityId identities from runtime context in structuredPayload when rendering related items.",
   "- Treat openDurableTasks as broad Known Task Memory for duplicate prevention. A task's presence there does not mean it belongs in today's Brief.",
   "- The runtime context includes taskAttention.items: the server-ranked existing tasks that may merit presentation today, plus authoritative attentionReasons explaining why. Use this list for existing-task todos instead of promoting quiet Known Task Memory.",
   "- Do not claim that a task changed unless taskAttention supplies new_since_last_brief, meaningfully_changed, or status_changed. Use changedFields and due/priority/continuity reasons as the factual basis for concise explanations.",
@@ -924,7 +924,12 @@ function reconcileTaskAttentionItems(
       const { taskId: _ignored, ...safePayload } = payload;
       return [{ ...item, structuredPayload: safePayload }];
     }
-    if (attention.attentionReasons.includes("pending_completion_review")) return [];
+    if (
+      attention.attentionReasons.includes("pending_completion_review") ||
+      attention.attentionReasons.includes("pending_change_review")
+    ) {
+      return [];
+    }
     const entityIds = [...item.knowledgeRefs.entityIds, attention.parentEntityId, attention.assigneeEntityId].filter(
       (value): value is string => Boolean(value),
     );
@@ -1776,6 +1781,7 @@ async function onOutputSaved(args: AgentOutputSavedArgs): Promise<void> {
             userId: args.userId,
             todo: item,
             knowledgeRefs: item.knowledgeRefs,
+            originOutputId: args.outputId,
           });
           await appendBriefTaskActivity(trx, result, args.outputId);
         });
@@ -1795,6 +1801,7 @@ async function onOutputSaved(args: AgentOutputSavedArgs): Promise<void> {
           userId: args.userId,
           todo: item,
           knowledgeRefs: item.knowledgeRefs,
+          originOutputId: args.outputId,
         });
         if (result.status === "skipped") return;
         await appendBriefTaskActivity(trx, result, args.outputId);

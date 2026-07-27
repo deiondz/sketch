@@ -3,7 +3,11 @@ import { type Kysely, type Selectable, type Transaction, sql } from "kysely";
 import { normalizeName } from "../../connectors/name-normalize";
 import type { DB, TasksTable } from "../schema";
 import type { AgentOutputItemInput } from "./agent-outputs";
-import { mutateHumanTaskInTransaction } from "./local-task-mutations";
+import {
+  type AgentTaskChanges,
+  mutateAgentTaskInTransaction,
+  mutateHumanTaskInTransaction,
+} from "./local-task-mutations";
 import { type TaskActivitySurface, createTaskActivityRepository } from "./task-activity";
 import { type ConversationTaskSourceAnchor, createTaskRepository } from "./tasks";
 
@@ -37,6 +41,9 @@ export interface TaskMemoryItem {
   sourceAnchor: ConversationTaskSourceAnchor;
   evidenceMessageIds: number[];
   statusChangedAt: string | null;
+  revision: number;
+  priority: string | null;
+  dueAt: string | null;
 }
 
 interface TaskMatchMetadata {
@@ -61,6 +68,7 @@ export type SummarizerTaskChange =
         title?: string;
         priority?: string | null;
       };
+      rationale: string;
     }
   | {
       kind: "resolved";
@@ -81,6 +89,7 @@ type NormalizedEvidenceResult =
       status: "ok";
       anchor: ConversationTaskSourceAnchor;
       messageIds: number[];
+      sourceOccurredAt: string;
     }
   | { status: "invalid"; reason: EvidenceInvalidReason };
 
@@ -90,6 +99,8 @@ type ApplyRejectedReason =
   | "match_outside_scope"
   | "invalid_metadata"
   | "task_not_editable"
+  | "task_changed"
+  | "insufficient_evidence"
   | "route_source_changed"
   | "application_failed";
 
@@ -128,6 +139,8 @@ interface EvidenceRow {
   provider_thread_id: string | null;
   is_thread_reply: number;
   platform: string;
+  effective_at: string | null;
+  received_at: string;
 }
 
 export function createConversationFollowupsRepository(db: Kysely<DB>) {
@@ -206,6 +219,9 @@ export function createConversationFollowupsRepository(db: Kysely<DB>) {
             sourceAnchor: anchor,
             evidenceMessageIds: evidenceByTask.get(task.id) ?? [],
             statusChangedAt: task.status_changed_at,
+            revision: task.revision,
+            priority: task.priority,
+            dueAt: task.due_at,
           },
         ];
       });
@@ -811,6 +827,8 @@ async function deriveNormalizedEvidence(
       "conversation_messages.conversation_id",
       "conversation_messages.provider_thread_id",
       "conversation_messages.is_thread_reply",
+      "conversation_messages.effective_at",
+      "conversation_messages.received_at",
       "conversations.platform",
     ])
     .where("conversation_messages.id", "in", messageIds)
@@ -836,11 +854,21 @@ async function deriveNormalizedEvidence(
   if (anchors.length !== rows.length) return { status: "invalid", reason: "unsupported_platform" };
   const uniqueKeys = new Set(anchors.map((anchor) => anchor.key));
   if (uniqueKeys.size !== 1) return { status: "invalid", reason: "ambiguous_source_anchor" };
-  return { status: "ok", anchor: anchors[0], messageIds: messageIds.sort((a, b) => a - b) };
+  const sourceOccurredAt = rows
+    .map((row) => row.effective_at ?? row.received_at)
+    .sort()
+    .at(-1);
+  if (!sourceOccurredAt) return { status: "invalid", reason: "outside_allowed_window" };
+  return {
+    status: "ok",
+    anchor: anchors[0],
+    messageIds: messageIds.sort((a, b) => a - b),
+    sourceOccurredAt,
+  };
 }
 
 async function applyTaskChange(
-  db: Kysely<DB> | Transaction<DB>,
+  db: Transaction<DB>,
   input: {
     userId: string;
     outputId?: string | null;
@@ -962,72 +990,59 @@ async function applyTaskChange(
   }
   if (change.kind === "changed") {
     const metadata = change.metadata;
-    const protections = new Set(
-      (
-        await db
-          .selectFrom("task_field_protections")
-          .select("field")
-          .where("task_id", "=", task.id)
-          .where("field", "in", ["title", "priority", "due_at"])
-          .execute()
-      ).map((row) => row.field),
-    );
-    const dueAt =
-      Object.hasOwn(metadata, "dueAt") && metadata.dueAt
-        ? await sourceSupportedDueDate(db, evidence.messageIds, metadata.dueAt)
-        : null;
-    const next = {
-      title: protections.has("title") ? task.title : metadata.title?.trim() || task.title,
-      priority: protections.has("priority") ? task.priority : (metadata.priority ?? task.priority),
-      dueAt: protections.has("due_at") ? task.due_at : (dueAt ?? task.due_at),
-      parentEntityId: metadata.parentEntityId ?? task.parent_entity_id,
-      assigneeEntityId: metadata.assigneeEntityId ?? task.assignee_entity_id,
-      assigneeName: metadata.assigneeName ?? task.assignee_name,
-      proposedAssigneeName: metadata.proposedAssigneeName ?? task.proposed_assignee_name,
+    const changes: AgentTaskChanges = {
+      ...(metadata.title?.trim() ? { title: metadata.title.trim() } : {}),
+      ...(Object.hasOwn(metadata, "priority") ? { priority: metadata.priority ?? null } : {}),
+      ...(metadata.parentEntityId ? { parentEntityId: metadata.parentEntityId } : {}),
+      ...(metadata.assigneeEntityId ? { assigneeEntityId: metadata.assigneeEntityId } : {}),
+      ...(metadata.assigneeName ? { assigneeName: metadata.assigneeName } : {}),
+      ...(metadata.proposedAssigneeName ? { proposedAssigneeName: metadata.proposedAssigneeName } : {}),
     };
-    const changes = taskFieldChanges(task, next);
-    const updated = await db
-      .updateTable("tasks")
-      .set({
-        title: next.title,
-        normalized_title: next.title !== task.title ? normalizeName(next.title) : task.normalized_title,
-        priority: next.priority,
-        due_at: next.dueAt,
-        parent_entity_id: next.parentEntityId,
-        assignee_entity_id: next.assigneeEntityId,
-        assignee_name: next.assigneeName,
-        proposed_assignee_name: next.proposedAssigneeName,
-        ...(Object.keys(changes).length > 0 ? { revision: sql<number>`revision + 1` } : {}),
-        updated_at: input.now,
-      })
-      .where("id", "=", task.id)
-      .where("valid_to", "is", null)
-      .where("status", "in", ["open", "in_progress"])
-      .where("status_authority", "=", "local")
-      .where("provenance", "=", "summary")
-      .where("revision", "=", task.revision)
-      .where((eb) =>
-        eb.or([
-          eb("created_by_user_id", "=", input.userId),
-          ...((input.authorizedAssigneeEntityIds ?? []).length > 0
-            ? [eb("assignee_entity_id", "in", input.authorizedAssigneeEntityIds ?? [])]
-            : []),
-        ]),
-      )
-      .executeTakeFirst();
-    if (Number(updated.numUpdatedRows ?? 0) === 0) throw new TaskBecameUneditableError();
-    if (Object.keys(changes).length > 0) {
-      await activity.append({
-        taskId: task.id,
-        eventKind: "fields_changed",
-        actorType: "agent",
-        actorKey: "conversation_summary",
-        surface: "summarizer",
-        sourceAgentOutputId: input.outputId ?? null,
-        changes,
-        identityParts: [task.id, input.outputId ?? null, JSON.stringify(changes)],
-        occurredAt: input.now,
-      });
+    if (Object.hasOwn(metadata, "dueAt")) {
+      if (metadata.dueAt === null) {
+        changes.dueAt = null;
+      } else if (metadata.dueAt !== undefined) {
+        const supported = await sourceSupportedDueDate(db, evidence.messageIds, metadata.dueAt);
+        if (supported) changes.dueAt = supported;
+      }
+    }
+    const mutation = await mutateAgentTaskInTransaction(db, {
+      taskId: task.id,
+      userId: input.userId,
+      authorizedAssigneeEntityIds: input.authorizedAssigneeEntityIds,
+      observedRevision: memory.revision,
+      observedValues: {
+        title: memory.title,
+        priority: memory.priority,
+        dueAt: memory.dueAt,
+        parentEntityId: memory.parentEntityId,
+        assigneeEntityId: memory.assigneeEntityId,
+        assigneeName: memory.assigneeName,
+        proposedAssigneeName: memory.proposedAssigneeName,
+      },
+      changes,
+      actorKey: "conversation_summary",
+      surface: "summarizer",
+      originAgentOutputId: input.outputId ?? null,
+      sourceOccurredAt: evidence.sourceOccurredAt,
+      mutationId: `${input.outputId ?? "summarizer"}:${task.id}`,
+      rationale: {
+        title: change.rationale,
+        priority: change.rationale,
+        dueAt: change.rationale,
+      },
+      evidence: evidence.messageIds.map((messageId) => ({
+        kind: "conversation_message",
+        refId: String(messageId),
+      })),
+      now: input.now,
+    });
+    if (mutation.status === "not_editable") throw new TaskBecameUneditableError();
+    if (mutation.status === "conflict") {
+      return { status: "rejected", kind: "changed", reason: "task_changed" };
+    }
+    if (mutation.status === "insufficient_evidence") {
+      return { status: "rejected", kind: "changed", reason: "insufficient_evidence" };
     }
     return { status: "applied", kind: "changed", taskId: task.id };
   }

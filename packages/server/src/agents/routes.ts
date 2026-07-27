@@ -8,6 +8,7 @@ import {
   resolveTaskAccessContext,
   toTaskDto,
 } from "../api/task-access";
+import { toProposalDto } from "../api/task-change-proposals";
 import type {
   AgentDeliveryConfig,
   AgentDeliveryMention,
@@ -21,6 +22,7 @@ import type {
   AgentSourceKey,
 } from "../db/repositories/agent-outputs";
 import { createConversationFollowupsRepository } from "../db/repositories/conversation-followups";
+import { loadPendingTaskChangeProposalBundles } from "../db/repositories/task-change-proposal-store";
 import { createTaskDurabilityTransitionRepository } from "../db/repositories/task-durability-transition";
 import { createTaskRepository } from "../db/repositories/tasks";
 import type { DB, TasksTable } from "../db/schema";
@@ -55,6 +57,8 @@ export interface DailyBriefTaskState {
   canEditFields: Record<TaskEditableField, boolean>;
   protectedFields: TaskEditableField[];
   readonlyReason: "not_owner" | "external_authority" | null;
+  pendingProposal: Awaited<ReturnType<typeof toProposalDto>> | null;
+  proposalContextPartial: boolean;
 }
 
 type HydratedDailyBriefItem = AgentApiItem & {
@@ -120,6 +124,8 @@ function toDailyBriefTaskState(
   task: Selectable<TasksTable>,
   access: TaskAccessContext,
   protectedFields: TaskEditableField[] = [],
+  pendingProposal: Awaited<ReturnType<typeof toProposalDto>> | null = null,
+  proposalContextPartial = false,
 ): DailyBriefTaskState {
   const dto = toTaskDto(task, access, new Map(), protectedFields);
   return {
@@ -137,6 +143,8 @@ function toDailyBriefTaskState(
     canEditFields: dto.canEditFields,
     protectedFields: dto.protectedFields,
     readonlyReason: dto.readonlyReason,
+    pendingProposal,
+    proposalContextPartial,
   };
 }
 
@@ -146,6 +154,10 @@ export async function hydrateDailyBriefTaskState(params: {
   access: TaskAccessContext;
   loadVisibleTasks: (taskIds: string[], access: TaskAccessContext) => Promise<Selectable<TasksTable>[]>;
   loadProtectedFields?: (tasks: Selectable<TasksTable>[]) => Promise<Map<string, TaskEditableField[]>>;
+  loadPendingProposals?: (tasks: Selectable<TasksTable>[]) => Promise<{
+    proposals: Map<string, Awaited<ReturnType<typeof toProposalDto>>>;
+    partial: boolean;
+  }>;
   logger: Pick<Logger, "debug">;
 }): Promise<Omit<AgentOutputApi, "sections"> & { sections: Record<string, HydratedDailyBriefItem[]> }> {
   const candidateByItem = new Map<AgentApiItem, TaskLinkCandidate>();
@@ -199,6 +211,15 @@ export async function hydrateDailyBriefTaskState(params: {
   const visibleTasks = idsToLoad.length === 0 ? [] : await params.loadVisibleTasks(idsToLoad, params.access);
   const visibleById = new Map(visibleTasks.map((task) => [task.id, task]));
   const protectedFieldsByTask = params.loadProtectedFields ? await params.loadProtectedFields(visibleTasks) : new Map();
+  const proposalHydration = params.loadPendingProposals
+    ? await params.loadPendingProposals(visibleTasks).catch(() => ({
+        proposals: new Map<string, Awaited<ReturnType<typeof toProposalDto>>>(),
+        partial: true,
+      }))
+    : {
+        proposals: new Map<string, Awaited<ReturnType<typeof toProposalDto>>>(),
+        partial: false,
+      };
   let canonicalHydrated = 0;
   let legacyHydrated = 0;
   const sections: Record<string, HydratedDailyBriefItem[]> = {};
@@ -221,7 +242,13 @@ export async function hydrateDailyBriefTaskState(params: {
       return {
         ...item,
         taskId: task.id,
-        task: toDailyBriefTaskState(task, params.access, protectedFieldsByTask.get(task.id)),
+        task: toDailyBriefTaskState(
+          task,
+          params.access,
+          protectedFieldsByTask.get(task.id),
+          proposalHydration.proposals.get(task.id) ?? null,
+          proposalHydration.partial,
+        ),
       };
     });
   }
@@ -406,6 +433,21 @@ export async function hydrateDailyBriefState(params: {
     access: params.access,
     loadVisibleTasks: params.loadVisibleTasks,
     loadProtectedFields: (tasks) => loadTaskProtectedFields(params.db, tasks),
+    loadPendingProposals: async (tasks) => {
+      const bundles = await loadPendingTaskChangeProposalBundles(
+        params.db,
+        tasks.map((task) => task.id),
+      );
+      const proposals = new Map<string, Awaited<ReturnType<typeof toProposalDto>>>();
+      await Promise.all(
+        tasks.map(async (task) => {
+          const bundle = bundles.get(task.id);
+          if (!bundle) return;
+          proposals.set(task.id, await toProposalDto(params.db, bundle, task, params.access));
+        }),
+      );
+      return { proposals, partial: false };
+    },
     logger: params.logger,
   });
   const sections: Record<string, HydratedDailyBriefItem[]> = Object.fromEntries(

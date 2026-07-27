@@ -7,6 +7,7 @@ import {
   type TaskMemoryItem,
   createConversationFollowupsRepository,
 } from "./conversation-followups";
+import { createLocalTaskMutationPolicy } from "./local-task-mutations";
 
 const USER_ID = "user-followups";
 const ASSIGNEE_ID = "person-followups";
@@ -340,6 +341,106 @@ describe("createConversationFollowupsRepository", () => {
         evidence_json: null,
       },
     ]);
+  });
+
+  it("applies unprotected Summarizer metadata and proposes a protected human field", async () => {
+    const conversationId = await seedConversation(db, "slack", "channel", "C-protected-change");
+    const createdMessage = await seedMessage(db, conversationId, { providerMessageId: "protected-created" });
+    const changedMessage = await seedMessage(db, conversationId, {
+      providerMessageId: "protected-changed",
+      text: "Use the launch title and treat this as high priority.",
+    });
+    const repo = createConversationFollowupsRepository(db);
+    const [created] = await repo.applyTaskChanges({
+      userId: USER_ID,
+      taskMemory: [],
+      allowedMessageIds: [createdMessage],
+      allowedConversationIds: [conversationId],
+      changes: [newChange("Original task", [createdMessage])],
+      now: NOW,
+    });
+    const taskId = appliedTaskId(created);
+    await createLocalTaskMutationPolicy(db).mutateHumanTask({
+      taskId,
+      userId: USER_ID,
+      expectedRevision: 0,
+      changes: { title: "Human title" },
+      surface: "web",
+      mutationId: "human-title",
+      now: "2026-07-16T10:30:00.000Z",
+    });
+    const memory = await repo.loadTaskMemory({ userId: USER_ID, conversationIds: [conversationId] });
+
+    const [result] = await repo.applyTaskChanges({
+      userId: USER_ID,
+      taskMemory: memory,
+      allowedMessageIds: [changedMessage],
+      allowedConversationIds: [conversationId],
+      changes: [changedChange(taskId, [changedMessage], { title: "Agent title", priority: "high" })],
+      now: "2026-07-16T11:00:00.000Z",
+    });
+    const task = await db
+      .selectFrom("tasks")
+      .select(["title", "priority", "revision"])
+      .where("id", "=", taskId)
+      .executeTakeFirstOrThrow();
+    const proposal = await db
+      .selectFrom("task_change_proposals")
+      .innerJoin("task_change_proposal_fields", "task_change_proposal_fields.proposal_id", "task_change_proposals.id")
+      .select([
+        "task_change_proposals.state",
+        "task_change_proposal_fields.field",
+        "task_change_proposal_fields.base_value_json",
+        "task_change_proposal_fields.proposed_value_json",
+      ])
+      .where("task_change_proposals.task_id", "=", taskId)
+      .execute();
+
+    expect(result).toEqual({ status: "applied", kind: "changed", taskId });
+    expect(task).toEqual({ title: "Human title", priority: "high", revision: 2 });
+    expect(proposal).toEqual([
+      {
+        state: "pending",
+        field: "title",
+        base_value_json: JSON.stringify("Human title"),
+        proposed_value_json: JSON.stringify("Agent title"),
+      },
+    ]);
+  });
+
+  it("returns a typed conflict when an unprotected Summarizer base value changed", async () => {
+    const conversationId = await seedConversation(db, "slack", "channel", "C-base-conflict");
+    const createdMessage = await seedMessage(db, conversationId, { providerMessageId: "conflict-created" });
+    const changedMessage = await seedMessage(db, conversationId, {
+      providerMessageId: "conflict-changed",
+      text: "This is now high priority.",
+    });
+    const repo = createConversationFollowupsRepository(db);
+    const [created] = await repo.applyTaskChanges({
+      userId: USER_ID,
+      taskMemory: [],
+      allowedMessageIds: [createdMessage],
+      allowedConversationIds: [conversationId],
+      changes: [newChange("Conflict task", [createdMessage])],
+      now: NOW,
+    });
+    const taskId = appliedTaskId(created);
+    const memory = await repo.loadTaskMemory({ userId: USER_ID, conversationIds: [conversationId] });
+    await db.updateTable("tasks").set({ priority: "low", revision: 1 }).where("id", "=", taskId).execute();
+
+    const [result] = await repo.applyTaskChanges({
+      userId: USER_ID,
+      taskMemory: memory,
+      allowedMessageIds: [changedMessage],
+      allowedConversationIds: [conversationId],
+      changes: [changedChange(taskId, [changedMessage], { priority: "high" })],
+      now: "2026-07-16T11:00:00.000Z",
+    });
+
+    expect(result).toEqual({ status: "rejected", kind: "changed", reason: "task_changed" });
+    await expect(
+      db.selectFrom("tasks").select(["priority", "revision"]).where("id", "=", taskId).executeTakeFirstOrThrow(),
+    ).resolves.toEqual({ priority: "low", revision: 1 });
   });
 
   it("leaves ambiguous or unsupported due dates absent or unchanged", async () => {
@@ -1086,6 +1187,7 @@ describe("createConversationFollowupsRepository", () => {
           taskId,
           evidenceMessageIds: [changedMessage],
           metadata: { title: "Unauthorized changed title" },
+          rationale: "The source changed the title.",
         },
       ],
       now: "2026-07-16T10:05:00.000Z",
@@ -2685,7 +2787,7 @@ function changedChange(
   evidenceMessageIds: number[],
   metadata: Extract<SummarizerTaskChange, { kind: "changed" }>["metadata"],
 ): SummarizerTaskChange {
-  return { kind: "changed", taskId, evidenceMessageIds, metadata };
+  return { kind: "changed", taskId, evidenceMessageIds, metadata, rationale: "The source changed task metadata." };
 }
 
 function resolvedChange(
