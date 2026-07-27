@@ -280,6 +280,7 @@ describe("EntityDrawer", () => {
   it("renders project tasks and updates Sketch-native task status", async () => {
     const user = userEvent.setup();
     let patchedStatus: string | null = null;
+    let patchedRevision: number | null = null;
     server.use(
       http.get("/api/entities/e-atlas/tasks", () =>
         HttpResponse.json({
@@ -309,6 +310,7 @@ describe("EntityDrawer", () => {
               readonlyReason: null,
               completedAt: null,
               updatedAt: "2026-05-01T00:00:00.000Z",
+              revision: 4,
               canEditStatus: true,
             },
             {
@@ -336,6 +338,7 @@ describe("EntityDrawer", () => {
               readonlyReason: null,
               completedAt: null,
               updatedAt: "2026-05-01T00:00:00.000Z",
+              revision: 2,
               canEditStatus: true,
             },
             {
@@ -363,14 +366,16 @@ describe("EntityDrawer", () => {
               readonlyReason: "external_authority",
               completedAt: null,
               updatedAt: "2026-05-01T00:00:00.000Z",
+              revision: 9,
               canEditStatus: false,
             },
           ],
         }),
       ),
       http.patch("/api/entities/e-atlas/tasks/task-summary", async ({ request }) => {
-        const body = (await request.json()) as { status: string };
+        const body = (await request.json()) as { status: string; expectedRevision: number };
         patchedStatus = body.status;
+        patchedRevision = body.expectedRevision;
         return HttpResponse.json({
           task: {
             id: "task-summary",
@@ -397,6 +402,7 @@ describe("EntityDrawer", () => {
             readonlyReason: null,
             completedAt: body.status === "done" ? "2026-05-02T00:00:00.000Z" : null,
             updatedAt: "2026-05-02T00:00:00.000Z",
+            revision: 5,
             canEditStatus: true,
           },
         });
@@ -441,6 +447,7 @@ describe("EntityDrawer", () => {
     await user.click(await screen.findByRole("option", { name: "Done" }));
 
     await waitFor(() => expect(patchedStatus).toBe("done"));
+    expect(patchedRevision).toBe(4);
   });
 
   it("renders a stable empty task state for projects", async () => {

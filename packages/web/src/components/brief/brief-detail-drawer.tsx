@@ -4,14 +4,21 @@ import type {
   DailyBriefReviewDecision,
   DailyBriefReviewState,
   DailyBriefTaskState,
+  TaskChangeProposal,
+  TaskChangeProposalDecision,
+  TaskEdit,
+  TaskPriority,
   TaskStatus,
 } from "@/lib/api";
 import { EntityChip, useEntityUiOptional } from "@/lib/entity-ui";
 import { ArrowSquareOutIcon, ClockIcon } from "@phosphor-icons/react";
 import { Badge } from "@sketch/ui/components/badge";
+import { Button } from "@sketch/ui/components/button";
+import { Input } from "@sketch/ui/components/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@sketch/ui/components/select";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@sketch/ui/components/sheet";
 import { cn } from "@sketch/ui/lib/utils";
+import { useState } from "react";
 import { BriefActionButton } from "./brief-action-button";
 import { BriefFollowupActionRail } from "./brief-followup-action-rail";
 import { labelMeta, refChips, sourceLinkLabel } from "./item-metadata";
@@ -93,8 +100,11 @@ export function BriefDetailDrawer({
   timezone,
   onClose,
   onOpenChat,
+  onUpdateTask,
   onUpdateTaskStatus,
   updatingTaskId,
+  onReviewTaskProposal,
+  updatingProposalId,
   onReviewFollowup,
   updatingReviewId,
 }: {
@@ -102,8 +112,11 @@ export function BriefDetailDrawer({
   timezone: string;
   onClose: () => void;
   onOpenChat: (prompt: string) => void;
-  onUpdateTaskStatus?: (taskId: string, status: TaskStatus) => void;
+  onUpdateTask?: (taskId: string, edit: TaskEdit) => void;
+  onUpdateTaskStatus?: (taskId: string, status: TaskStatus, expectedRevision: number) => void;
   updatingTaskId?: string | null;
+  onReviewTaskProposal?: (proposalId: string, decision: TaskChangeProposalDecision) => void;
+  updatingProposalId?: string | null;
   onReviewFollowup?: (kind: DailyBriefReviewState["kind"], id: string, decision: DailyBriefReviewDecision) => void;
   updatingReviewId?: string | null;
 }) {
@@ -119,8 +132,11 @@ export function BriefDetailDrawer({
             <DrawerBody
               item={item}
               onOpenChat={onOpenChat}
+              onUpdateTask={onUpdateTask}
               onUpdateTaskStatus={onUpdateTaskStatus}
               updatingTaskId={updatingTaskId}
+              onReviewTaskProposal={onReviewTaskProposal}
+              updatingProposalId={updatingProposalId}
               onReviewFollowup={onReviewFollowup}
               updatingReviewId={updatingReviewId}
             />
@@ -134,15 +150,21 @@ export function BriefDetailDrawer({
 function DrawerBody({
   item,
   onOpenChat,
+  onUpdateTask,
   onUpdateTaskStatus,
   updatingTaskId,
+  onReviewTaskProposal,
+  updatingProposalId,
   onReviewFollowup,
   updatingReviewId,
 }: {
   item: DailyBriefItem;
   onOpenChat: (prompt: string) => void;
-  onUpdateTaskStatus?: (taskId: string, status: TaskStatus) => void;
+  onUpdateTask?: (taskId: string, edit: TaskEdit) => void;
+  onUpdateTaskStatus?: (taskId: string, status: TaskStatus, expectedRevision: number) => void;
   updatingTaskId?: string | null;
+  onReviewTaskProposal?: (proposalId: string, decision: TaskChangeProposalDecision) => void;
+  updatingProposalId?: string | null;
   onReviewFollowup?: (kind: DailyBriefReviewState["kind"], id: string, decision: DailyBriefReviewDecision) => void;
   updatingReviewId?: string | null;
 }) {
@@ -176,10 +198,20 @@ function DrawerBody({
 
           {task ? (
             <CurrentTaskSection
+              key={`${task.id}:${task.revision}`}
               task={task}
               snapshotTitle={item.title}
+              onUpdateTask={onUpdateTask}
               onUpdateTaskStatus={onUpdateTaskStatus}
               updating={updatingTaskId === task.id}
+            />
+          ) : null}
+
+          {task?.pendingProposal ? (
+            <TaskChangeProposalSection
+              proposal={task.pendingProposal}
+              updating={updatingProposalId === task.pendingProposal.id}
+              onReview={onReviewTaskProposal}
             />
           ) : null}
 
@@ -355,22 +387,31 @@ function formatTaskPriority(priority: string | null): string | null {
 function CurrentTaskSection({
   task,
   snapshotTitle,
+  onUpdateTask,
   onUpdateTaskStatus,
   updating,
 }: {
   task: DailyBriefTaskState;
   snapshotTitle: string;
-  onUpdateTaskStatus?: (taskId: string, status: TaskStatus) => void;
+  onUpdateTask?: (taskId: string, edit: TaskEdit) => void;
+  onUpdateTaskStatus?: (taskId: string, status: TaskStatus, expectedRevision: number) => void;
   updating: boolean;
 }) {
+  const [title, setTitle] = useState(task.title);
+  const [priority, setPriority] = useState<TaskPriority | "none">(
+    task.priority === "high" || task.priority === "medium" || task.priority === "low" ? task.priority : "none",
+  );
+  const [dueAt, setDueAt] = useState(task.dueAt ?? "");
+  const [status, setStatus] = useState<TaskStatus>(task.status);
   const tone = briefTaskStatusTone(task.status);
   const showChangedTitle = task.title && task.title !== snapshotTitle;
   const externalStatus = briefTaskExternalStatus(task);
   const reason = briefTaskReadonlyReason(task);
   const updatedRelative = formatCompactRelative(task.updatedAt);
   const completedDate = task.completedAt ? formatCompactDate(task.completedAt) : null;
-  const canEdit = task.canEditStatus && onUpdateTaskStatus;
-  const priority = formatTaskPriority(task.priority);
+  const canEditStatus = task.canEditStatus && onUpdateTaskStatus;
+  const canEditMetadata = Boolean(onUpdateTask && task.canEditFields.title);
+  const priorityText = formatTaskPriority(task.priority);
   const metadata = updatedRelative || completedDate ? buildTaskMetadataLine(completedDate, updatedRelative) : null;
   const headingId = `brief-current-task-${task.id}`;
 
@@ -383,44 +424,126 @@ function CurrentTaskSection({
         <h3 id={headingId} className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
           Current task
         </h3>
-        {priority ? (
+        {priorityText ? (
           <span className="rounded-full border-[0.5px] border-border/70 bg-background/60 px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-            {priority}
+            {priorityText}
           </span>
         ) : null}
       </div>
 
       <div className="px-4 py-3">
-        {showChangedTitle ? (
+        {showChangedTitle && !canEditMetadata ? (
           <p className="mb-3 text-[13px] font-medium leading-snug text-foreground">{task.title}</p>
         ) : null}
 
-        <div className="grid grid-cols-[52px_minmax(0,1fr)] items-center gap-3">
-          <p className="text-[11px] font-medium text-muted-foreground">Status</p>
-          {canEdit ? (
-            <Select
-              value={task.status}
-              onValueChange={(value) => onUpdateTaskStatus?.(task.id, value as TaskStatus)}
-              disabled={updating}
-            >
-              <SelectTrigger aria-label={`${task.title} status`} className="h-9 w-full text-[13px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {BRIEF_TASK_STATUS_OPTIONS.map((option) => (
-                  <SelectItem key={option.value} value={option.value}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Badge variant="outline" className={cn("max-w-full px-2.5 py-1.5 text-[11px]", tone.text)}>
-              <span className={cn("mr-1 inline-block size-1.5 rounded-full", tone.dot)} aria-hidden />
-              {formatBriefTaskStatus(task.status)}
-            </Badge>
-          )}
-        </div>
+        {canEditMetadata ? (
+          <div className="space-y-3">
+            <div className="block space-y-1">
+              <span className="text-[11px] font-medium text-muted-foreground">Title</span>
+              <Input
+                aria-label="Task title"
+                value={title}
+                disabled={updating}
+                maxLength={240}
+                onChange={(event) => setTitle(event.target.value)}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="block space-y-1">
+                <span className="text-[11px] font-medium text-muted-foreground">Priority</span>
+                <Select
+                  value={priority}
+                  disabled={updating || !task.canEditFields.priority}
+                  onValueChange={(value) => setPriority(value as TaskPriority | "none")}
+                >
+                  <SelectTrigger aria-label="Task priority" className="h-9 w-full text-[13px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="high">High</SelectItem>
+                    <SelectItem value="medium">Medium</SelectItem>
+                    <SelectItem value="low">Low</SelectItem>
+                    <SelectItem value="none">None</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="block space-y-1">
+                <span className="text-[11px] font-medium text-muted-foreground">Due date</span>
+                <Input
+                  aria-label="Task due date"
+                  type="date"
+                  value={dueAt}
+                  disabled={updating || !task.canEditFields.dueAt}
+                  onChange={(event) => setDueAt(event.target.value)}
+                />
+              </div>
+            </div>
+            <div className="block space-y-1">
+              <span className="text-[11px] font-medium text-muted-foreground">Status</span>
+              <Select
+                value={status}
+                disabled={updating || !task.canEditFields.status}
+                onValueChange={(value) => setStatus(value as TaskStatus)}
+              >
+                <SelectTrigger aria-label={`${task.title} status`} className="h-9 w-full text-[13px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {BRIEF_TASK_STATUS_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex justify-end">
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating || title.trim().length === 0}
+                onClick={() =>
+                  onUpdateTask?.(task.id, {
+                    expectedRevision: task.revision,
+                    title: title.trim(),
+                    priority: priority === "none" ? null : priority,
+                    dueAt: dueAt || null,
+                    status,
+                  })
+                }
+              >
+                Save task
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-[52px_minmax(0,1fr)] items-center gap-3">
+            <p className="text-[11px] font-medium text-muted-foreground">Status</p>
+            {canEditStatus ? (
+              <Select
+                value={task.status}
+                onValueChange={(value) => onUpdateTaskStatus?.(task.id, value as TaskStatus, task.revision)}
+                disabled={updating}
+              >
+                <SelectTrigger aria-label={`${task.title} status`} className="h-9 w-full text-[13px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {BRIEF_TASK_STATUS_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <Badge variant="outline" className={cn("max-w-full px-2.5 py-1.5 text-[11px]", tone.text)}>
+                <span className={cn("mr-1 inline-block size-1.5 rounded-full", tone.dot)} aria-hidden />
+                {formatBriefTaskStatus(task.status)}
+              </Badge>
+            )}
+          </div>
+        )}
 
         {externalStatus ? (
           <p className="mt-2 pl-[64px] text-[11px] text-muted-foreground">Source status: {externalStatus}</p>
@@ -433,6 +556,73 @@ function CurrentTaskSection({
         <div className="flex items-center gap-1.5 border-t border-border/50 bg-muted/10 px-4 py-2.5 text-[11px] text-muted-foreground">
           <ClockIcon size={13} weight="regular" aria-hidden />
           <span className="tabular-nums">{metadata}</span>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function TaskChangeProposalSection({
+  proposal,
+  updating,
+  onReview,
+}: {
+  proposal: TaskChangeProposal;
+  updating: boolean;
+  onReview?: (proposalId: string, decision: TaskChangeProposalDecision) => void;
+}) {
+  const fieldLabels = { title: "Title", priority: "Priority", dueAt: "Due date" };
+  const changes = Object.entries(proposal.changes) as Array<
+    [keyof typeof fieldLabels, { before: string | null; proposed: string | null; rationale: string }]
+  >;
+
+  return (
+    <section aria-label="Suggested changes" className="rounded-lg border border-amber-400/40 bg-amber-50/40 p-4">
+      <h3 className="font-mono text-[10px] uppercase tracking-[0.12em] text-amber-700">Suggested changes</h3>
+      <div className="mt-3 space-y-3">
+        {changes.map(([field, change]) => (
+          <div key={field} className="border-l-2 border-amber-400/50 pl-3">
+            <p className="text-[11px] font-medium text-muted-foreground">{fieldLabels[field]}</p>
+            <p className="mt-1 text-[12px] text-muted-foreground line-through">{change.before ?? "Not set"}</p>
+            <p className="text-[13px] font-medium text-foreground">{change.proposed ?? "Not set"}</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">{change.rationale}</p>
+          </div>
+        ))}
+      </div>
+      {proposal.evidence.length > 0 ? (
+        <div className="mt-3">
+          <p className="text-[11px] font-medium text-muted-foreground">Supporting evidence</p>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {proposal.evidence.map((evidence) => (
+              <span
+                key={`${evidence.field}:${evidence.kind}:${evidence.refId}`}
+                className="rounded-full border border-border bg-background px-2 py-1 font-mono text-[10px] text-muted-foreground"
+              >
+                {evidence.refId}
+              </span>
+            ))}
+          </div>
+          {proposal.evidenceTruncated ? (
+            <p className="mt-1 text-[10px] text-muted-foreground">
+              Showing {proposal.evidence.length} of {proposal.evidenceCount}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {proposal.canReview && onReview ? (
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={updating}
+            onClick={() => onReview(proposal.id, "reject")}
+          >
+            Keep my values
+          </Button>
+          <Button type="button" size="sm" disabled={updating} onClick={() => onReview(proposal.id, "accept")}>
+            Accept changes
+          </Button>
         </div>
       ) : null}
     </section>

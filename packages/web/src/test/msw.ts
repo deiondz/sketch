@@ -299,7 +299,7 @@ export const handlers = [
   }),
 
   http.patch("/api/entities/:id/tasks/:taskId", async ({ params, request }) => {
-    const body = (await request.json()) as { status?: string };
+    const body = (await request.json()) as { status?: string; expectedRevision?: number };
     return HttpResponse.json({
       task: {
         id: params.taskId,
@@ -326,7 +326,10 @@ export const handlers = [
         readonlyReason: null,
         completedAt: body.status === "done" ? new Date().toISOString() : null,
         updatedAt: new Date().toISOString(),
+        revision: (body.expectedRevision ?? 0) + 1,
         canEditStatus: true,
+        canEditFields: { title: true, priority: true, dueAt: true, status: true },
+        protectedFields: ["status"],
       },
     });
   }),
@@ -359,14 +362,25 @@ export const handlers = [
         readonlyReason: null,
         completedAt: null,
         updatedAt: "2026-07-17T10:00:00.000Z",
+        revision: 1,
         canEditStatus: true,
+        canEditFields: { title: true, priority: true, dueAt: true, status: true },
+        protectedFields: [],
+        pendingProposal: null,
+        proposalContextPartial: false,
       },
     });
   }),
 
   http.patch("/api/tasks/:taskId", async ({ params, request }) => {
     const taskId = String(params.taskId);
-    const body = (await request.json()) as { status: string };
+    const body = (await request.json()) as {
+      status?: string;
+      expectedRevision: number;
+      title?: string;
+      priority?: string | null;
+      dueAt?: string | null;
+    };
     return HttpResponse.json({
       task: {
         id: taskId,
@@ -375,15 +389,15 @@ export const handlers = [
         parentName: null,
         source: "summary",
         externalRef: null,
-        title: "Linked Brief task",
-        status: body.status,
-        statusRaw: body.status,
+        title: body.title ?? "Linked Brief task",
+        status: body.status ?? "open",
+        statusRaw: body.status ?? "open",
         statusAuthority: "local",
         assigneeEntityId: null,
         assigneeName: null,
         proposedAssigneeName: null,
-        priority: "medium",
-        dueAt: null,
+        priority: body.priority ?? "medium",
+        dueAt: body.dueAt ?? null,
         provenance: "summary",
         sourceTaskId: taskId,
         createdByUserId: "user-1",
@@ -393,7 +407,12 @@ export const handlers = [
         readonlyReason: null,
         completedAt: body.status === "done" ? "2026-07-17T10:00:00.000Z" : null,
         updatedAt: "2026-07-17T10:00:00.000Z",
+        revision: body.expectedRevision + 1,
         canEditStatus: true,
+        canEditFields: { title: true, priority: true, dueAt: true, status: true },
+        protectedFields: ["status"],
+        pendingProposal: null,
+        proposalContextPartial: false,
       },
     });
   }),

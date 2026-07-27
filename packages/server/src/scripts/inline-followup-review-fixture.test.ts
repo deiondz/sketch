@@ -3,6 +3,8 @@ import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { dailyBriefRoutes, followupReviewRoutes } from "../agents/routes";
 import { AgentRunService, type AgentRunServiceDeps } from "../agents/service";
+import { taskChangeProposalRoutes } from "../api/task-change-proposals";
+import { taskRoutes } from "../api/tasks";
 import { createSettingsRepository } from "../db/repositories/settings";
 import { createUserRepository } from "../db/repositories/users";
 import type { DB } from "../db/schema";
@@ -60,10 +62,40 @@ describe("inline follow-up review fixture", () => {
           Array<{
             title: string;
             review: { id: string; kind: string; state: string; canReview: boolean } | null;
+            task: {
+              id: string;
+              revision: number;
+              title: string;
+              pendingProposal: { id: string; canReview: boolean } | null;
+            } | null;
           }>
         >;
       };
     };
+    expect(body.brief.sections.todos).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          title: "QA snapshot: Prepare launch handoff",
+          task: expect.objectContaining({
+            id: fixture.taskDurability.taskId,
+            revision: 1,
+            title: "QA: Human-authoritative launch handoff",
+            pendingProposal: expect.objectContaining({
+              id: fixture.taskDurability.proposalId,
+              canReview: true,
+            }),
+          }),
+        }),
+        expect.objectContaining({
+          title: "QA snapshot: External structural task",
+          task: expect.objectContaining({
+            id: fixture.taskDurability.externalTaskId,
+            canEditStatus: false,
+            readonlyReason: "external_authority",
+          }),
+        }),
+      ]),
+    );
     expect(body.brief.sections.looks_resolved).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -99,6 +131,20 @@ describe("inline follow-up review fixture", () => {
         }),
       ]),
     );
+
+    const proposalDecision = await app.request(
+      `/api/task-change-proposals/${fixture.taskDurability.proposalId}/decision`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision: "accept" }),
+      },
+    );
+    expect(proposalDecision.status).toBe(200);
+    await expect(proposalDecision.json()).resolves.toMatchObject({
+      proposal: { state: "accepted", canReview: false },
+      task: { title: "QA: Agent-proposed launch handoff", revision: 2 },
+    });
 
     const completion = await app.request(
       `/api/task-completion-recommendations/${fixture.completionRecommendationIds.confirmDone}`,
@@ -297,6 +343,25 @@ describe("inline follow-up review fixture", () => {
     await expect(db.selectFrom("whatsapp_keys").select("key_id").execute()).resolves.toEqual([]);
   });
 
+  it("makes a displayed proposal stale after a concurrent human correction", async () => {
+    const fixture = await seedInlineFollowupReviewFixture(db, { userId: USER_ID, now: NOW });
+    const app = createFixtureApp(db);
+    const edit = await app.request(`/api/tasks/${fixture.taskDurability.taskId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedRevision: 1, title: "QA: Newer human correction" }),
+    });
+    expect(edit.status).toBe(200);
+
+    const decision = await app.request(`/api/task-change-proposals/${fixture.taskDurability.proposalId}/decision`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "accept" }),
+    });
+    expect(decision.status).toBe(409);
+    await expect(decision.json()).resolves.toMatchObject({ error: { code: "PROPOSAL_STALE" } });
+  });
+
   it("resets its own namespace without duplicating cards and can be cleared", async () => {
     await seedInlineFollowupReviewFixture(db, { userId: USER_ID, now: NOW });
     await seedInlineFollowupReviewFixture(db, { userId: USER_ID, now: NOW });
@@ -343,7 +408,7 @@ describe("inline follow-up review fixture", () => {
     } as unknown as AgentRunService;
     const app = new Hono();
     app.use("*", async (c, next) => {
-      c.set("sub", "fixture-auth-sub");
+      c.set("sub", USER_ID);
       c.set("email", "fixture-reviewer@example.com");
       c.set("role", "admin");
       c.set("adminCanReadAllFiles", false);
@@ -351,6 +416,8 @@ describe("inline follow-up review fixture", () => {
     });
     app.route("/api/daily-briefs", dailyBriefRoutes(routeService, database, createTestLogger()));
     app.route("/api", followupReviewRoutes(routeService, database));
+    app.route("/api/tasks", taskRoutes(database));
+    app.route("/api/task-change-proposals", taskChangeProposalRoutes(database));
     return app;
   }
 });

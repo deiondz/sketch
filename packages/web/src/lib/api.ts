@@ -529,6 +529,36 @@ export interface EntityRelationEvidenceResponse {
 }
 
 export type TaskStatus = "open" | "in_progress" | "done" | "dropped";
+export type TaskPriority = "high" | "medium" | "low";
+export type TaskEditableField = "title" | "priority" | "dueAt" | "status";
+export type TaskChangeProposalDecision = "accept" | "reject";
+
+export interface TaskChangeProposal {
+  id: string;
+  taskId: string;
+  state: "pending" | "accepted" | "rejected" | "superseded";
+  createdAt: string;
+  supersededByProposalId: string | null;
+  changes: Partial<
+    Record<Exclude<TaskEditableField, "status">, { before: string | null; proposed: string | null; rationale: string }>
+  >;
+  evidence: Array<{
+    field: Exclude<TaskEditableField, "status">;
+    kind: "file" | "fact" | "entity" | "mention" | "source_ref" | "conversation_message";
+    refId: string;
+  }>;
+  evidenceCount: number;
+  evidenceTruncated: boolean;
+  canReview: boolean;
+}
+
+export interface TaskEdit {
+  expectedRevision: number;
+  title?: string;
+  priority?: TaskPriority | null;
+  dueAt?: string | null;
+  status?: TaskStatus;
+}
 
 export interface Task {
   id: string;
@@ -555,7 +585,12 @@ export interface Task {
   readonlyReason: "not_owner" | "external_authority" | null;
   completedAt: string | null;
   updatedAt: string;
+  revision: number;
   canEditStatus: boolean;
+  canEditFields: Record<TaskEditableField, boolean>;
+  protectedFields: TaskEditableField[];
+  pendingProposal?: TaskChangeProposal | null;
+  proposalContextPartial?: boolean;
 }
 
 export type EntityTask = Task;
@@ -1076,10 +1111,16 @@ export interface DailyBriefTaskState {
   /** "local" when Sketch owns the status, "external" when a source system does. */
   statusAuthority: string;
   priority: string | null;
+  dueAt: string | null;
   completedAt: string | null;
   updatedAt: string;
+  revision: number;
   /** Whether the viewer is allowed to mutate the status from the Brief. */
   canEditStatus: boolean;
+  canEditFields: Record<TaskEditableField, boolean>;
+  protectedFields: TaskEditableField[];
+  pendingProposal?: TaskChangeProposal | null;
+  proposalContextPartial?: boolean;
   /** Why the status is read-only for the viewer, when it is. */
   readonlyReason: "not_owner" | "external_authority" | null;
 }
@@ -2511,10 +2552,10 @@ export const api = {
       const qs = params.toString();
       return request<{ tasks: EntityTask[] }>(`/api/entities/${id}/tasks${qs ? `?${qs}` : ""}`);
     },
-    updateTaskStatus(id: string, taskId: string, status: TaskStatus) {
+    updateTaskStatus(id: string, taskId: string, status: TaskStatus, expectedRevision: number) {
       return request<{ task: EntityTask }>(`/api/entities/${id}/tasks/${taskId}`, {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, expectedRevision }),
       });
     },
     listBindings(id: string, effective = true) {
@@ -2808,12 +2849,23 @@ export const api = {
     get(taskId: string) {
       return request<{ task: Task }>(`/api/tasks/${encodeURIComponent(taskId)}`);
     },
-    /** Update a task's status. PATCH /api/tasks/:taskId — returns the updated task. */
-    updateStatus(taskId: string, status: TaskStatus) {
+    update(taskId: string, edit: TaskEdit) {
       return request<{ task: Task }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(edit),
       });
+    },
+    updateStatus(taskId: string, status: TaskStatus, expectedRevision: number) {
+      return this.update(taskId, { status, expectedRevision });
+    },
+    decideProposal(proposalId: string, decision: TaskChangeProposalDecision) {
+      return request<{ proposal: TaskChangeProposal; task: Task; idempotent: boolean }>(
+        `/api/task-change-proposals/${encodeURIComponent(proposalId)}/decision`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ decision }),
+        },
+      );
     },
   },
   workspace: {

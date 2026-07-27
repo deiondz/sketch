@@ -36,9 +36,15 @@ function baseTask(overrides: Partial<DailyBriefTaskState> = {}): DailyBriefTaskS
     statusRaw: null,
     statusAuthority: "local",
     priority: "medium",
+    dueAt: null,
     completedAt: null,
     updatedAt: "2026-07-17T10:00:00.000Z",
+    revision: 3,
     canEditStatus: true,
+    canEditFields: { title: true, priority: true, dueAt: true, status: true },
+    protectedFields: [],
+    pendingProposal: null,
+    proposalContextPartial: false,
     readonlyReason: null,
     ...overrides,
   };
@@ -439,7 +445,78 @@ describe("Brief detail drawer Current task section", () => {
     await user.click(combobox);
     await user.click(await screen.findByRole("option", { name: "Done" }));
 
-    expect(onUpdateTaskStatus).toHaveBeenCalledWith("task-edit", "done");
+    expect(onUpdateTaskStatus).toHaveBeenCalledWith("task-edit", "done", 3);
+  });
+
+  it("saves title, priority, and due date against the displayed revision", async () => {
+    const user = userEvent.setup();
+    const task = baseTask({
+      id: "task-metadata",
+      title: "Current wording",
+      priority: "medium",
+      dueAt: null,
+      revision: 7,
+    });
+    const brief = briefWithTodos([todoItem("t-metadata", "Snapshot title", task)]);
+    const onUpdateTask = vi.fn();
+
+    renderWithProviders(<DailyBrief brief={brief} running={false} onOpenChat={() => {}} onUpdateTask={onUpdateTask} />);
+
+    await user.click(screen.getByRole("button", { name: /Snapshot title/ }));
+    const drawer = await screen.findByRole("dialog");
+    await user.clear(within(drawer).getByLabelText("Task title"));
+    await user.type(within(drawer).getByLabelText("Task title"), "Human wording");
+    await user.click(within(drawer).getByRole("combobox", { name: "Task priority" }));
+    await user.click(await screen.findByRole("option", { name: "High" }));
+    await user.type(within(drawer).getByLabelText("Task due date"), "2026-08-14");
+    await user.click(within(drawer).getByRole("button", { name: "Save task" }));
+
+    expect(onUpdateTask).toHaveBeenCalledWith("task-metadata", {
+      expectedRevision: 7,
+      title: "Human wording",
+      priority: "high",
+      dueAt: "2026-08-14",
+      status: "in_progress",
+    });
+  });
+
+  it("shows a pending proposal and submits exact accept and reject decisions", async () => {
+    const user = userEvent.setup();
+    const task = baseTask({
+      pendingProposal: {
+        id: "proposal-1",
+        taskId: "task-1",
+        state: "pending",
+        createdAt: "2026-07-17T11:00:00.000Z",
+        supersededByProposalId: null,
+        changes: {
+          title: { before: "Live task title", proposed: "Agent suggestion", rationale: "New source evidence" },
+        },
+        evidence: [{ field: "title", kind: "file", refId: "file-1" }],
+        evidenceCount: 1,
+        evidenceTruncated: false,
+        canReview: true,
+      },
+    });
+    const brief = briefWithTodos([todoItem("t-proposal", "Snapshot title", task)]);
+    const onReviewTaskProposal = vi.fn();
+
+    renderWithProviders(
+      <DailyBrief brief={brief} running={false} onOpenChat={() => {}} onReviewTaskProposal={onReviewTaskProposal} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /Snapshot title/ }));
+    const drawer = await screen.findByRole("dialog");
+    expect(within(drawer).getByText("Suggested changes")).toBeInTheDocument();
+    expect(within(drawer).getByText("Agent suggestion")).toBeInTheDocument();
+    expect(within(drawer).getByText("New source evidence")).toBeInTheDocument();
+    expect(within(drawer).getByText("file-1")).toBeInTheDocument();
+
+    await user.click(within(drawer).getByRole("button", { name: "Accept changes" }));
+    await user.click(within(drawer).getByRole("button", { name: "Keep my values" }));
+
+    expect(onReviewTaskProposal).toHaveBeenNthCalledWith(1, "proposal-1", "accept");
+    expect(onReviewTaskProposal).toHaveBeenNthCalledWith(2, "proposal-1", "reject");
   });
 
   it("presents priority, status, and update metadata with clear labels", async () => {

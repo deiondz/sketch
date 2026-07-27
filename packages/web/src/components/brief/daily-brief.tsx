@@ -3,6 +3,8 @@ import type {
   DailyBriefItem,
   DailyBriefReviewDecision,
   DailyBriefReviewState,
+  TaskChangeProposalDecision,
+  TaskEdit,
   TaskStatus,
 } from "@/lib/api";
 import { useEntityUiOptional } from "@/lib/entity-ui";
@@ -70,8 +72,11 @@ export function DailyBrief({
   enabledSections,
   calendarConnected,
   onOpenChat,
+  onUpdateTask,
   onUpdateTaskStatus,
   updatingTaskId,
+  onReviewTaskProposal,
+  updatingProposalId,
   onReviewFollowup,
   updatingReviewId,
 }: {
@@ -82,10 +87,13 @@ export function DailyBrief({
   /** Whether the reader has a calendar connected — drives the meetings empty state. */
   calendarConnected?: boolean;
   onOpenChat: (prompt: string) => void;
+  onUpdateTask?: (taskId: string, edit: TaskEdit) => void;
   /** Status-update handler owned by Home; passed through to the detail drawer. */
-  onUpdateTaskStatus?: (taskId: string, status: TaskStatus) => void;
+  onUpdateTaskStatus?: (taskId: string, status: TaskStatus, expectedRevision: number) => void;
   /** taskId currently being updated, to disable its control; null when idle. */
   updatingTaskId?: string | null;
+  onReviewTaskProposal?: (proposalId: string, decision: TaskChangeProposalDecision) => void;
+  updatingProposalId?: string | null;
   onReviewFollowup?: (kind: DailyBriefReviewState["kind"], id: string, decision: DailyBriefReviewDecision) => void;
   updatingReviewId?: string | null;
 }) {
@@ -196,8 +204,11 @@ export function DailyBrief({
         timezone={brief.timezone}
         onClose={() => setSelectedItemId(null)}
         onOpenChat={onOpenChat}
+        onUpdateTask={onUpdateTask}
         onUpdateTaskStatus={onUpdateTaskStatus}
         updatingTaskId={updatingTaskId}
+        onReviewTaskProposal={onReviewTaskProposal}
+        updatingProposalId={updatingProposalId}
         onReviewFollowup={onReviewFollowup}
         updatingReviewId={updatingReviewId}
       />

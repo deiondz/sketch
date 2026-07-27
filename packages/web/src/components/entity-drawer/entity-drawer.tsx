@@ -568,15 +568,20 @@ interface TasksPanelProps {
 function TasksPanel({ entityId, tasksQuery }: TasksPanelProps) {
   const queryClient = useQueryClient();
   const updateMutation = useMutation({
-    mutationFn: ({ taskId, status }: { taskId: string; status: TaskStatus }) =>
-      api.entities.updateTaskStatus(entityId, taskId, status),
+    mutationFn: ({
+      taskId,
+      status,
+      expectedRevision,
+    }: { taskId: string; status: TaskStatus; expectedRevision: number }) =>
+      api.entities.updateTaskStatus(entityId, taskId, status, expectedRevision),
     onSuccess: ({ task }) => {
       queryClient.setQueryData<{ tasks: EntityTask[] }>(tasksKey(entityId), (current) => ({
         tasks: (current?.tasks ?? []).map((item) => (item.id === task.id ? task : item)),
       }));
       toast.success("Task status updated");
     },
-    onError: (err: Error) => {
+    onError: async (err: Error) => {
+      await queryClient.invalidateQueries({ queryKey: tasksKey(entityId) });
       toast.error(err.message);
     },
   });
@@ -625,7 +630,9 @@ function TasksPanel({ entityId, tasksQuery }: TasksPanelProps) {
             key={task.id}
             task={task}
             disabled={updateMutation.isPending}
-            onStatusChange={(status) => updateMutation.mutate({ taskId: task.id, status })}
+            onStatusChange={(status) =>
+              updateMutation.mutate({ taskId: task.id, status, expectedRevision: task.revision })
+            }
           />
         ))}
       </div>

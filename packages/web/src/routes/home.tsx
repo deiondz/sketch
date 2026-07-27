@@ -1,8 +1,15 @@
 import { DailyBriefEmptyState } from "@/components/brief/brief-empty-state";
 import { DailyBrief } from "@/components/brief/daily-brief";
 import { applyReviewOverlayToBriefResponse, applyTaskOverlayToBriefResponse } from "@/components/brief/task-overlay";
-import type { DailyBriefResponse, DailyBriefReviewDecision, DailyBriefReviewState, TaskStatus } from "@/lib/api";
-import { api } from "@/lib/api";
+import type {
+  DailyBriefResponse,
+  DailyBriefReviewDecision,
+  DailyBriefReviewState,
+  TaskChangeProposalDecision,
+  TaskEdit,
+  TaskStatus,
+} from "@/lib/api";
+import { ApiRequestError, api } from "@/lib/api";
 import { chatPrefillTargetFromPrompt } from "@/lib/chat-target";
 import { TabContentContainer } from "@sketch/ui/components/tab-content-container";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -41,7 +48,15 @@ export function HomePage() {
   const running = briefQuery.data?.running || generateMutation.isPending;
 
   const updateTaskStatusMutation = useMutation({
-    mutationFn: ({ taskId, status }: { taskId: string; status: TaskStatus }) => api.tasks.updateStatus(taskId, status),
+    mutationFn: ({
+      taskId,
+      status,
+      expectedRevision,
+    }: {
+      taskId: string;
+      status: TaskStatus;
+      expectedRevision: number;
+    }) => api.tasks.updateStatus(taskId, status, expectedRevision),
     onSuccess: ({ task }) => {
       queryClient.setQueryData<DailyBriefResponse>(DAILY_BRIEF_QUERY_KEY, (current) =>
         current ? applyTaskOverlayToBriefResponse(current, task) : current,
@@ -49,13 +64,56 @@ export function HomePage() {
       void queryClient.invalidateQueries({ queryKey: DAILY_BRIEF_QUERY_KEY });
       toast.success("Task status updated");
     },
-    onError: (error) => {
+    onError: async (error) => {
+      if (error instanceof ApiRequestError && error.code === "TASK_CHANGED") {
+        await queryClient.refetchQueries({ queryKey: DAILY_BRIEF_QUERY_KEY });
+      }
       toast.error(error instanceof Error ? error.message : "Failed to update task status");
+    },
+  });
+  const updateTaskMutation = useMutation({
+    mutationFn: ({ taskId, edit }: { taskId: string; edit: TaskEdit }) => api.tasks.update(taskId, edit),
+    onSuccess: ({ task }) => {
+      queryClient.setQueryData<DailyBriefResponse>(DAILY_BRIEF_QUERY_KEY, (current) =>
+        current ? applyTaskOverlayToBriefResponse(current, task) : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: DAILY_BRIEF_QUERY_KEY });
+      toast.success("Task updated");
+    },
+    onError: async (error) => {
+      if (error instanceof ApiRequestError && error.code === "TASK_CHANGED") {
+        await queryClient.refetchQueries({ queryKey: DAILY_BRIEF_QUERY_KEY });
+      }
+      toast.error(error instanceof Error ? error.message : "Failed to update task");
     },
   });
   const updatingTaskId = updateTaskStatusMutation.isPending
     ? (updateTaskStatusMutation.variables?.taskId ?? null)
-    : null;
+    : updateTaskMutation.isPending
+      ? (updateTaskMutation.variables?.taskId ?? null)
+      : null;
+  const proposalMutation = useMutation({
+    mutationFn: ({ proposalId, decision }: { proposalId: string; decision: TaskChangeProposalDecision }) =>
+      api.tasks.decideProposal(proposalId, decision),
+    onSuccess: ({ task }, variables) => {
+      queryClient.setQueryData<DailyBriefResponse>(DAILY_BRIEF_QUERY_KEY, (current) =>
+        current ? applyTaskOverlayToBriefResponse(current, task) : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: DAILY_BRIEF_QUERY_KEY });
+      toast.success(variables.decision === "accept" ? "Suggested changes accepted" : "Kept your task values");
+    },
+    onError: async (error) => {
+      if (
+        error instanceof ApiRequestError &&
+        (error.code === "PROPOSAL_STALE" ||
+          error.code === "PROPOSAL_ALREADY_DECIDED" ||
+          error.code === "PROPOSAL_SUPERSEDED")
+      ) {
+        await queryClient.refetchQueries({ queryKey: DAILY_BRIEF_QUERY_KEY });
+      }
+      toast.error(error instanceof Error ? error.message : "Failed to review task suggestion");
+    },
+  });
   const reviewMutation = useMutation({
     mutationFn: ({
       kind,
@@ -107,8 +165,13 @@ export function HomePage() {
           onOpenChat={(prompt) => {
             void navigate(chatPrefillTargetFromPrompt(prompt));
           }}
-          onUpdateTaskStatus={(taskId, status) => updateTaskStatusMutation.mutate({ taskId, status })}
+          onUpdateTask={(taskId, edit) => updateTaskMutation.mutate({ taskId, edit })}
+          onUpdateTaskStatus={(taskId, status, expectedRevision) =>
+            updateTaskStatusMutation.mutate({ taskId, status, expectedRevision })
+          }
           updatingTaskId={updatingTaskId}
+          onReviewTaskProposal={(proposalId, decision) => proposalMutation.mutate({ proposalId, decision })}
+          updatingProposalId={proposalMutation.isPending ? (proposalMutation.variables?.proposalId ?? null) : null}
           onReviewFollowup={(kind, id, decision) => reviewMutation.mutate({ kind, id, decision })}
           updatingReviewId={updatingReviewId}
         />

@@ -8,6 +8,8 @@ import { Kysely, SqliteDialect, sql } from "kysely";
 import { CONVERSATION_SUMMARY_AGENT_KEY } from "../agents/definitions/conversation-summary";
 import { DAILY_BRIEF_AGENT_KEY, DAILY_BRIEF_AGENT_VERSION } from "../agents/definitions/daily-brief";
 import { localDateInTimezone } from "../agents/run/output-utils";
+import { createLocalTaskMutationPolicy } from "../db/repositories/local-task-mutations";
+import { createOrRebaseTaskChangeProposal } from "../db/repositories/task-change-proposal-store";
 import { createTaskDurabilityTransitionRepository } from "../db/repositories/task-durability-transition";
 import { createTaskRepository } from "../db/repositories/tasks";
 import type { DB } from "../db/schema";
@@ -75,6 +77,11 @@ export interface InlineFollowupReviewFixtureResult {
     track: string;
     dismiss: string;
   };
+  taskDurability: {
+    taskId: string;
+    proposalId: string;
+    externalTaskId: string;
+  };
 }
 
 function fixtureScope(userId: string): string {
@@ -94,6 +101,10 @@ function fixtureIds(userId: string) {
       keepOpen: `${prefix}-task-keep-open`,
       expired: `${prefix}-task-expired`,
     },
+    durabilityTaskSourceId: `${prefix}-task-durability`,
+    externalTaskSourceId: `${prefix}-task-external`,
+    externalConnectorId: `${prefix}-connector`,
+    externalFileId: `${prefix}-external-file`,
     completionRecommendationIds: {
       confirmDone: `${prefix}-recommendation-confirm-done`,
       keepOpen: `${prefix}-recommendation-keep-open`,
@@ -148,6 +159,25 @@ function fixtureItem(input: {
     structured_payload_json: JSON.stringify(input.structuredPayload),
     sort_order: input.sortOrder,
     created_at: input.now,
+  };
+}
+
+function summaryTaskItem(title: string, summary: string, sortOrder: number) {
+  return {
+    sectionKey: "action_items",
+    title,
+    summary,
+    priority: "medium" as const,
+    label: "action_item",
+    displayRef: "#inline-followup-qa",
+    actionType: null,
+    actionLabel: null,
+    actionPrompt: null,
+    sourceUrl: null,
+    structuredPayload: null,
+    canonicalTaskId: null,
+    knowledgeRefs: { entityIds: [], fileIds: [] },
+    sortOrder,
   };
 }
 
@@ -251,6 +281,7 @@ export async function clearInlineFollowupReviewFixture(db: Kysely<DB>, userId: s
     .where((eb) =>
       eb.or([
         eb("source_task_id", "in", Object.values(ids.completionTaskSourceIds)),
+        eb("source_task_id", "in", [ids.durabilityTaskSourceId, ids.externalTaskSourceId]),
         eb("origin_agent_output_id", "=", ids.sourceOutputId),
       ]),
     )
@@ -275,6 +306,8 @@ export async function clearInlineFollowupReviewFixture(db: Kysely<DB>, userId: s
       .where("id", "in", Object.values(ids.completionRecommendationIds))
       .execute();
     if (taskIds.length > 0) await trx.deleteFrom("tasks").where("id", "in", taskIds).execute();
+    await trx.deleteFrom("indexed_files").where("id", "=", ids.externalFileId).execute();
+    await trx.deleteFrom("connector_configs").where("id", "=", ids.externalConnectorId).execute();
     await trx
       .deleteFrom("agent_outputs")
       .where("id", "in", [ids.briefOutputId, ids.sourceOutputId])
@@ -458,24 +491,11 @@ export async function seedInlineFollowupReviewFixture(
 
   const tasks = createTaskRepository(db);
   const completionTaskEntries = await Promise.all(
-    (Object.keys(COMPLETION_TITLES) as Array<keyof typeof COMPLETION_TITLES>).map(async (key) => {
-      const result = await tasks.upsertTask({
-        parentEntityId: null,
-        parentSourceRef: null,
-        parentName: null,
-        source: "summary",
-        externalRef: null,
-        title: COMPLETION_TITLES[key],
-        status: "open",
-        statusRaw: "open",
-        statusAuthority: "local",
-        assigneeEntityId: null,
-        assigneeName: null,
-        priority: "medium",
-        dueAt: null,
-        provenance: "summary",
-        sourceTaskId: ids.completionTaskSourceIds[key],
-        createdByUserId: options.userId,
+    (Object.keys(COMPLETION_TITLES) as Array<keyof typeof COMPLETION_TITLES>).map(async (key, index) => {
+      const result = await tasks.promoteSummaryTask({
+        userId: options.userId,
+        item: summaryTaskItem(COMPLETION_TITLES[key], "Fixture completion review task.", index),
+        originOutputId: ids.sourceOutputId,
       });
       return [key, result.taskId] as const;
     }),
@@ -505,6 +525,110 @@ export async function seedInlineFollowupReviewFixture(
         updated_at: now,
       })),
     )
+    .execute();
+
+  const durabilityTask = await tasks.promoteSummaryTask({
+    userId: options.userId,
+    item: summaryTaskItem("QA: Prepare launch handoff", "Fixture human-authoritative task.", 4),
+    originOutputId: ids.sourceOutputId,
+  });
+  const humanEdit = await createLocalTaskMutationPolicy(db).mutateHumanTask({
+    taskId: durabilityTask.taskId,
+    userId: options.userId,
+    assigneeEntityIds: [],
+    canEditAllLocalTasks: true,
+    expectedRevision: 0,
+    changes: {
+      title: "QA: Human-authoritative launch handoff",
+      priority: "high",
+      dueAt: shiftDays(nowDate, 7).slice(0, 10),
+    },
+    surface: "web",
+    now,
+  });
+  if (humanEdit.status !== "applied") throw new Error("Fixture human-authoritative task edit failed.");
+  await db
+    .updateTable("tasks")
+    .set({ source_conversation_id: conversation.id })
+    .where("id", "=", durabilityTask.taskId)
+    .execute();
+  const proposal = await db.transaction().execute((trx) =>
+    createOrRebaseTaskChangeProposal(trx, {
+      taskId: durabilityTask.taskId,
+      currentValues: {
+        title: humanEdit.task.title,
+        priority: humanEdit.task.priority,
+        due_at: humanEdit.task.due_at,
+      },
+      fields: [
+        {
+          field: "title",
+          observedRevision: humanEdit.task.revision,
+          baseValue: humanEdit.task.title,
+          proposedValue: "QA: Agent-proposed launch handoff",
+          rationale: "Later source evidence uses a conflicting title.",
+          sourceOccurredAt: shiftDays(nowDate, 1),
+          originAgentOutputId: ids.sourceOutputId,
+          evidence: [{ kind: "conversation_message", refId: String(messageRows[0]?.id) }],
+        },
+      ],
+      now,
+    }),
+  );
+  await db
+    .insertInto("connector_configs")
+    .values({
+      id: ids.externalConnectorId,
+      connector_type: "linear",
+      auth_type: "none",
+      credentials: "{}",
+      sync_status: "disabled",
+      created_by: options.userId,
+      created_at: now,
+      updated_at: now,
+    })
+    .execute();
+  await db
+    .insertInto("indexed_files")
+    .values({
+      id: ids.externalFileId,
+      connector_config_id: ids.externalConnectorId,
+      provider_file_id: "QA-EXTERNAL-1",
+      file_name: "QA external task",
+      file_type: "issue",
+      content_category: "structured",
+      source: "linear",
+      source_path: "linear/QA-EXTERNAL-1",
+      content: "External structural task evidence",
+      summary: "External structural task evidence",
+      content_hash: ids.externalFileId,
+      is_archived: 0,
+      share_with_everyone: 1,
+      synced_at: now,
+      source_updated_at: now,
+    })
+    .execute();
+  const externalTask = await tasks.upsertTask({
+    parentEntityId: null,
+    parentSourceRef: "linear:qa",
+    parentName: "QA external source",
+    source: "linear",
+    externalRef: "QA-EXTERNAL-1",
+    title: "QA: External structural task",
+    status: "in_progress",
+    statusRaw: "In Progress",
+    statusAuthority: "external",
+    assigneeEntityId: null,
+    assigneeName: null,
+    priority: "medium",
+    dueAt: null,
+    provenance: "structural",
+    sourceTaskId: ids.externalTaskSourceId,
+    createdByUserId: options.userId,
+  });
+  await db
+    .insertInto("task_evidence")
+    .values({ task_id: externalTask.taskId, kind: "file", ref_id: ids.externalFileId })
     .execute();
 
   await db
@@ -537,6 +661,42 @@ export async function seedInlineFollowupReviewFixture(
   await db
     .insertInto("agent_output_items")
     .values([
+      fixtureItem({
+        id: `${ids.prefix}-brief-task-durability`,
+        outputId: ids.briefOutputId,
+        sectionKey: "todos",
+        title: "QA snapshot: Prepare launch handoff",
+        summary: "Edit the live task, inspect the conflicting suggestion, then accept or reject it.",
+        label: "todo",
+        actionLabel: "Ask Sketch",
+        actionPrompt: "Discuss the durable task QA fixture",
+        structuredPayload: {
+          attentionReasons: ["pending_change_review"],
+          changedFields: [],
+          taskId: durabilityTask.taskId,
+        },
+        sortOrder: 0,
+        taskId: durabilityTask.taskId,
+        now,
+      }),
+      fixtureItem({
+        id: `${ids.prefix}-brief-task-external`,
+        outputId: ids.briefOutputId,
+        sectionKey: "todos",
+        title: "QA snapshot: External structural task",
+        summary: "This task must remain read-only in Sketch.",
+        label: "todo",
+        actionLabel: "Ask Sketch",
+        actionPrompt: "Discuss the external task QA fixture",
+        structuredPayload: {
+          attentionReasons: ["high_priority"],
+          changedFields: [],
+          taskId: externalTask.taskId,
+        },
+        sortOrder: 1,
+        taskId: externalTask.taskId,
+        now,
+      }),
       fixtureItem({
         id: `${ids.prefix}-brief-confirm-done`,
         outputId: ids.briefOutputId,
@@ -662,6 +822,11 @@ export async function seedInlineFollowupReviewFixture(
       track: trackSeed.id,
       dismiss: dismissSeed.id,
     },
+    taskDurability: {
+      taskId: durabilityTask.taskId,
+      proposalId: proposal.proposalId,
+      externalTaskId: externalTask.taskId,
+    },
   };
 }
 
@@ -681,10 +846,14 @@ async function assertFixtureSchema(db: Kysely<DB>): Promise<void> {
   const migrations = await sql<{ name: string }>`
     SELECT name
     FROM kysely_migration
-    WHERE name IN ('150-task-durability-steel-thread', '151-agent-output-item-task-links')
+    WHERE name IN (
+      '150-task-durability-steel-thread',
+      '151-agent-output-item-task-links',
+      '158-task-human-authority'
+    )
   `.execute(db);
-  if (migrations.rows.length !== 2) {
-    throw new Error("Database is missing migrations 150 and 151 required by this fixture.");
+  if (migrations.rows.length !== 3) {
+    throw new Error("Database is missing migrations 150, 151, or 158 required by this fixture.");
   }
 }
 
