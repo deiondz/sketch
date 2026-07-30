@@ -65,6 +65,23 @@ describe("AI SDK automation authoring generator", () => {
     );
   });
 
+  it("decodes a definition wrapped in a JSON code fence", async () => {
+    const generateText = vi.fn().mockResolvedValue({
+      output: {
+        kind: "definition",
+        definitionJson: `\`\`\`json\n${JSON.stringify(validAuthoringDefinition)}\n\`\`\``,
+        question: "",
+      },
+      response: { modelId: "openai/gpt-5-mini" },
+      usage: {},
+    });
+    const generator = createAiSdkAutomationAuthoringGenerator({ generateText });
+
+    await expect(generator.generate(request())).resolves.toMatchObject({
+      output: { kind: "definition", definition: validAuthoringDefinition },
+    });
+  });
+
   it("decodes a clarification from the provider-compatible transport", async () => {
     const generateText = vi.fn().mockResolvedValue({
       output: {

@@ -53,6 +53,12 @@ function generationFrom(params: {
   };
 }
 
+function decodeDefinitionJson(definitionJson: string): unknown {
+  const trimmed = definitionJson.trim();
+  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\s*```$/i.exec(trimmed);
+  return JSON.parse(fenced?.[1] ?? trimmed);
+}
+
 export function createAiSdkAutomationAuthoringGenerator(
   deps: {
     generateText?: GenerateTextLike;
@@ -74,7 +80,7 @@ export function createAiSdkAutomationAuthoringGenerator(
           instructions: `${params.instructions}
 
 Return exactly one transport JSON object with the keys kind, definitionJson, and question.
-- For kind "definition", set definitionJson to the JSON-encoded definition object and question to an empty string.
+- For kind "definition", set definitionJson to the JSON-encoded definition object, without Markdown code fences, and question to an empty string.
 - For kind "clarification", set definitionJson to an empty string and question to the clarification question.
 
 The decoded semantic output must conform exactly to this schema:
@@ -97,7 +103,7 @@ ${JSON.stringify(z.toJSONSchema(automationAuthoringOutputSchema))}`,
             ...generation,
             output:
               transport.kind === "definition"
-                ? { kind: "definition", definition: JSON.parse(transport.definitionJson) }
+                ? { kind: "definition", definition: decodeDefinitionJson(transport.definitionJson) }
                 : { kind: "clarification", question: transport.question },
           };
         } catch {
