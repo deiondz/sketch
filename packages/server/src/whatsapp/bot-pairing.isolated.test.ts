@@ -174,4 +174,138 @@ describe("WhatsAppBot pairing socket ownership", () => {
 
     expect(onQr).not.toHaveBeenCalled();
   });
+
+  it("forwards QR codes from the current pairing socket", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onQr = vi.fn().mockResolvedValue(undefined);
+
+    void bot.startPairing({
+      onQr,
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError: vi.fn().mockResolvedValue(undefined),
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await pairingSocket.emitConnectionUpdate({ qr: "live-qr-payload" });
+
+    expect(onQr).toHaveBeenCalledWith("live-qr-payload");
+  });
+
+  it("reports the paired phone number when the socket opens", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onConnected = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected,
+      onError: vi.fn().mockResolvedValue(undefined),
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await pairingSocket.emitConnectionUpdate({ connection: "open" });
+
+    await expect(pairing).resolves.toBeUndefined();
+    expect(onConnected).toHaveBeenCalledWith("+10000000000");
+  });
+
+  it("attributes a logout during pairing and does not strand the promise", async () => {
+    const authState = createAuthState();
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot(authState);
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await pairingSocket.emitConnectionUpdate({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 401 }, message: "device_removed" } },
+    });
+
+    await expect(pairing).resolves.toBeUndefined();
+    expect(authState.clearCreds).toHaveBeenCalledWith("pairing-logged-out");
+    expect(onError).toHaveBeenCalledWith("Logged out — please try again");
+  });
+
+  it("surfaces an expired QR without clearing credentials", async () => {
+    const authState = createAuthState();
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot(authState);
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await pairingSocket.emitConnectionUpdate({
+      connection: "close",
+      lastDisconnect: { error: { message: "QR refs attempts ended" } },
+    });
+
+    await expect(pairing).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledWith("QR code expired");
+    expect(authState.clearCreds).not.toHaveBeenCalled();
+    expect((bot as unknown as { sock: unknown }).sock).toBeNull();
+  });
+
+  it("does not clear credentials on a 405 refusal", async () => {
+    const authState = createAuthState();
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot(authState);
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await pairingSocket.emitConnectionUpdate({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 405 }, message: "Connection Failure" } },
+    });
+
+    await expect(pairing).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledWith("Connection Failure");
+    expect(authState.clearCreds).not.toHaveBeenCalled();
+  });
+
+  it("settles once even when the socket closes repeatedly", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    const close = {
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 500 }, message: "Connection Failure" } },
+    };
+    await pairingSocket.emitConnectionUpdate(close);
+    await pairingSocket.emitConnectionUpdate(close);
+
+    await expect(pairing).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
 });
