@@ -16,6 +16,7 @@ import { resolveAgentRuntimeProviderConfigFromSettings } from "./agent/runtime/p
 import { createAgentOutputDeliveryService } from "./agents/output-delivery";
 import { AgentScheduler } from "./agents/scheduler";
 import { AgentRunService } from "./agents/service";
+import { createWorkflowIngressDispatcher } from "./api/workflows";
 import { createAiSdkAutomationAuthoringGenerator } from "./automation/authoring/generator";
 import { createAutomationAuthoringProviderLoader } from "./automation/authoring/provider";
 import { createAutomationAuthoringService } from "./automation/authoring/service";
@@ -978,6 +979,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
   if (managedMemberReconciliationEnabled) startManagedMemberReconciliation();
 
   // 10. Start platforms
+  let workflowIngressRecovery: ReturnType<typeof setInterval> | null = null;
   if (connect) {
     await startSlackBotIfConfigured().catch(() => {});
     if (backgroundWork && externalStartup) slackMembershipReconciler.start();
@@ -992,6 +994,30 @@ export async function createServer(config: Config, options?: CreateServerOptions
     if (!slack && !whatsappConnected) {
       logger.info("No channels active — pair WhatsApp via GET /api/channels/whatsapp/pair or configure Slack tokens");
     }
+
+    const workflowIngressDispatcher = createWorkflowIngressDispatcher({
+      db,
+      config,
+      logger,
+      users,
+      getSlack: () => slack,
+      whatsapp,
+      whatsappRuntime,
+      runAgent: trackedRunAgent,
+      buildMcpServers,
+      loadIntegrationProvider,
+      listAgentEnvForRuntime: (context) => agentEnvironmentVariables.listForRuntimeContext(context),
+      inboxMessagesRepo,
+      sendDm: sendDirectMessage,
+      queueManager,
+      limitAgentExecution,
+    });
+    const dispatchPendingWorkflowIngress = () =>
+      workflowIngressDispatcher
+        .dispatchPending()
+        .catch((err) => logger.error({ err }, "Failed to dispatch pending Canvas workflows"));
+    await dispatchPendingWorkflowIngress();
+    workflowIngressRecovery = setInterval(dispatchPendingWorkflowIngress, 30_000);
   }
 
   // 11. Shutdown handle
@@ -1014,6 +1040,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
       agentScheduler.stop();
       scheduler.stop();
     }
+    if (workflowIngressRecovery) clearInterval(workflowIngressRecovery);
     await slackMembershipReconciler.stop();
     if (slack) await slack.stop();
     if (whatsappSupervisor) {

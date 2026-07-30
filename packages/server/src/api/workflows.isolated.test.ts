@@ -9,12 +9,15 @@ import { createConversationRepository } from "../db/repositories/conversations";
 import { createScheduledTaskRepository } from "../db/repositories/scheduled-tasks";
 import { createSettingsRepository } from "../db/repositories/settings";
 import { createUserRepository } from "../db/repositories/users";
+import { createWorkflowIngressDeduplicationRepository } from "../db/repositories/workflow-ingress-deduplication";
 import type { DB } from "../db/schema";
 import { createApp } from "../http";
 import type { SlackBot } from "../slack/bot";
 import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
 import { WHATSAPP_TEXT_LIMIT } from "../whatsapp/chunking";
+import type { WhatsAppSocketFacade } from "../whatsapp/facade-contract";
 import type { WhatsAppRuntime } from "../whatsapp/runtime";
+import { createWorkflowIngressDispatcher } from "./workflows";
 
 const API_KEY = "sk_live_test_key";
 
@@ -98,6 +101,7 @@ async function createWorkflow(
     status?: "active" | "paused" | "completed";
     deliveryTarget?: string;
     outputTarget?: string | null;
+    outputMode?: "silent" | "deliver";
     sessionMode?: "fresh";
     threadTs?: string | null;
     steps?: Array<Record<string, unknown>>;
@@ -138,6 +142,7 @@ async function createWorkflow(
     edges: null,
     output_target: params.outputTarget ?? null,
     output_platform: null,
+    output_mode: params.outputMode ?? "deliver",
   });
   await stepContent.upsert({
     taskId: task.id,
@@ -298,6 +303,290 @@ describe("workflow invoke API", () => {
       },
       data: { issue: { title: "Fix onboarding", url: "https://linear.app/test/issue/SKE-1" } },
     });
+  });
+
+  it("deduplicates repeated keyed Canvas JSON and SSE deliveries before execution", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id });
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), { logger: createTestLogger() });
+    const request = {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({ responseMode: "json", source: "canvas", dedupKey: "canvas-event-1" }),
+    };
+
+    const first = await app.request(`/api/workflows/${task.id}/runs`, request);
+    expect(first.status).toBe(200);
+    expect((await first.json()).status).toBe("completed");
+
+    const duplicate = await app.request(`/api/workflows/${task.id}/runs`, request);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toEqual({
+      ok: true,
+      workflowId: task.id,
+      status: "deduplicated",
+      deduplicated: true,
+    });
+
+    const sseDuplicate = await app.request(`/api/workflows/${task.id}/runs`, {
+      ...request,
+      body: JSON.stringify({ responseMode: "sse", source: "canvas", dedupKey: "canvas-event-1" }),
+    });
+    const sse = await readSse(sseDuplicate);
+    expect(sseDuplicate.status).toBe(200);
+    expect(sseEvents(sse, "completed")).toEqual([
+      { ok: true, workflowId: task.id, status: "deduplicated", deduplicated: true },
+    ]);
+    expect(sse).not.toContain("run.started");
+    expect(sse).not.toContain("step.");
+
+    const runs = await db.selectFrom("automation_runs").selectAll().where("task_id", "=", task.id).execute();
+    expect(runs).toHaveLength(1);
+    expect(sdk.query).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a keyed Canvas delivery pending when its queue rejects it", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id });
+    const enqueue = vi.fn(() => false);
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      queueManager: { getQueue: () => ({ enqueue }) } as never,
+    });
+
+    const res = await app.request(`/api/workflows/${task.id}/runs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({ responseMode: "json", source: "canvas", dedupKey: "queue-rejected" }),
+    });
+
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ ok: true, workflowId: task.id, status: "pending" });
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "pending" },
+    ]);
+  });
+
+  it("runs a target-requested Canvas delivery with silent workflow output without a provider", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, outputMode: "silent" });
+    const ingress = createWorkflowIngressDeduplicationRepository(db);
+    await ingress.createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "silent-recovery",
+      requestJson: JSON.stringify({
+        source: "canvas",
+        deliveryMode: "target",
+        responseMode: "json",
+        requesterUserId: requester.id,
+      }),
+    });
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+    });
+
+    await dispatcher.dispatchPending();
+
+    await vi.waitFor(() => expect(sdk.query).toHaveBeenCalledOnce());
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "started" },
+    ]);
+  });
+
+  it("keeps pending target Canvas deliveries unclaimed until their platform provider is ready", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "C999" });
+    const ingress = createWorkflowIngressDeduplicationRepository(db);
+    await ingress.createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "target-recovery",
+      requestJson: JSON.stringify({
+        source: "canvas",
+        deliveryMode: "target",
+        responseMode: "json",
+        requesterUserId: requester.id,
+      }),
+    });
+    let slack: SlackBot | null = null;
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      getSlack: () => slack,
+    });
+
+    await dispatcher.dispatchPending();
+
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "pending" },
+    ]);
+
+    const postMessage = vi.fn().mockResolvedValue("1712345678.000000");
+    slack = { postMessage } as unknown as SlackBot;
+    await dispatcher.dispatchPending();
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith("C999", "workflow result"));
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "started" },
+    ]);
+  });
+
+  it("leaves a target Canvas delivery pending when Slack disconnects after enqueue", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "C999" });
+    const queued: Array<() => Promise<void>> = [];
+    let slack: SlackBot | null = { postMessage: vi.fn() } as unknown as SlackBot;
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      getSlack: () => slack,
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      },
+    });
+    const requestJson = JSON.stringify({
+      source: "canvas",
+      deliveryMode: "target",
+      responseMode: "json",
+      requesterUserId: requester.id,
+    });
+    await createWorkflowIngressDeduplicationRepository(db).createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "disconnect-after-enqueue",
+      requestJson,
+    });
+    const dispatched = await dispatcher.dispatch({
+      workflowId: task.id,
+      dedupKey: "disconnect-after-enqueue",
+      requestJson,
+    });
+
+    expect(dispatched.accepted).toBe(true);
+    expect(queued).toHaveLength(1);
+    slack = null;
+    await queued[0]();
+
+    await expect(dispatched.result).resolves.toBeUndefined();
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "pending" },
+    ]);
+  });
+
+  it("keeps WhatsApp group target deliveries pending when only the DM provider is connected", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "group@g.us" });
+    await db
+      .updateTable("scheduled_tasks")
+      .set({ platform: "whatsapp", context_type: "group" })
+      .where("id", "=", task.id)
+      .execute();
+    const ingress = createWorkflowIngressDeduplicationRepository(db);
+    await ingress.createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "whatsapp-group-recovery",
+      requestJson: JSON.stringify({
+        source: "canvas",
+        deliveryMode: "target",
+        responseMode: "json",
+        requesterUserId: requester.id,
+      }),
+    });
+    const whatsappRuntime = {
+      isConnected: true,
+      isTargetConnected: vi.fn((target: { kind: "dm" | "group" }) => target.kind === "dm"),
+    } as unknown as WhatsAppRuntime;
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      whatsappRuntime,
+    });
+
+    await dispatcher.dispatchPending();
+
+    expect(whatsappRuntime.isTargetConnected).toHaveBeenCalledWith({ kind: "group", groupId: "group@g.us" });
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "pending" },
+    ]);
+  });
+
+  it("keeps WhatsApp target deliveries pending when the legacy facade is not paired", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "dm:+15551234567" });
+    await db
+      .updateTable("scheduled_tasks")
+      .set({ platform: "whatsapp", context_type: "dm" })
+      .where("id", "=", task.id)
+      .execute();
+    const ingress = createWorkflowIngressDeduplicationRepository(db);
+    await ingress.createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "whatsapp-facade-recovery",
+      requestJson: JSON.stringify({
+        source: "canvas",
+        deliveryMode: "target",
+        responseMode: "json",
+        requesterUserId: requester.id,
+      }),
+    });
+    const status = vi.fn().mockResolvedValue({ connected: false, phoneNumber: null });
+    const whatsapp = { pairing: { status } } as unknown as WhatsAppSocketFacade;
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      whatsapp,
+    });
+
+    await dispatcher.dispatchPending();
+
+    expect(status).toHaveBeenCalledOnce();
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "pending" },
+    ]);
+  });
+
+  it("does not deduplicate keyless Canvas or external API deliveries", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id });
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), { logger: createTestLogger() });
+
+    for (const body of [
+      { responseMode: "json", source: "canvas" },
+      { responseMode: "json", source: "canvas", dedupKey: "" },
+      { responseMode: "json", source: "external-api", requesterUserId: requester.id, dedupKey: "external-key" },
+    ]) {
+      for (let i = 0; i < 2; i++) {
+        const response = await app.request(`/api/workflows/${task.id}/runs`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${API_KEY}` },
+          body: JSON.stringify(body),
+        });
+        expect(response.status).toBe(200);
+      }
+    }
+
+    expect(sdk.query).toHaveBeenCalledTimes(6);
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").selectAll().execute()).toEqual([]);
   });
 
   it("treats null Canvas metadata fields as absent", async () => {

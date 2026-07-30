@@ -748,6 +748,15 @@ export interface ScheduledTasksTable {
   last_edited_by: string | null;
 }
 
+export interface WorkflowIngressDedupKeysTable {
+  workflow_id: string;
+  dedup_key: string;
+  request_json: string;
+  status: Generated<string>;
+  created_at: Generated<string>;
+  started_at: string | null;
+}
+
 export interface AutomationRunsTable {
   id: string;
   task_id: string;
@@ -1441,6 +1450,7 @@ export interface DB {
   whatsapp_backfill_ranges: WhatsAppBackfillRangesTable;
   whatsapp_window_keepalives: WhatsAppWindowKeepAlivesTable;
   scheduled_tasks: ScheduledTasksTable;
+  workflow_ingress_dedup_keys: WorkflowIngressDedupKeysTable;
   automation_runs: AutomationRunsTable;
   automation_step_content: AutomationStepContentTable;
   agent_outputs: AgentOutputsTable;

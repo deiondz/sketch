@@ -14,6 +14,7 @@ import type { createInboxMessagesRepository } from "../db/repositories/inbox-mes
 import { type ScheduledTaskRow, createScheduledTaskRepository } from "../db/repositories/scheduled-tasks";
 import { createSettingsRepository } from "../db/repositories/settings";
 import type { createUserRepository } from "../db/repositories/users";
+import { createWorkflowIngressDeduplicationRepository } from "../db/repositories/workflow-ingress-deduplication";
 import type { DB } from "../db/schema";
 import type { IntegrationProvider } from "../integrations/types";
 import type { Logger } from "../logger";
@@ -46,6 +47,7 @@ const workflowRunSchema = z
     canvasActionNodeId: nullableCanvasMetadataStringSchema,
     canvasRunId: nullableCanvasMetadataStringSchema,
     triggerComponentKey: nullableCanvasMetadataStringSchema,
+    dedupKey: z.preprocess((value) => (value === null ? undefined : value), z.string().optional()),
   })
   .superRefine((value, ctx) => {
     if (value.source === "external-api" && !value.requesterUserId) {
@@ -57,7 +59,7 @@ const workflowRunSchema = z
     }
   });
 
-interface WorkflowRouteDeps {
+export interface WorkflowRouteDeps {
   db: Kysely<DB>;
   config: Config;
   logger: Logger;
@@ -71,7 +73,7 @@ interface WorkflowRouteDeps {
   listAgentEnvForRuntime?: (context: AgentEnvironmentRuntimeContext) => Promise<Record<string, string>>;
   inboxMessagesRepo?: ReturnType<typeof createInboxMessagesRepository>;
   sendDm?: RunAgentParams["sendDm"];
-  queueManager?: { getQueue: (key: string) => { enqueue: (fn: () => Promise<void>) => void } };
+  queueManager?: { getQueue: (key: string) => { enqueue: (fn: () => Promise<void>) => boolean } };
   limitAgentExecution?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
@@ -339,17 +341,30 @@ async function executeWorkflowRun(params: ExecuteWorkflowRunParams) {
   };
 }
 
-function enqueueWorkflowRun<T>(deps: WorkflowRouteDeps, workflowId: string, run: () => Promise<T>): Promise<T> {
-  if (!deps.queueManager) return run();
-  return new Promise<T>((resolve, reject) => {
-    deps.queueManager?.getQueue(`workflow-${workflowId}`).enqueue(async () => {
+function enqueueWorkflowRun<T>(
+  deps: WorkflowRouteDeps,
+  workflowId: string,
+  run: () => Promise<T>,
+): { accepted: boolean; result?: Promise<T> } {
+  if (!deps.queueManager) return { accepted: true, result: run() };
+  let resolveResult: (value: T) => void;
+  let rejectResult: (reason?: unknown) => void;
+  const result = new Promise<T>((resolve, reject) => {
+    resolveResult = resolve;
+    rejectResult = reject;
+  });
+  try {
+    const accepted = deps.queueManager.getQueue(`workflow-${workflowId}`).enqueue(async () => {
       try {
-        resolve(await run());
+        resolveResult(await run());
       } catch (err) {
-        reject(err);
+        rejectResult(err);
       }
     });
-  });
+    return accepted ? { accepted: true, result } : { accepted: false };
+  } catch {
+    return { accepted: false };
+  }
 }
 
 async function resolveRequesterId(
@@ -395,11 +410,83 @@ function buildTriggerData(parsed: WorkflowRunRequest, requesterUserId: string) {
   };
 }
 
+type StoredCanvasDelivery = WorkflowRunRequest & { requesterUserId: string };
+
+async function isWorkflowDeliveryReady(task: ScheduledTaskRow, deps: WorkflowRouteDeps): Promise<boolean> {
+  const delivery = resolveWorkflowDelivery(task);
+  if (delivery.mode === "silent") return true;
+  if (delivery.platform === "slack") return Boolean(deps.getSlack?.());
+  if (deps.whatsappRuntime) {
+    return deps.whatsappRuntime.isTargetConnected(whatsappTargetFromDeliveryTarget(delivery.targetId));
+  }
+  return (await deps.whatsapp?.pairing.status())?.connected ?? false;
+}
+
+export function createWorkflowIngressDispatcher(deps: WorkflowRouteDeps) {
+  const tasks = createScheduledTaskRepository(deps.db);
+  const runsRepo = createAutomationRunsRepository(deps.db);
+  const stepContentRepo = createAutomationStepContentRepository(deps.db);
+  const ingressDeduplication = createWorkflowIngressDeduplicationRepository(deps.db);
+  const loadIntegrationProvider = deps.loadIntegrationProvider ?? (async () => null);
+
+  async function dispatch(input: {
+    workflowId: string;
+    dedupKey: string;
+    requestJson: string;
+    onEvent?: Parameters<typeof executeAutomation>[0]["onEvent"];
+  }) {
+    let stored: StoredCanvasDelivery;
+    try {
+      stored = workflowRunSchema.parse(JSON.parse(input.requestJson)) as StoredCanvasDelivery;
+    } catch (err) {
+      deps.logger.error({ err, workflowId: input.workflowId }, "Invalid durable Canvas workflow delivery");
+      return { accepted: true };
+    }
+    const task = await tasks.getById(input.workflowId);
+    if (!task || task.status !== "active") return { accepted: true };
+    const delivery = resolveWorkflowDelivery(task);
+    if (stored.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps))) return { accepted: false };
+    const executionRequest = delivery.mode === "silent" ? { ...stored, deliveryMode: "silent" as const } : stored;
+    const triggerData = buildTriggerData(executionRequest, executionRequest.requesterUserId);
+    const queued = enqueueWorkflowRun(deps, input.workflowId, async () => {
+      if (executionRequest.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps))) return undefined;
+      if (!(await ingressDeduplication.markStarted(input))) return undefined;
+      return executeWorkflowRun({
+        workflowId: input.workflowId,
+        task,
+        triggerData,
+        parsed: executionRequest,
+        deps,
+        runsRepo,
+        stepContentRepo,
+        loadIntegrationProvider,
+        onEvent: input.onEvent,
+      });
+    });
+    return queued;
+  }
+
+  async function dispatchPending() {
+    const pending = await ingressDeduplication.listPendingCanvasDeliveries();
+    for (const delivery of pending) {
+      await dispatch({
+        workflowId: delivery.workflow_id,
+        dedupKey: delivery.dedup_key,
+        requestJson: delivery.request_json,
+      });
+    }
+  }
+
+  return { dispatch, dispatchPending };
+}
+
 export function workflowRoutes(deps: WorkflowRouteDeps) {
   const routes = new Hono();
   const tasks = createScheduledTaskRepository(deps.db);
   const runsRepo = createAutomationRunsRepository(deps.db);
   const stepContentRepo = createAutomationStepContentRepository(deps.db);
+  const ingressDeduplication = createWorkflowIngressDeduplicationRepository(deps.db);
+  const ingressDispatcher = createWorkflowIngressDispatcher(deps);
   const loadIntegrationProvider = deps.loadIntegrationProvider ?? (async () => null);
 
   routes.get("/", async (c) => {
@@ -421,10 +508,54 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
     try {
       task = assertActiveWorkflow(await tasks.getById(workflowId));
       const requesterUserId = await resolveRequesterId(parsed.data, task, deps.users);
+      const dedupKey = parsed.data.source === "canvas" && parsed.data.dedupKey ? parsed.data.dedupKey : undefined;
       const triggerData = buildTriggerData(parsed.data, requesterUserId);
+      if (dedupKey) {
+        const requestJson = JSON.stringify({ ...parsed.data, requesterUserId });
+        const { created } = await ingressDeduplication.createCanvasDelivery({ workflowId, dedupKey, requestJson });
+        if (!created) {
+          const response = { ok: true, workflowId, status: "deduplicated", deduplicated: true };
+          if (parsed.data.responseMode === "json") return c.json(response);
+          return streamSSE(c, async (stream) => {
+            if (!stream.aborted) await stream.writeSSE({ event: "completed", data: JSON.stringify(response) });
+          });
+        }
+        if (parsed.data.responseMode === "json") {
+          const dispatched = await ingressDispatcher.dispatch({ workflowId, dedupKey, requestJson });
+          if (!dispatched.accepted || !dispatched.result)
+            return c.json({ ok: true, workflowId, status: "pending" }, 202);
+          return c.json(await dispatched.result);
+        }
+        return streamSSE(c, async (stream) => {
+          const writeEvent = async (event: string, data: unknown) => {
+            if (!stream.aborted) await stream.writeSSE({ event, data: JSON.stringify(data) });
+          };
+          const dispatched = await ingressDispatcher.dispatch({
+            workflowId,
+            dedupKey,
+            requestJson,
+            onEvent: async (event) => {
+              if (event.type !== "completed") {
+                const { type, ...data } = event;
+                await writeEvent(type, data);
+              }
+            },
+          });
+          if (!dispatched.accepted || !dispatched.result) {
+            await writeEvent("completed", { ok: true, workflowId, status: "pending" });
+            return;
+          }
+          try {
+            await writeEvent("completed", await dispatched.result);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : "Workflow run failed";
+            await writeEvent("error", errorBody("RUN_FAILED", message));
+          }
+        });
+      }
 
       if (parsed.data.responseMode === "json") {
-        const response = await enqueueWorkflowRun(deps, workflowId, () =>
+        const queued = enqueueWorkflowRun(deps, workflowId, () =>
           executeWorkflowRun({
             workflowId,
             task,
@@ -436,7 +567,8 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
             loadIntegrationProvider,
           }),
         );
-        return c.json(response);
+        if (!queued.result) throw new Error("Workflow queue rejected");
+        return c.json(await queued.result);
       }
 
       return streamSSE(c, async (stream) => {
@@ -446,7 +578,7 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
         };
 
         try {
-          const response = await enqueueWorkflowRun(deps, workflowId, () =>
+          const queued = enqueueWorkflowRun(deps, workflowId, () =>
             executeWorkflowRun({
               workflowId,
               task,
@@ -464,7 +596,8 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
             }),
           );
 
-          await writeEvent("completed", response);
+          if (!queued.result) throw new Error("Workflow queue rejected");
+          await writeEvent("completed", await queued.result);
         } catch (err) {
           if (stream.aborted) return;
           if (err instanceof WorkflowApiError) {

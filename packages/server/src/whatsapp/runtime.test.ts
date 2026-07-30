@@ -132,6 +132,24 @@ describe("createWhatsAppRuntime", () => {
     expect(groupProvider.sendText).toHaveBeenCalledOnce();
   });
 
+  it("reports connection state for the provider selected by each target", () => {
+    const dmProvider = createDmProvider("wati");
+    const groupProvider = createGroupProvider("baileys");
+    groupProvider.isConnected = false;
+    const runtime = createWhatsAppRuntime({
+      dmProviderId: "wati",
+      groupProviderId: "baileys",
+      dmProviders: [dmProvider],
+      groupProviders: [groupProvider],
+      inboundProviders: [],
+      logger: createTestLogger(),
+    });
+
+    expect(runtime.isConnected).toBe(true);
+    expect(runtime.isTargetConnected(whatsappTargetFromDeliveryTarget("111@s.whatsapp.net"))).toBe(true);
+    expect(runtime.isTargetConnected(whatsappTargetFromDeliveryTarget("group@g.us"))).toBe(false);
+  });
+
   it("rejects group sends when the group provider is disabled", async () => {
     const runtime = createWhatsAppRuntime({
       dmProviderId: "baileys",
@@ -142,6 +160,7 @@ describe("createWhatsAppRuntime", () => {
       logger: createTestLogger(),
     });
 
+    expect(runtime.isTargetConnected(whatsappTargetFromDeliveryTarget("group@g.us"))).toBe(false);
     await expect(runtime.sendText(whatsappTargetFromDeliveryTarget("group@g.us"), "group")).rejects.toThrow(
       "WhatsApp group provider is disabled",
     );

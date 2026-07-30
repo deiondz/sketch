@@ -223,6 +223,7 @@ describe("runMigrations — full sequence", () => {
     expect(names[151]).toBe("156-operational-alerts");
     expect(names[152]).toBe("157-task-activity-events");
     expect(names[153]).toBe("158-slack-channel-participants");
+    expect(names[154]).toBe("159-workflow-ingress-deduplication");
   });
 
   it("resets reviewed combined durability routes for member-source reseeding", async () => {

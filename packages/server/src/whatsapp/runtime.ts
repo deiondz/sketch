@@ -24,6 +24,7 @@ export interface WhatsAppRuntime {
   onMessage(handler: WhatsAppMessageHandler): void;
   onHistoryMessages(handler: WhatsAppHistoryMessagesHandler): void;
   getCapabilities(target: WhatsAppTarget): WhatsAppCapabilities;
+  isTargetConnected(target: WhatsAppTarget): boolean;
   sendText(target: WhatsAppTarget, text: string, options?: WhatsAppSendOptions): Promise<WhatsAppSendResult | null>;
   sendTemplate(target: WhatsAppTarget, template: WhatsAppTemplateRequest): Promise<WhatsAppSendResult | null>;
   sendFile(target: WhatsAppTarget, filePath: string, mimeType: string, fileName: string): Promise<void>;
@@ -118,6 +119,12 @@ export function createWhatsAppRuntime(config: WhatsAppRuntimeConfig): WhatsAppRu
 
     getCapabilities(target) {
       return resolveProviderForTarget(target).capabilities;
+    },
+
+    isTargetConnected(target) {
+      if (target.kind === "dm") return dmProviders.get(config.dmProviderId)?.isConnected ?? false;
+      if (config.groupProviderId === WHATSAPP_NONE_PROVIDER_ID) return false;
+      return groupProviders.get(config.groupProviderId)?.isConnected ?? false;
     },
 
     async sendText(target, text, options) {
