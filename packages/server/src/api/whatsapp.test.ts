@@ -62,6 +62,24 @@ describe("DELETE /api/channels/whatsapp", () => {
     expect(logout).toHaveBeenCalledTimes(2);
   });
 
+  it("does not cancel pairing when none is in progress", async () => {
+    const { app, cancel } = createApp({ connected: true });
+
+    await app.request("/", { method: "DELETE" });
+
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("still reports success when the socket teardown reports nothing to do", async () => {
+    const logout = vi.fn().mockResolvedValue(undefined);
+    const { app } = createApp({ connected: false, logout });
+
+    const res = await app.request("/", { method: "DELETE" });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+  });
+
   it("rejects non-admins", async () => {
     const facade = {
       pairing: {

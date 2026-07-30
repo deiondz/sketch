@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DB } from "../db/schema";
+import type { Logger } from "../logger";
 import { createTestDb } from "../test-utils";
 import { createDbAuthState } from "./auth-store";
 
@@ -112,6 +113,17 @@ describe("createDbAuthState", () => {
     await state.keys.set({ session: { "1": { data: "fenced" } as never } });
     await clearCreds("admin-disconnect");
     expect(fencedBatches).toBe(3);
+  });
+
+  it("logs the reason every credential clear was requested with", async () => {
+    const warn = vi.fn();
+    const logger = { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger;
+    const { saveCreds, clearCreds } = await createDbAuthState(db, logger);
+    await saveCreds();
+
+    await clearCreds("logged-out");
+
+    expect(warn).toHaveBeenCalledWith({ reason: "logged-out" }, "Clearing WhatsApp credentials");
   });
 
   it("saveCreds overwrites existing creds (upsert)", async () => {
