@@ -68,12 +68,19 @@ export function whatsappRoutes(whatsapp: WhatsAppSocketFacade) {
     return c.json({ success: true });
   });
 
+  /**
+   * Idempotent by design. Disconnect is the recovery path an admin reaches for precisely when
+   * the connection is unhealthy, so gating it on connection health locks the door from inside.
+   * An in-flight pairing stream is cancelled first, otherwise its socket would outlive the
+   * disconnect and `pairingInProgress` would block every later pairing attempt.
+   */
   routes.delete("/", async (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
 
-    if (!(await whatsapp.pairing.status()).connected) {
-      return c.json({ error: { code: "NOT_CONNECTED", message: "WhatsApp is not connected" } }, 400);
+    if (pairingInProgress) {
+      await whatsapp.pairing.cancel();
+      if (pairingSettled) await pairingSettled;
     }
     await whatsapp.pairing.logout();
     return c.json({ success: true });

@@ -1,0 +1,177 @@
+import type { Kysely } from "kysely";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DB } from "../db/schema";
+import { createTestDb, createTestLogger } from "../test-utils";
+
+const { makeWASocketMock, fetchLatestBaileysVersionMock } = vi.hoisted(() => ({
+  makeWASocketMock: vi.fn(),
+  fetchLatestBaileysVersionMock: vi.fn(),
+}));
+
+vi.mock("@whiskeysockets/baileys", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@whiskeysockets/baileys")>();
+  return {
+    ...actual,
+    default: makeWASocketMock,
+    makeWASocket: makeWASocketMock,
+    fetchLatestBaileysVersion: fetchLatestBaileysVersionMock,
+  };
+});
+
+const { WhatsAppBot } = await import("./bot");
+
+interface FakeSocket {
+  ev: { on: (event: string, handler: (payload: unknown) => Promise<void> | void) => void };
+  end: ReturnType<typeof vi.fn>;
+  user: { id: string } | undefined;
+  emitConnectionUpdate: (payload: unknown) => Promise<void>;
+}
+
+function createFakeSocket(): FakeSocket {
+  const handlers = new Map<string, Array<(payload: unknown) => Promise<void> | void>>();
+  return {
+    ev: {
+      on: (event, handler) => {
+        const existing = handlers.get(event) ?? [];
+        existing.push(handler);
+        handlers.set(event, existing);
+      },
+    },
+    end: vi.fn(),
+    user: { id: "10000000000:1@s.whatsapp.net" },
+    emitConnectionUpdate: async (payload) => {
+      for (const handler of handlers.get("connection.update") ?? []) await handler(payload);
+    },
+  };
+}
+
+function createAuthState() {
+  return {
+    state: { creds: {}, keys: {} },
+    saveCreds: vi.fn().mockResolvedValue(undefined),
+    clearCreds: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+describe("WhatsAppBot pairing socket ownership", () => {
+  let db: Kysely<DB>;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+    fetchLatestBaileysVersionMock.mockResolvedValue({ version: [2, 3000, 1], isLatest: true });
+    makeWASocketMock.mockReset();
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+    vi.restoreAllMocks();
+  });
+
+  function createBot(authState = createAuthState()) {
+    return new WhatsAppBot({
+      db,
+      logger: createTestLogger(),
+      watchdogEnabled: false,
+      authStateFactory: async () => authState as never,
+    });
+  }
+
+  it("ignores pairing close events once a newer socket owns the connection", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    void bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    const reconnectSocket = createFakeSocket();
+    const internals = bot as unknown as { sock: unknown; activeSocketGeneration: number };
+    internals.sock = reconnectSocket;
+    internals.activeSocketGeneration += 1;
+
+    await pairingSocket.emitConnectionUpdate({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 500 }, message: "stale pairing close" } },
+    });
+
+    expect(internals.sock).toBe(reconnectSocket);
+    expect(pairingSocket.end).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalledWith("stale pairing close");
+  });
+
+  it("clears only its own socket when pairing fails while still current", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    void bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await pairingSocket.emitConnectionUpdate({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 500 }, message: "Connection Failure" } },
+    });
+
+    expect(onError).toHaveBeenCalledWith("Connection Failure");
+    expect(pairingSocket.end).toHaveBeenCalledOnce();
+    expect((bot as unknown as { sock: unknown }).sock).toBeNull();
+  });
+
+  it("settles the pairing promise when a newer socket supersedes it", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    const internals = bot as unknown as { sock: unknown; activeSocketGeneration: number };
+    internals.sock = createFakeSocket();
+    internals.activeSocketGeneration += 1;
+
+    await pairingSocket.emitConnectionUpdate({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 500 }, message: "superseded" } },
+    });
+
+    await expect(pairing).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledWith("Pairing was superseded by a newer connection");
+  });
+
+  it("does not fire the QR callback from a stale pairing socket", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = createBot();
+    const onQr = vi.fn().mockResolvedValue(undefined);
+
+    void bot.startPairing({
+      onQr,
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError: vi.fn().mockResolvedValue(undefined),
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    const internals = bot as unknown as { sock: unknown; activeSocketGeneration: number };
+    internals.sock = createFakeSocket();
+    internals.activeSocketGeneration += 1;
+
+    await pairingSocket.emitConnectionUpdate({ qr: "stale-qr-payload" });
+
+    expect(onQr).not.toHaveBeenCalled();
+  });
+});

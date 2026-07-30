@@ -575,19 +575,18 @@ describe("WhatsApp endpoints", () => {
   });
 
   describe("DELETE /api/channels/whatsapp", () => {
-    it("returns 400 when not connected", async () => {
+    it("disconnects when the socket is already down", async () => {
       await seedAdmin(db);
       const settings = createSettingsRepository(db);
       await settings.update({ onboardingCompletedAt: new Date().toISOString() });
-      const whatsapp = makeMockWhatsApp({ connected: false });
+      const disconnectFn = vi.fn();
+      const whatsapp = makeMockWhatsApp({ connected: false, logout: disconnectFn });
       const app = createApp(db, config, { whatsapp });
       const cookie = await loginAdmin(app);
 
       const res = await app.request("/api/channels/whatsapp", { method: "DELETE", headers: { Cookie: cookie } });
-      expect(res.status).toBe(400);
-
-      const body = await res.json();
-      expect(body.error.code).toBe("NOT_CONNECTED");
+      expect(res.status).toBe(200);
+      expect(disconnectFn).toHaveBeenCalledOnce();
     });
 
     it("disconnects successfully when connected", async () => {

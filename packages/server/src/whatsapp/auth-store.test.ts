@@ -110,7 +110,7 @@ describe("createDbAuthState", () => {
     });
     await saveCreds();
     await state.keys.set({ session: { "1": { data: "fenced" } as never } });
-    await clearCreds();
+    await clearCreds("admin-disconnect");
     expect(fencedBatches).toBe(3);
   });
 
@@ -166,7 +166,7 @@ describe("createDbAuthState", () => {
     const { state, saveCreds, clearCreds } = await createDbAuthState(db);
     await saveCreds();
     await state.keys.set({ "pre-key": { "1": { data: "test" } as never } });
-    await clearCreds();
+    await clearCreds("admin-disconnect");
 
     const credsRows = await db.selectFrom("whatsapp_creds").selectAll().execute();
     const keyRows = await db.selectFrom("whatsapp_keys").selectAll().execute();
@@ -181,7 +181,7 @@ describe("createDbAuthState", () => {
 
   it("ignores late writes after clearCreds", async () => {
     const { state, saveCreds, clearCreds } = await createDbAuthState(db);
-    await clearCreds();
+    await clearCreds("admin-disconnect");
 
     await saveCreds();
     await state.keys.set({ session: { "1": { data: "late-write" } as never } });
@@ -205,7 +205,7 @@ describe("createDbAuthState", () => {
 
     const pendingSave = saveCreds();
     await lookupStarted.promise;
-    await clearCreds();
+    await clearCreds("admin-disconnect");
     releaseLookup.resolve();
     await pendingSave;
 
@@ -226,7 +226,7 @@ describe("createDbAuthState", () => {
 
     const pendingSet = state.keys.set({ session: { "1": { data: "late-write" } as never } });
     await lookupStarted.promise;
-    await clearCreds();
+    await clearCreds("admin-disconnect");
     releaseLookup.resolve();
     await pendingSet;
 

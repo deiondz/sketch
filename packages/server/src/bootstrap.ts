@@ -411,7 +411,14 @@ export async function createServer(config: Config, options?: CreateServerOptions
       logger,
       usesBaileys
         ? async () => {
-            await inProcessWhatsAppLease?.resetHistoryGeneration();
+            /**
+             * `resetHistoryGeneration` throws unless the lease is held. Disconnect is idempotent
+             * and reachable before any socket has ever opened, so a never-acquired lease is a
+             * normal state here, not an error — there is no history generation to reset.
+             */
+            if (inProcessWhatsAppLease && inProcessWhatsAppLease.generation !== null) {
+              await inProcessWhatsAppLease.resetHistoryGeneration();
+            }
           }
         : undefined,
     );
