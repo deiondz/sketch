@@ -261,10 +261,11 @@ export function createAutomationAuthoringService(deps: {
       | AutomationValidationError
       | AutomationAuthoringGeneratedOutputError
       | undefined;
+    let generationDeadlineStartedAt = operationStartedAt;
 
     for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
       const startedAt = now();
-      const remainingMs = GENERATION_TIMEOUT_MS - Math.max(0, startedAt - operationStartedAt);
+      const remainingMs = GENERATION_TIMEOUT_MS - Math.max(0, startedAt - generationDeadlineStartedAt);
       if (remainingMs <= 0) {
         await deps.telemetry.recordAttempt({
           operation: params.operation,
@@ -335,6 +336,10 @@ export function createAutomationAuthoringService(deps: {
         }
         if (isTimeoutFailure(error)) {
           validationOutcome = "timeout";
+          if (attempt < MAX_GENERATION_ATTEMPTS) {
+            generationDeadlineStartedAt = now();
+            continue;
+          }
           throw new AutomationAuthoringTimeoutError();
         }
         if (!isValidationFailure(error)) {

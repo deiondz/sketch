@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import { AutomationValidationError } from "../definition";
 import { existingAutomationDefinition, poorGenerationFixtures, validAuthoringDefinition } from "./fixtures";
 import {
-  AutomationAuthoringTimeoutError,
   AutomationAuthoringValidationError,
   type StructuredAutomationAuthoringGenerator,
   createAutomationAuthoringService,
@@ -374,10 +373,48 @@ describe("automation authoring service", () => {
     expect(generate.mock.calls[1]?.[0].timeoutMs).toBe(35_000);
   });
 
-  it("classifies provider aborts as a fail-closed timeout without retrying", async () => {
+  it("retries a timed-out edit with a fresh sixty-second deadline", async () => {
+    let clock = 0;
     const timeout = new Error("request aborted");
     timeout.name = "AbortError";
-    const generate = vi.fn<StructuredAutomationAuthoringGenerator["generate"]>().mockRejectedValue(timeout);
+    const generate = vi
+      .fn<StructuredAutomationAuthoringGenerator["generate"]>()
+      .mockImplementationOnce(async () => {
+        clock = 60_000;
+        throw timeout;
+      })
+      .mockResolvedValueOnce(generation({ kind: "definition", definition: validAuthoringDefinition }));
+    const service = createAutomationAuthoringService({
+      loadProvider: async () => ({
+        provider: "openrouter",
+        modelId: "anthropic/claude-sonnet-4.6",
+        model: {} as never,
+      }),
+      generator: { generate },
+      telemetry: { recordAttempt: vi.fn().mockResolvedValue(undefined) },
+      configuredModelId: "anthropic/claude-sonnet-4.6",
+      now: () => clock,
+    });
+
+    const result = await service.edit({
+      request: "Keep the schedule and revise the digest",
+      existing: existingAutomationDefinition,
+      brokerCapable: true,
+    });
+
+    expect(result.kind).toBe("definition");
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(generate.mock.calls[0]?.[0].timeoutMs).toBe(60_000);
+    expect(generate.mock.calls[1]?.[0].timeoutMs).toBe(60_000);
+  });
+
+  it("recovers when a timed-out provider request succeeds on retry", async () => {
+    const timeout = new Error("request aborted");
+    timeout.name = "AbortError";
+    const generate = vi
+      .fn<StructuredAutomationAuthoringGenerator["generate"]>()
+      .mockRejectedValueOnce(timeout)
+      .mockResolvedValueOnce(generation({ kind: "definition", definition: validAuthoringDefinition }));
     const telemetry = { recordAttempt: vi.fn().mockResolvedValue(undefined) };
     const service = createAutomationAuthoringService({
       loadProvider: async () => ({
@@ -390,28 +427,34 @@ describe("automation authoring service", () => {
       configuredModelId: "anthropic/claude-sonnet-4.6",
     });
 
-    await expect(
-      service.create({
-        request: "Create a digest",
-        serverContext: {
-          taskId: "task-new",
+    const result = await service.create({
+      request: "Create a digest",
+      serverContext: {
+        taskId: "task-new",
+        platform: "slack",
+        contextType: "dm",
+        deliveryDefaults: {
           platform: "slack",
-          contextType: "dm",
-          deliveryDefaults: {
-            platform: "slack",
-            targetType: "dm",
-            targetId: "U123",
-            threadTs: null,
-            mode: "deliver",
-          },
-          timezone: "Asia/Kolkata",
-          currentTime: "2026-07-27T12:00:00.000Z",
+          targetType: "dm",
+          targetId: "U123",
+          threadTs: null,
+          mode: "deliver",
         },
-        brokerCapable: true,
-      }),
-    ).rejects.toBeInstanceOf(AutomationAuthoringTimeoutError);
-    expect(generate).toHaveBeenCalledTimes(1);
-    expect(telemetry.recordAttempt).toHaveBeenCalledWith(expect.objectContaining({ validationOutcome: "timeout" }));
+        timezone: "Asia/Kolkata",
+        currentTime: "2026-07-27T12:00:00.000Z",
+      },
+      brokerCapable: true,
+    });
+    expect(result.kind).toBe("definition");
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(telemetry.recordAttempt).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ attempt: 1, validationOutcome: "timeout" }),
+    );
+    expect(telemetry.recordAttempt).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ attempt: 2, validationOutcome: "valid" }),
+    );
   });
 
   it("retries transient provider failures before giving up", async () => {
