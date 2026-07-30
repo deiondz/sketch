@@ -11,6 +11,17 @@ import type { DB } from "../db/schema";
 import type { Logger } from "../logger";
 
 /**
+ * Why a credential clear happened. Required at every call site so an unpairing is always
+ * attributable in the logs — after the 2026-07-29 canvas-ai incident we could not tell which
+ * code path had deleted a tenant's credentials.
+ */
+export type WhatsAppCredentialClearReason =
+  | "logged-out"
+  | "pairing-logged-out"
+  | "admin-disconnect"
+  | "admin-disconnect-no-active-auth-state";
+
+/**
  * DB-backed Baileys credential and Signal key storage.
  * Replaces useMultiFileAuthState with Kysely/SQLite storage.
  * Auth keys update on every sent/received message -- DB is cleaner
@@ -26,7 +37,7 @@ export async function createDbAuthState(
 ): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
-  clearCreds: () => Promise<void>;
+  clearCreds: (reason: WhatsAppCredentialClearReason) => Promise<void>;
 }> {
   let cleared = false;
   const row = await db.selectFrom("whatsapp_creds").selectAll().where("id", "=", "default").executeTakeFirst();
@@ -51,8 +62,9 @@ export async function createDbAuthState(
     });
   };
 
-  const clearCreds = async () => {
+  const clearCreds = async (reason: WhatsAppCredentialClearReason) => {
     cleared = true;
+    logger?.warn({ reason }, "Clearing WhatsApp credentials");
     await write(async (executor) => {
       await executor.deleteFrom("whatsapp_creds").execute();
       await executor.deleteFrom("whatsapp_keys").execute();

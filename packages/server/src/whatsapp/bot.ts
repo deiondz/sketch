@@ -234,7 +234,7 @@ export class WhatsAppBot {
     this.authState = authState;
     const version = await getWaVersion();
 
-    this.sock = makeWASocket({
+    const socket = makeWASocket({
       version: version as WAVersion,
       auth: {
         creds: authState.state.creds,
@@ -247,13 +247,37 @@ export class WhatsAppBot {
       markOnlineOnConnect: false,
       ...(this.getMessage ? { getMessage: this.getMessage } : {}),
     });
+    this.sock = socket;
     this.activeSocketGeneration += 1;
+    const socketGeneration = this.activeSocketGeneration;
 
-    this.sock.ev.on("creds.update", authState.saveCreds);
-    this.registerGroupEventHandlers();
+    socket.ev.on("creds.update", authState.saveCreds);
+    this.registerGroupEventHandlers(socket, socketGeneration);
 
     return new Promise<void>((resolve) => {
-      this.sock?.ev.on("connection.update", async (update) => {
+      /**
+       * Callers await this promise to know pairing is over, so every exit path must settle it —
+       * including supersession by a newer socket. A stale handler that returned without settling
+       * would strand the SSE stream and hang any disconnect waiting on it.
+       */
+      let settled = false;
+      let handedOff = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+
+      socket.ev.on("connection.update", async (update) => {
+        if (socketGeneration !== this.activeSocketGeneration || socket !== this.sock) {
+          this.logger.debug({ socketGeneration }, "Ignoring WhatsApp pairing update from stale socket");
+          if (!settled && !handedOff) {
+            await callbacks.onError("Pairing was superseded by a newer connection");
+            settle();
+          }
+          return;
+        }
+
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -261,24 +285,25 @@ export class WhatsAppBot {
         }
 
         if (connection === "open") {
-          this.logger.info("WhatsApp connected after pairing");
+          this.logger.info({ socketGeneration }, "WhatsApp connected after pairing");
           this.reconnectAttempt = 0;
-          this.registerMessageHandler();
-          this.registerHistoryHandler();
+          this.registerMessageHandler(socket, socketGeneration);
+          this.registerHistoryHandler(socket, socketGeneration);
           this.startWatchdog();
           void this.syncAllGroups();
-          await this.onConnectionOpen?.(this.activeSocketGeneration);
+          await this.onConnectionOpen?.(socketGeneration);
           await callbacks.onConnected(this.phoneNumber ?? "unknown");
-          resolve();
+          settle();
         }
 
         if (connection === "close") {
           const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
           const errorMsg = lastDisconnect?.error?.message ?? "";
-          if (!this.stopping) await this.onConnectionClose?.(statusCode, this.activeSocketGeneration);
+          if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
 
           if (statusCode === DisconnectReason.restartRequired) {
             this.logger.info("WhatsApp restart required after pairing — reconnecting");
+            handedOff = true;
             const reconnectDelayMs = this.reconnectDelayMs;
             if (reconnectDelayMs) {
               await new Promise((resolve) => setTimeout(resolve, reconnectDelayMs(statusCode)));
@@ -289,43 +314,53 @@ export class WhatsAppBot {
             this.sock?.ev.on("connection.update", async (reconnectUpdate) => {
               if (reconnectUpdate.connection === "open") {
                 await callbacks.onConnected(this.phoneNumber ?? "unknown");
-                resolve();
+                settle();
               }
               if (reconnectUpdate.connection === "close") {
                 await callbacks.onError("Connection failed after pairing");
-                resolve();
+                settle();
               }
             });
             return;
           }
 
           if (statusCode === DisconnectReason.loggedOut) {
-            this.logger.warn("WhatsApp logged out during pairing");
-            await authState.clearCreds();
+            this.logger.warn({ socketGeneration }, "WhatsApp logged out during pairing");
+            await authState.clearCreds("pairing-logged-out");
             this.stopWatchdog();
-            await this.onLoggedOut?.(this.activeSocketGeneration);
+            await this.onLoggedOut?.(socketGeneration);
             await callbacks.onError("Logged out — please try again");
-            resolve();
+            settle();
             return;
           }
 
           if (errorMsg.includes("QR refs")) {
-            this.logger.info("WhatsApp QR expired");
-            this.sock?.end(undefined);
-            this.sock = null;
+            this.logger.info({ socketGeneration }, "WhatsApp QR expired");
+            this.endPairingSocket(socket);
             await callbacks.onError("QR code expired");
-            resolve();
+            settle();
             return;
           }
 
-          this.logger.info({ statusCode, error: errorMsg }, "WhatsApp disconnected during pairing");
-          this.sock?.end(undefined);
-          this.sock = null;
+          this.logger.info({ statusCode, error: errorMsg, socketGeneration }, "WhatsApp disconnected during pairing");
+          this.endPairingSocket(socket);
           await callbacks.onError(errorMsg || "Connection closed");
-          resolve();
+          settle();
         }
       });
     });
+  }
+
+  /**
+   * Ends a pairing socket without disturbing a newer socket. The pairing handler can still
+   * be running when the reconnect loop has already installed its own socket, so clearing
+   * `this.sock` unconditionally would strand the live connection with no owner.
+   */
+  private endPairingSocket(socket: WASocket): void {
+    socket.end(undefined);
+    if (socket === this.sock) {
+      this.sock = null;
+    }
   }
 
   cancelPairing(): void {
@@ -346,7 +381,12 @@ export class WhatsAppBot {
     }
   }
 
+  /**
+   * Admin-initiated unpair. Safe to call when nothing is connected: the recovery path must not
+   * depend on the connection being healthy, which is exactly when an admin reaches for it.
+   */
   async disconnect(): Promise<void> {
+    this.logger.info({ socketGeneration: this.activeSocketGeneration }, "Disconnecting WhatsApp");
     this.stopping = true;
     this.clearReconnectTimer();
     this.stopWatchdog();
@@ -355,11 +395,11 @@ export class WhatsAppBot {
       this.sock = null;
     }
     if (this.authState) {
-      await this.authState.clearCreds();
+      await this.authState.clearCreds("admin-disconnect");
       this.authState = null;
     } else {
       const authState = await this.authStateFactory();
-      await authState.clearCreds();
+      await authState.clearCreds("admin-disconnect-no-active-auth-state");
     }
   }
 
@@ -621,7 +661,7 @@ export class WhatsAppBot {
         if (statusCode === DisconnectReason.loggedOut) {
           this.clearReconnectTimer();
           this.logger.warn({ socketGeneration }, "WhatsApp logged out — clearing credentials");
-          await authState.clearCreds();
+          await authState.clearCreds("logged-out");
           this.stopWatchdog();
           if (socket === this.sock) {
             this.sock = null;
