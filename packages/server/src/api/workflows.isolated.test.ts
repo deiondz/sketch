@@ -487,6 +487,119 @@ describe("workflow invoke API", () => {
     ]);
   });
 
+  it("returns an explicit pending response when a queued Canvas JSON delivery loses its provider", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "C999" });
+    const queued: Array<() => Promise<void>> = [];
+    let slack: SlackBot | null = { postMessage: vi.fn() } as unknown as SlackBot;
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      getSlack: () => slack,
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work: () => Promise<void>) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      } as never,
+    });
+
+    const response = app.request(`/api/workflows/${task.id}/runs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({
+        responseMode: "json",
+        source: "canvas",
+        deliveryMode: "target",
+        dedupKey: "json-disconnect",
+      }),
+    });
+    await vi.waitFor(() => expect(queued).toHaveLength(1));
+    slack = null;
+    await queued[0]();
+
+    const res = await response;
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ ok: true, workflowId: task.id, status: "pending" });
+  });
+
+  it("emits an explicit pending completion when a queued Canvas SSE delivery loses its provider", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "C999" });
+    const queued: Array<() => Promise<void>> = [];
+    let slack: SlackBot | null = { postMessage: vi.fn() } as unknown as SlackBot;
+    const app = createApp(db, createTestConfig({ DATA_DIR: dataDir }), {
+      logger: createTestLogger(),
+      getSlack: () => slack,
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work: () => Promise<void>) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      } as never,
+    });
+
+    const response = app.request(`/api/workflows/${task.id}/runs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify({
+        responseMode: "sse",
+        source: "canvas",
+        deliveryMode: "target",
+        dedupKey: "sse-disconnect",
+      }),
+    });
+    await vi.waitFor(() => expect(queued).toHaveLength(1));
+    slack = null;
+    await queued[0]();
+
+    expect(sseEvents(await (await response).text(), "completed")).toEqual([
+      { ok: true, workflowId: task.id, status: "pending" },
+    ]);
+  });
+
+  it("does not enqueue a queued Canvas reservation again during recovery", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id });
+    const queued: Array<() => Promise<void>> = [];
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work: () => Promise<void>) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      },
+    });
+    const requestJson = JSON.stringify({
+      source: "canvas",
+      deliveryMode: "silent",
+      responseMode: "json",
+      requesterUserId: requester.id,
+    });
+    await createWorkflowIngressDeduplicationRepository(db).createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "queued-recovery",
+      requestJson,
+    });
+
+    await dispatcher.dispatch({ workflowId: task.id, dedupKey: "queued-recovery", requestJson });
+    await dispatcher.dispatchPending();
+
+    expect(queued).toHaveLength(1);
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "queued" },
+    ]);
+  });
+
   it("keeps WhatsApp group target deliveries pending when only the DM provider is connected", async () => {
     const { requester } = await seedTenant(db);
     const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "group@g.us" });

@@ -26,13 +26,43 @@ export function createWorkflowIngressDeduplicationRepository(db: Kysely<DB>) {
         .execute();
     },
 
+    async reserveQueued(input: { workflowId: string; dedupKey: string }): Promise<boolean> {
+      const result = await db
+        .updateTable("workflow_ingress_dedup_keys")
+        .set({ status: "queued", queued_at: new Date().toISOString() })
+        .where("workflow_id", "=", input.workflowId)
+        .where("dedup_key", "=", input.dedupKey)
+        .where("status", "=", "pending")
+        .executeTakeFirst();
+      return Number(result.numUpdatedRows) === 1;
+    },
+
+    async releaseQueued(input: { workflowId: string; dedupKey: string }): Promise<boolean> {
+      const result = await db
+        .updateTable("workflow_ingress_dedup_keys")
+        .set({ status: "pending", queued_at: null })
+        .where("workflow_id", "=", input.workflowId)
+        .where("dedup_key", "=", input.dedupKey)
+        .where("status", "=", "queued")
+        .executeTakeFirst();
+      return Number(result.numUpdatedRows) === 1;
+    },
+
+    async releaseQueuedForStartup() {
+      await db
+        .updateTable("workflow_ingress_dedup_keys")
+        .set({ status: "pending", queued_at: null })
+        .where("status", "=", "queued")
+        .execute();
+    },
+
     async markStarted(input: { workflowId: string; dedupKey: string }): Promise<boolean> {
       const result = await db
         .updateTable("workflow_ingress_dedup_keys")
         .set({ status: "started", started_at: new Date().toISOString() })
         .where("workflow_id", "=", input.workflowId)
         .where("dedup_key", "=", input.dedupKey)
-        .where("status", "=", "pending")
+        .where("status", "=", "queued")
         .executeTakeFirst();
       return Number(result.numUpdatedRows) === 1;
     },

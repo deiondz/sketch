@@ -754,6 +754,7 @@ export interface WorkflowIngressDedupKeysTable {
   request_json: string;
   status: Generated<string>;
   created_at: Generated<string>;
+  queued_at: string | null;
   started_at: string | null;
 }
 

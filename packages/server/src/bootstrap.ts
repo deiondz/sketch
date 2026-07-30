@@ -1016,6 +1016,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
       workflowIngressDispatcher
         .dispatchPending()
         .catch((err) => logger.error({ err }, "Failed to dispatch pending Canvas workflows"));
+    await workflowIngressDispatcher.recoverQueuedForStartup();
     await dispatchPendingWorkflowIngress();
     workflowIngressRecovery = setInterval(dispatchPendingWorkflowIngress, 30_000);
   }

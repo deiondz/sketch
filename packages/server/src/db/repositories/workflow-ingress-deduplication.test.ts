@@ -49,15 +49,44 @@ describe("workflow ingress deduplication repository", () => {
     });
   });
 
-  it("allows one dispatcher to start a pending delivery and never reclaims it", async () => {
+  it("allows one dispatcher to reserve and start a delivery without reclaiming it", async () => {
     const repository = createWorkflowIngressDeduplicationRepository(db);
     await repository.createCanvasDelivery({ workflowId: "workflow-a", dedupKey: "event-1", requestJson: "{}" });
+
+    const reservations = await Promise.all(
+      Array.from({ length: 4 }, () => repository.reserveQueued({ workflowId: "workflow-a", dedupKey: "event-1" })),
+    );
+    expect(reservations.filter(Boolean)).toHaveLength(1);
+    expect(await repository.listPendingCanvasDeliveries()).toEqual([]);
 
     const starts = await Promise.all(
       Array.from({ length: 4 }, () => repository.markStarted({ workflowId: "workflow-a", dedupKey: "event-1" })),
     );
     expect(starts.filter(Boolean)).toHaveLength(1);
     expect(await repository.listPendingCanvasDeliveries()).toEqual([]);
+  });
+
+  it("releases rejected reservations and resets stale queued work during startup", async () => {
+    const repository = createWorkflowIngressDeduplicationRepository(db);
+    await repository.createCanvasDelivery({ workflowId: "workflow-a", dedupKey: "released", requestJson: "{}" });
+    await repository.createCanvasDelivery({ workflowId: "workflow-b", dedupKey: "stale", requestJson: "{}" });
+    await repository.reserveQueued({ workflowId: "workflow-a", dedupKey: "released" });
+    await repository.reserveQueued({ workflowId: "workflow-b", dedupKey: "stale" });
+
+    expect(await repository.releaseQueued({ workflowId: "workflow-a", dedupKey: "released" })).toBe(true);
+    await repository.releaseQueuedForStartup();
+
+    expect(await repository.listPendingCanvasDeliveries()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          workflow_id: "workflow-a",
+          dedup_key: "released",
+          status: "pending",
+          queued_at: null,
+        }),
+        expect.objectContaining({ workflow_id: "workflow-b", dedup_key: "stale", status: "pending", queued_at: null }),
+      ]),
+    );
   });
 
   it("removes durable deliveries when the workflow is deleted", async () => {

@@ -448,22 +448,35 @@ export function createWorkflowIngressDispatcher(deps: WorkflowRouteDeps) {
     if (stored.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps))) return { accepted: false };
     const executionRequest = delivery.mode === "silent" ? { ...stored, deliveryMode: "silent" as const } : stored;
     const triggerData = buildTriggerData(executionRequest, executionRequest.requesterUserId);
+    if (!(await ingressDeduplication.reserveQueued(input))) return { accepted: false };
     const queued = enqueueWorkflowRun(deps, input.workflowId, async () => {
-      if (executionRequest.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps))) return undefined;
-      if (!(await ingressDeduplication.markStarted(input))) return undefined;
-      return executeWorkflowRun({
-        workflowId: input.workflowId,
-        task,
-        triggerData,
-        parsed: executionRequest,
-        deps,
-        runsRepo,
-        stepContentRepo,
-        loadIntegrationProvider,
-        onEvent: input.onEvent,
-      });
+      let started = false;
+      try {
+        if (executionRequest.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps)))
+          return undefined;
+        if (!(await ingressDeduplication.markStarted(input))) return undefined;
+        started = true;
+        return executeWorkflowRun({
+          workflowId: input.workflowId,
+          task,
+          triggerData,
+          parsed: executionRequest,
+          deps,
+          runsRepo,
+          stepContentRepo,
+          loadIntegrationProvider,
+          onEvent: input.onEvent,
+        });
+      } finally {
+        if (!started) await ingressDeduplication.releaseQueued(input);
+      }
     });
+    if (!queued.accepted) await ingressDeduplication.releaseQueued(input);
     return queued;
+  }
+
+  async function recoverQueuedForStartup() {
+    await ingressDeduplication.releaseQueuedForStartup();
   }
 
   async function dispatchPending() {
@@ -477,7 +490,7 @@ export function createWorkflowIngressDispatcher(deps: WorkflowRouteDeps) {
     }
   }
 
-  return { dispatch, dispatchPending };
+  return { dispatch, dispatchPending, recoverQueuedForStartup };
 }
 
 export function workflowRoutes(deps: WorkflowRouteDeps) {
@@ -524,7 +537,8 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
           const dispatched = await ingressDispatcher.dispatch({ workflowId, dedupKey, requestJson });
           if (!dispatched.accepted || !dispatched.result)
             return c.json({ ok: true, workflowId, status: "pending" }, 202);
-          return c.json(await dispatched.result);
+          const result = await dispatched.result;
+          return result ? c.json(result) : c.json({ ok: true, workflowId, status: "pending" }, 202);
         }
         return streamSSE(c, async (stream) => {
           const writeEvent = async (event: string, data: unknown) => {
@@ -546,7 +560,8 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
             return;
           }
           try {
-            await writeEvent("completed", await dispatched.result);
+            const result = await dispatched.result;
+            await writeEvent("completed", result ?? { ok: true, workflowId, status: "pending" });
           } catch (err) {
             const message = err instanceof Error ? err.message : "Workflow run failed";
             await writeEvent("error", errorBody("RUN_FAILED", message));
