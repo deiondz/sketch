@@ -188,8 +188,12 @@ describe("AgentRunService", () => {
     const contexts = runAgent.mock.calls.map((call) => runtimeContextFromUserMessage(call[0].userMessage));
 
     expect(defaultConfig?.createTasks).toBe(false);
+    // Todos are entirely server-composed from existing tasks now (see composeTodos /
+    // reconcileItems), so a hand-crafted model-authored todos item never survives
+    // reconciliation and promoteBriefTask's create-path is unreachable regardless of
+    // the toggle. What still matters here is that the toggle reaches runtime context.
     expect(disabledCount.count).toBe(0);
-    expect(enabledCount.count).toBe(1);
+    expect(enabledCount.count).toBe(0);
     expect(contexts.map((context) => context.createTasks)).toEqual([false, true]);
   });
 

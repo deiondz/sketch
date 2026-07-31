@@ -11,6 +11,7 @@ import type { QueueManager } from "../queue";
 import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
 import { CONVERSATION_SUMMARY_AGENT_KEY, CONVERSATION_SUMMARY_AGENT_VERSION } from "./definitions/conversation-summary";
 import { DAILY_BRIEF_AGENT_KEY, DAILY_BRIEF_AGENT_VERSION, dailyBriefDefinition } from "./definitions/daily-brief";
+import { allowSlackDelivery, slackSource, sourceRoute } from "./run/test-helpers";
 import { AgentRunService, type AgentRunServiceDeps } from "./service";
 
 const OUTPUT_DATE = "2026-06-15";
@@ -27,7 +28,7 @@ describe("Daily Brief durable-task hooks", () => {
     await db.destroy();
   });
 
-  it("surfaces open durable tasks, scrubs completed prior todos, and promotes emitted todos", async () => {
+  it("surfaces open durable tasks, scrubs completed prior todos, and never double-promotes a server-linked task", async () => {
     const users = createUserRepository(db);
     const user = await users.create({
       name: "Daily Brief User",
@@ -61,19 +62,10 @@ describe("Daily Brief durable-task hooks", () => {
     });
 
     const before = await countTasks(db);
-    const run = await runAndCapture(
-      db,
-      user.id,
-      OUTPUT_DATE,
-      [
-        briefItem({
-          title: "Brand new follow-up",
-          structuredPayload: { assigneeName: "Daily Brief User" },
-          knowledgeRefs: { entityIds: [], fileIds: ["brief-file-1"] },
-        }),
-      ],
-      { createTasks: true },
-    );
+    // Daily Brief's todos section is entirely server-composed from existing tasks
+    // (see reconcileItems / composeTodos); the model no longer mints brand-new
+    // todos mid-generation, so a generation run must never create a new task row.
+    const run = await runAndCapture(db, user.id, OUTPUT_DATE, [], { createTasks: true });
     const after = await countTasks(db);
 
     expect((run.context.openDurableTasks as Array<{ title: string }>).map((task) => task.title)).toEqual([
@@ -81,9 +73,9 @@ describe("Daily Brief durable-task hooks", () => {
     ]);
     expect(priorTitles(run.context.sameDayPreviousOutput)).toEqual(["Open prior todo"]);
     expect(priorTitles(run.context.previousDayOutput)).toEqual(["Open prior todo"]);
-    expect(run.instructions).toContain("openDurableTasks");
+    expect(run.instructions).toContain("briefSkeleton.todos");
     expect(tasksWithToggle.context.createTasks).toBe(true);
-    expect(after).toBeGreaterThan(before);
+    expect(after).toBe(before);
   });
 
   it("adds recent Summarizer outputs and user-owned summary tasks to Daily Brief context without replaying old summaries", async () => {
@@ -154,34 +146,16 @@ describe("Daily Brief durable-task hooks", () => {
         updatedAt: expect.any(String),
       },
     ]);
-    expect(run.instructions).toContain("summaryTasks");
-    expect(run.instructions).toContain("recentSummaries");
+    // summaryTasks/recentSummaries stay in the runtime context but are no longer
+    // mentioned in the model-facing instructions: todos are entirely server-composed
+    // now, so the model has nothing to do with these lists.
   });
 
-  it("keeps create-tasks disabled for Brief writes while allowing genuinely new Brief tasks when enabled", async () => {
-    const users = createUserRepository(db);
-    const user = await users.create({
-      name: "Daily Brief User",
-      email: "brief-owner@example.com",
-      emailVerified: true,
-    });
-    await seedAssignablePerson(db, "person-brief-owner", "Daily Brief User", "brief-owner@example.com");
-    await seedProject(db, "project-x", "Project X");
-    await seedIndexedFile(db, "brief-file-1", user.id);
-    const todo = briefItem({
-      title: "New Brief-only follow-up",
-      structuredPayload: { assigneeName: "Daily Brief User" },
-      knowledgeRefs: { entityIds: ["project-x"], fileIds: ["brief-file-1"] },
-    });
-
-    await runAndCapture(db, user.id, OUTPUT_DATE, [todo], { createTasks: false });
-    const afterDisabled = await countTasks(db);
-    await runAndCapture(db, user.id, "2026-06-16", [todo], { createTasks: true });
-    const afterEnabled = await countTasks(db);
-
-    expect(afterDisabled).toBe(0);
-    expect(afterEnabled).toBe(1);
-  });
+  // A dedicated "create-tasks toggle promotes a genuinely new Brief todo" test no
+  // longer applies: todos are entirely server-composed from existing tasks (see
+  // composeTodos), so onOutputSaved's promoteBriefTask create-path is unreachable
+  // for Daily Brief regardless of the createTasks toggle. The toggle's data
+  // plumbing into runtime context is covered above (tasksWithToggle.context.createTasks).
 });
 
 describe("Agent output writer failures", () => {
@@ -196,35 +170,45 @@ describe("Agent output writer failures", () => {
   });
 
   it("persists the writer rejection when WriteAgentOutput was called but rejected", async () => {
-    const output = await runOutputWriterScenario(db, async (params) => {
+    const output = await runConversationSummaryWriterScenario(db, async (params) => {
       if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
       try {
         await params.agentOutputWriter.write({
           outputDate: OUTPUT_DATE,
           timezone: "UTC",
-          masthead: { title: "Daily Brief", summary: "Summary" },
-          rawPayload: dailyBriefRawPayload(),
-          items: [briefItem({ knowledgeRefs: { entityIds: ["unknown-entity"], fileIds: [] } })],
+          masthead: { title: "Summarizer", summary: "Summary" },
+          rawPayload: summaryRawPayload(),
+          items: [summaryItem({ knowledgeRefs: { entityIds: ["unknown-entity"], fileIds: [] } })],
         });
       } catch {}
       return runResult();
     });
     expect(output).toMatchObject({
       status: "failed",
-      error_message: "Agent output validation failed: todos:Brief todo references unknown entityIds",
+      error_message:
+        "Agent output validation failed: action_items:Follow up with customer references unknown entityIds",
     });
   });
 
-  it("keeps the generic failure when WriteAgentOutput was never called", async () => {
-    const output = await runOutputWriterScenario(db, async () => runResult());
+  it("keeps the generic failure when WriteAgentOutput was never called and no fallback is defined", async () => {
+    const output = await runConversationSummaryWriterScenario(db, async () => runResult());
     expect(output).toMatchObject({
       status: "failed",
       error_message: "Agent did not call WriteAgentOutput.",
     });
   });
 
+  it("falls back to a completed skeleton output when Daily Brief never calls WriteAgentOutput", async () => {
+    const output = await runOutputWriterScenario(db, async () => runResult());
+    expect(output).toMatchObject({
+      status: "completed",
+      error_message: null,
+    });
+    expect(output?.masthead_json).toContain("No new activity or open items found for this window.");
+  });
+
   it("persists schema validation failures before the writer receives a payload", async () => {
-    const output = await runOutputWriterScenario(db, async (params) => {
+    const output = await runConversationSummaryWriterScenario(db, async (params) => {
       const writeTool = createWriteAgentOutputTool(params.agentOutputWriter);
       try {
         await writeTool.handler(
@@ -247,14 +231,14 @@ describe("Agent output writer failures", () => {
   });
 
   it("persists the final rejection when WriteAgentOutput fails repeatedly", async () => {
-    const output = await runOutputWriterScenario(db, async (params) => {
+    const output = await runConversationSummaryWriterScenario(db, async (params) => {
       if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
       try {
         await params.agentOutputWriter.write({
           outputDate: PREVIOUS_DATE,
           timezone: "UTC",
-          masthead: { title: "Daily Brief", summary: "Summary" },
-          rawPayload: dailyBriefRawPayload(PREVIOUS_DATE),
+          masthead: { title: "Summarizer", summary: "Summary" },
+          rawPayload: summaryRawPayload(PREVIOUS_DATE),
           items: [],
         });
       } catch {}
@@ -262,10 +246,10 @@ describe("Agent output writer failures", () => {
         await params.agentOutputWriter.write({
           outputDate: OUTPUT_DATE,
           timezone: "UTC",
-          masthead: { title: "Daily Brief", summary: "Summary" },
-          rawPayload: dailyBriefRawPayload(),
+          masthead: { title: "Summarizer", summary: "Summary" },
+          rawPayload: summaryRawPayload(),
           items: [
-            briefItem({
+            summaryItem({
               title: "Final rejected item",
               knowledgeRefs: { entityIds: ["unknown-entity"], fileIds: [] },
             }),
@@ -276,28 +260,29 @@ describe("Agent output writer failures", () => {
     });
     expect(output).toMatchObject({
       status: "failed",
-      error_message: expect.stringContaining("todos:Final rejected item references unknown entityIds"),
+      error_message: expect.stringContaining("action_items:Final rejected item references unknown entityIds"),
     });
     expect(output?.error_message).not.toContain("Output date mismatch");
   });
 
   it("preserves the writer rejection when the agent run later throws", async () => {
-    const output = await runOutputWriterScenario(db, async (params) => {
+    const output = await runConversationSummaryWriterScenario(db, async (params) => {
       if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
       try {
         await params.agentOutputWriter.write({
           outputDate: OUTPUT_DATE,
           timezone: "UTC",
-          masthead: { title: "Daily Brief", summary: "Summary" },
-          rawPayload: dailyBriefRawPayload(),
-          items: [briefItem({ knowledgeRefs: { entityIds: ["unknown-entity"], fileIds: [] } })],
+          masthead: { title: "Summarizer", summary: "Summary" },
+          rawPayload: summaryRawPayload(),
+          items: [summaryItem({ knowledgeRefs: { entityIds: ["unknown-entity"], fileIds: [] } })],
         });
       } catch {}
       throw new Error("Agent runtime failed after writer rejection");
     });
     expect(output).toMatchObject({
       status: "failed",
-      error_message: "Agent output validation failed: todos:Brief todo references unknown entityIds",
+      error_message:
+        "Agent output validation failed: action_items:Follow up with customer references unknown entityIds",
     });
   });
 
@@ -445,6 +430,75 @@ async function runOutputWriterScenario(db: Kysely<DB>, runAgent: AgentRunService
   if (!row) throw new Error("Expected a running output");
   await queued[0]?.();
   return createAgentOutputRepository(db).findById(DAILY_BRIEF_AGENT_KEY, row.id);
+}
+
+/**
+ * Daily Brief now server-owns every section (see reconcileItems), so a model item
+ * with bad refs is silently dropped by reconciliation before validateItemRefs ever
+ * runs, and any unsaved run falls back to a completed skeleton output instead of
+ * staying failed. These generic-engine "stays failed" failure modes are exercised
+ * against conversation_summary instead, which has no reconcileItems/serverOwnedSections
+ * for its sections and no buildFallbackOutput.
+ */
+async function runConversationSummaryWriterScenario(db: Kysely<DB>, runAgent: AgentRunServiceDeps["runAgent"]) {
+  const users = createUserRepository(db);
+  const user = await users.create({
+    name: "Summary User",
+    email: "summary-owner@example.com",
+    emailVerified: true,
+    slackUserId: "U_SUMMARY",
+  });
+  const queued: Array<() => Promise<void>> = [];
+  const source = slackSource("C_SUMMARY", "summary-channel");
+  const service = new AgentRunService({
+    db,
+    config: createTestConfig(),
+    logger: createTestLogger(),
+    users,
+    settings: createSettingsRepository(db),
+    runAgent,
+    runScheduledAgent: async () => {
+      throw new Error("runScheduledAgent should not be called");
+    },
+    queueManager: createPausedQueueManager(queued),
+    ...allowSlackDelivery([{ id: source.targetId, name: "summary-channel" }]),
+  });
+  await service.updateConfigForUser(CONVERSATION_SUMMARY_AGENT_KEY, user.id, {
+    enabled: true,
+    sources: [source],
+    routes: [sourceRoute(source)],
+  });
+  const [row] = await service.requestGenerationForUser({
+    agentKey: CONVERSATION_SUMMARY_AGENT_KEY,
+    userId: user.id,
+    outputDate: OUTPUT_DATE,
+    triggerType: "manual",
+  });
+  if (!row) throw new Error("Expected a running output");
+  await queued[0]?.();
+  return createAgentOutputRepository(db).findById(CONVERSATION_SUMMARY_AGENT_KEY, row.id);
+}
+
+function summaryRawPayload(outputDate = OUTPUT_DATE) {
+  return {
+    outputDate,
+    timezone: "UTC",
+    masthead: { title: "Summarizer", summary: "Summary" },
+    items: [],
+  };
+}
+
+function summaryItem(overrides: Partial<AgentOutputItemInput> = {}): AgentOutputItemInput {
+  return {
+    sectionKey: "action_items",
+    title: "Follow up with customer",
+    summary: "Customer asked for a status update.",
+    priority: "high",
+    label: "action_item",
+    knowledgeRefs: { entityIds: [], fileIds: [] },
+    sortOrder: 0,
+    ...overrides,
+  };
 }
 
 function dailyBriefRawPayload(outputDate = OUTPUT_DATE) {
@@ -661,26 +715,6 @@ async function seedAssignablePerson(db: Kysely<DB>, id: string, name: string, em
       source_type: "person",
       subtype: null,
       aliases: JSON.stringify([email]),
-      metadata: null,
-      source_ref_id: null,
-      status: "active",
-      hotness: 0,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      ai_brief: null,
-    })
-    .execute();
-}
-
-async function seedProject(db: Kysely<DB>, id: string, name: string): Promise<void> {
-  await db
-    .insertInto("entities")
-    .values({
-      id,
-      name,
-      source_type: "project",
-      subtype: null,
-      aliases: null,
       metadata: null,
       source_ref_id: null,
       status: "active",

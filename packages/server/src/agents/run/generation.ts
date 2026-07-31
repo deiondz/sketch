@@ -103,6 +103,7 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
     let lastWriteError: string | null = null;
     let lastWriteErrorAfterPersistence = false;
     let saved = false;
+    let fallbackError: string | null = null;
     const config = await this.resolveConfig(def, user.id);
     const scope = await this.resolveScopeForOutput(def, user, config, output);
     if (!scope) {
@@ -237,7 +238,7 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
         contextType: "scheduled_task",
         currentUserId: user.id,
         userRepo: this.deps.users,
-        maxTurns: 35,
+        maxTurns: def.maxTurns ?? 35,
         agentInstructions: def.buildInstructions(),
         agentAllowedTools: def.allowedTools,
         agentOutputWriter: writer,
@@ -253,11 +254,45 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
       } else {
         result = await this.deps.runAgent(agentParams);
       }
+      // Only fall back when nothing was ever actually persisted for this run. A
+      // rejection recorded after persistence (e.g. onOutputSaved throwing once the
+      // real output already landed) must not be papered over by a skeleton retry.
+      if (!saved && !lastWriteErrorAfterPersistence && def.buildFallbackOutput) {
+        const fallback = def.buildFallbackOutput(runtimeContext);
+        if (fallback) {
+          try {
+            await writer.write({
+              outputDate: output.output_date,
+              timezone: output.timezone,
+              masthead: fallback.masthead,
+              rawPayload: {
+                outputDate: output.output_date,
+                timezone: output.timezone,
+                masthead: fallback.masthead,
+                items: [],
+              },
+              items: [],
+            });
+          } catch (fallbackErr) {
+            fallbackError = sanitizeAgentOutputWriterError(fallbackErr);
+            this.deps.logger.warn(
+              { err: fallbackErr, agentKey, outputId, userId },
+              "Agent: skeleton fallback write failed",
+            );
+          }
+        }
+      }
       if (!saved) {
+        const originalStageMessage = writeAttempted
+          ? (lastWriteError ?? "WriteAgentOutput failed.")
+          : "Agent did not call WriteAgentOutput.";
+        const message = fallbackError
+          ? `${originalStageMessage} Skeleton fallback also failed: ${fallbackError}`
+          : originalStageMessage;
         if (writeAttempted) {
-          await this.repo.markWriteFailed(outputId, lastWriteError ?? "WriteAgentOutput failed.");
+          await this.repo.markWriteFailed(outputId, message);
         } else {
-          await this.repo.markFailed(outputId, "Agent did not call WriteAgentOutput.");
+          await this.repo.markFailed(outputId, message);
         }
       } else {
         await this.deps.db
@@ -536,10 +571,10 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
 
   private async validateItemRefs(def: AgentDefinition, items: AgentOutputItemInput[]): Promise<void> {
     const errors: string[] = [];
+    const serverOwnedSections = def.serverOwnedSections ?? ["looks_resolved", "untracked_followups"];
     for (const item of items) {
       const serverOwnedFollowup =
-        item.structuredPayload?.serverOwnedFollowup === true &&
-        (item.sectionKey === "looks_resolved" || item.sectionKey === "untracked_followups");
+        item.structuredPayload?.serverOwnedFollowup === true && serverOwnedSections.includes(item.sectionKey);
       if (
         def.requiresKnowledgeRefs &&
         !serverOwnedFollowup &&

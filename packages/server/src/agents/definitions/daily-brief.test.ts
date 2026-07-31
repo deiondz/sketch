@@ -10,14 +10,18 @@ import { createTaskRepository } from "../../db/repositories/tasks";
 import { createUserRepository } from "../../db/repositories/users";
 import type { DB, UsersTable } from "../../db/schema";
 import { createTestConfig, createTestDb, createTestLogger } from "../../test-utils";
+import type { BriefItem } from "../daily-brief-selection";
 import {
-  DAILY_BRIEF_ENTITY_WINDOW_DAYS,
-  DAILY_BRIEF_EVIDENCE_WINDOW_DAYS,
+  DAILY_BRIEF_AGENT_KEY,
+  DAILY_BRIEF_AGENT_VERSION,
   DAILY_BRIEF_MEETINGS_SECTION_KEY,
   type TodaysMeeting,
-  buildDailyBriefCandidateContext,
+  briefItemToOutputItem,
+  buildDailyBriefSkeleton,
   buildTodaysMeetings,
   dailyBriefDefinition,
+  enrichItems,
+  resolveTaskAttentionForContext,
 } from "./daily-brief";
 
 const NOW = new Date("2026-06-25T08:00:00.000Z");
@@ -132,20 +136,20 @@ describe("dailyBriefDefinition.buildInstructions", () => {
     const instructions = dailyBriefDefinition.buildInstructions();
 
     expect(instructions).toContain("runtime context `sections`");
-    expect(instructions).toContain("runtime context `maxItemsPerSection`");
     expect(instructions).toContain("`focus` field");
-    expect(instructions).toContain("dailyBriefCandidateContext");
-    expect(instructions).toContain("taskAttention");
-    expect(instructions).toContain("Known Task Memory");
-    expect(instructions).toContain("pending_completion_review");
-    expect(instructions).toContain("Do not claim that a task changed");
-    expect(instructions).toContain("produce fewer todos");
-    expect(instructions).toContain("evidenceSince");
-    expect(instructions).toContain("windowEnd");
+    expect(instructions).toContain("briefSkeleton.customerUpdates");
+    expect(instructions).toContain("briefSkeleton.activeProjects");
+    expect(instructions).toContain("briefSkeleton.todos");
+    expect(instructions).toContain("todaysMeetings");
+    expect(instructions).toContain("identityId");
+    expect(instructions).toContain("1-2 sentences");
+    expect(instructions).toContain("Never add, drop, merge, or reorder items");
+    expect(instructions).toContain("untracked_followups and looks_resolved are entirely server-resolved");
 
-    expect(instructions).toContain("todos:");
-    expect(instructions).toContain("customer_updates:");
-    expect(instructions).toContain("active_projects:");
+    // Formatting-only run: no knowledge-graph exploration tools are available.
+    expect(instructions).not.toContain("GetEntityContext");
+    expect(instructions).not.toContain("dailyBriefCandidateContext");
+    expect(instructions).not.toContain("taskAttention");
 
     expect(instructions).not.toMatch(/at most \d+ items/);
   });
@@ -469,204 +473,6 @@ describe("dailyBriefDefinition.onOutputSaved task linking", () => {
   });
 });
 
-describe("buildDailyBriefCandidateContext", () => {
-  let db: Kysely<DB>;
-  let user: Selectable<UsersTable>;
-
-  beforeEach(async () => {
-    db = await createTestDb();
-    user = await seedUser(db);
-    await seedConnectorConfig(db);
-  });
-
-  afterEach(async () => {
-    await db.destroy();
-  });
-
-  it("selects 7-day active entities, hot fallback entities inside 30 days, and excludes stale or invisible entities", async () => {
-    await seedEntity(db, { id: "entity-recent", name: "Recent Project", hotness: 1 });
-    await seedEntity(db, { id: "entity-hot", name: "Hot Eighth Day Project", hotness: 9 });
-    await seedEntity(db, { id: "entity-stale", name: "Stale Hot Project", hotness: 100 });
-    await seedEntity(db, { id: "entity-private", name: "Private Project", hotness: 50 });
-
-    await seedIndexedFile(db, { id: "file-recent", sourceUpdatedAt: "2026-06-24T10:00:00.000Z" });
-    await seedIndexedFile(db, { id: "file-hot", sourceUpdatedAt: "2026-06-17T10:00:00.000Z" });
-    await seedIndexedFile(db, { id: "file-stale", sourceUpdatedAt: "2026-05-20T10:00:00.000Z" });
-    await seedIndexedFile(db, {
-      id: "file-private",
-      sourceUpdatedAt: "2026-06-24T12:00:00.000Z",
-      restrictedTo: "someone-else@example.com",
-    });
-
-    await seedMention(db, { id: "mention-recent", entityId: "entity-recent", fileId: "file-recent" });
-    await seedMention(db, { id: "mention-hot", entityId: "entity-hot", fileId: "file-hot" });
-    await seedMention(db, { id: "mention-stale", entityId: "entity-stale", fileId: "file-stale" });
-    await seedMention(db, { id: "mention-private", entityId: "entity-private", fileId: "file-private" });
-
-    const context = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-25",
-      timezone: "UTC",
-      now: NOW,
-      adminCanReadAllFiles: false,
-      contentUserEmails: ["agent@example.com"],
-    });
-
-    expect(context.entityWindowDays).toBe(DAILY_BRIEF_ENTITY_WINDOW_DAYS);
-    expect(context.evidenceWindowDays).toBe(DAILY_BRIEF_EVIDENCE_WINDOW_DAYS);
-    expect(context.windowEnd).toBe("2026-06-25T23:59:59.999Z");
-    expect(context.entitySince).toBe("2026-06-18T23:59:59.999Z");
-    expect(context.evidenceSince).toBe("2026-05-26T23:59:59.999Z");
-    expect(context.recentEntities.map((entity) => entity.id)).toEqual(["entity-recent"]);
-    expect(context.hotFallbackEntities.map((entity) => entity.id)).toEqual(["entity-hot"]);
-    expect(context.recentEntities[0]).toMatchObject({
-      reason: "recent_activity",
-      evidenceCountLast30Days: 1,
-      evidenceCountLast7Days: 1,
-      sampleFileIds: ["file-recent"],
-      sampleMentionIds: ["mention-recent"],
-    });
-    expect(context.hotFallbackEntities[0]).toMatchObject({
-      reason: "hotness_fallback",
-      evidenceCountLast30Days: 1,
-      evidenceCountLast7Days: 0,
-      sampleFileIds: ["file-hot"],
-      sampleMentionIds: ["mention-hot"],
-    });
-  });
-
-  it("does not put recent entities overflow into the hotness fallback list", async () => {
-    for (let i = 0; i < 31; i += 1) {
-      await seedEntity(db, { id: `entity-recent-${i}`, name: `Recent Project ${i}`, hotness: 100 + i });
-      await seedIndexedFile(db, { id: `file-recent-${i}`, sourceUpdatedAt: "2026-06-24T10:00:00.000Z" });
-      await seedMention(db, {
-        id: `mention-recent-${i}`,
-        entityId: `entity-recent-${i}`,
-        fileId: `file-recent-${i}`,
-      });
-    }
-    await seedEntity(db, { id: "entity-fallback", name: "Fallback Project", hotness: 1 });
-    await seedIndexedFile(db, { id: "file-fallback", sourceUpdatedAt: "2026-06-17T10:00:00.000Z" });
-    await seedMention(db, {
-      id: "mention-fallback",
-      entityId: "entity-fallback",
-      fileId: "file-fallback",
-    });
-
-    const context = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-25",
-      timezone: "UTC",
-      now: NOW,
-      adminCanReadAllFiles: false,
-      contentUserEmails: ["agent@example.com"],
-    });
-
-    expect(context.recentEntities).toHaveLength(30);
-    expect(context.hotFallbackEntities.map((entity) => entity.id)).toEqual(["entity-fallback"]);
-    expect(context.hotFallbackEntities[0].evidenceCountLast7Days).toBe(0);
-  });
-
-  it("honors the admin content-read setting when building candidate context", async () => {
-    user = await seedUser(db, { id: "admin-user", email: "admin@example.com", authRole: "admin" });
-    await seedEntity(db, { id: "entity-private", name: "Private Project", hotness: 50 });
-    await seedIndexedFile(db, {
-      id: "file-private",
-      sourceUpdatedAt: "2026-06-24T12:00:00.000Z",
-      restrictedTo: "someone-else@example.com",
-    });
-    await seedMention(db, { id: "mention-private", entityId: "entity-private", fileId: "file-private" });
-
-    const defaultContext = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-25",
-      timezone: "UTC",
-      now: NOW,
-      adminCanReadAllFiles: false,
-      contentUserEmails: ["admin@example.com"],
-    });
-
-    const bypassContext = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-25",
-      timezone: "UTC",
-      now: NOW,
-      adminCanReadAllFiles: true,
-      contentUserEmails: undefined,
-    });
-
-    expect(defaultContext.recentEntities).toEqual([]);
-    expect(defaultContext.hotFallbackEntities).toEqual([]);
-    expect(bypassContext.recentEntities.map((entity) => entity.id)).toEqual(["entity-private"]);
-  });
-
-  it("uses linked provider emails when filtering candidate visibility", async () => {
-    await seedEntity(db, { id: "entity-provider-email", name: "Provider Email Project", hotness: 1 });
-    await seedIndexedFile(db, {
-      id: "file-provider-email",
-      sourceUpdatedAt: "2026-06-24T12:00:00.000Z",
-      restrictedTo: "provider@example.com",
-    });
-    await seedMention(db, {
-      id: "mention-provider-email",
-      entityId: "entity-provider-email",
-      fileId: "file-provider-email",
-    });
-
-    const primaryOnlyContext = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-25",
-      timezone: "UTC",
-      now: NOW,
-      adminCanReadAllFiles: false,
-      contentUserEmails: ["agent@example.com"],
-    });
-
-    const linkedEmailContext = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-25",
-      timezone: "UTC",
-      now: NOW,
-      adminCanReadAllFiles: false,
-      contentUserEmails: ["agent@example.com", "provider@example.com"],
-    });
-
-    expect(primaryOnlyContext.recentEntities).toEqual([]);
-    expect(linkedEmailContext.recentEntities.map((entity) => entity.id)).toEqual(["entity-provider-email"]);
-  });
-
-  it("anchors candidate windows to the requested output date instead of the current wall clock", async () => {
-    await seedEntity(db, { id: "entity-historical", name: "Historical Project", hotness: 1 });
-    await seedEntity(db, { id: "entity-future", name: "Future Project", hotness: 100 });
-    await seedIndexedFile(db, { id: "file-historical", sourceUpdatedAt: "2026-06-15T12:00:00.000Z" });
-    await seedIndexedFile(db, { id: "file-future", sourceUpdatedAt: "2026-06-24T12:00:00.000Z" });
-    await seedMention(db, { id: "mention-historical", entityId: "entity-historical", fileId: "file-historical" });
-    await seedMention(db, { id: "mention-future", entityId: "entity-future", fileId: "file-future" });
-
-    const context = await buildDailyBriefCandidateContext({
-      db,
-      user,
-      outputDate: "2026-06-15",
-      timezone: "Asia/Kolkata",
-      now: NOW,
-      adminCanReadAllFiles: false,
-      contentUserEmails: ["agent@example.com"],
-    });
-
-    expect(context.windowEnd).toBe("2026-06-15T18:29:59.999Z");
-    expect(context.entitySince).toBe("2026-06-08T18:29:59.999Z");
-    expect(context.evidenceSince).toBe("2026-05-16T18:29:59.999Z");
-    expect(context.recentEntities.map((entity) => entity.id)).toEqual(["entity-historical"]);
-    expect(context.hotFallbackEntities).toEqual([]);
-  });
-});
-
 async function seedCalendarEvent(
   db: Kysely<DB>,
   params: {
@@ -929,6 +735,433 @@ describe("buildTodaysMeetings", () => {
   });
 });
 
+describe("enrichItems", () => {
+  let db: Kysely<DB>;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+    await seedConnectorConfig(db);
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  async function seedFileWithProviderUrl(id: string, providerUrl: string | null): Promise<void> {
+    await db
+      .insertInto("indexed_files")
+      .values({
+        id,
+        connector_config_id: "config-1",
+        provider_file_id: `provider-${id}`,
+        file_name: `${id}.md`,
+        file_type: "document",
+        content_category: "document",
+        source: "fireflies",
+        source_path: null,
+        provider_url: providerUrl,
+        content: "brief evidence",
+        summary: null,
+        context_note: null,
+        access_scope_id: null,
+        content_hash: null,
+        source_updated_at: NOW.toISOString(),
+        source_created_at: null,
+        synced_at: NOW.toISOString(),
+        embedding_status: "pending",
+      })
+      .execute();
+  }
+
+  function todoWithSourceUrl(sourceUrl: string | undefined, fileIds: string[]): AgentOutputItemInput {
+    return {
+      sectionKey: "todos",
+      title: "Brief todo",
+      summary: "Summary",
+      priority: "high",
+      label: "todo",
+      sourceUrl,
+      knowledgeRefs: { entityIds: [], fileIds },
+      sortOrder: 0,
+    };
+  }
+
+  it("uses the referenced file's provider URL instead of an agent-provided source URL", async () => {
+    await seedFileWithProviderUrl("safe-source-file", "https://docs.example.com/source");
+
+    const [item] = await enrichItems(db, [todoWithSourceUrl("javascript:alert(1)", ["safe-source-file"])]);
+
+    expect(item.sourceUrl).toBe("https://docs.example.com/source");
+  });
+
+  it("drops the agent-provided source URL when the referenced file has no provider URL", async () => {
+    await seedFileWithProviderUrl("source-file-without-url", null);
+
+    const [item] = await enrichItems(db, [
+      todoWithSourceUrl("https://phishing.example.com/source", ["source-file-without-url"]),
+    ]);
+
+    expect(item.sourceUrl).toBeNull();
+  });
+});
+
+describe("buildDailyBriefSkeleton", () => {
+  let db: Kysely<DB>;
+  const WINDOW_START = "2026-06-24T08:00:00.000Z";
+  const NOW_FOR_SKELETON = new Date("2026-06-25T08:00:00.000Z");
+
+  beforeEach(async () => {
+    db = await createTestDb();
+    await seedConnectorConfig(db);
+    await db
+      .insertInto("entities")
+      .values({
+        id: "person-reader",
+        name: "Reader Person",
+        source_type: "person",
+        subtype: null,
+        aliases: null,
+        metadata: null,
+        source_ref_id: null,
+        status: "confirmed",
+        hotness: 0,
+        created_at: WINDOW_START,
+        updated_at: WINDOW_START,
+        ai_brief: null,
+      })
+      .execute();
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  async function seedAssignedTask(id: string, updatedAt: string, dueAt: string | null = null): Promise<void> {
+    await db
+      .insertInto("tasks")
+      .values({
+        id,
+        parent_entity_id: null,
+        parent_source_ref: null,
+        parent_name: null,
+        source: "linear",
+        external_ref: null,
+        title: "Ship the release",
+        normalized_title: "ship the release",
+        status: "open",
+        status_raw: null,
+        status_authority: "source",
+        assignee_entity_id: "person-reader",
+        assignee_name: null,
+        proposed_assignee_name: null,
+        priority: null,
+        due_at: dueAt,
+        provenance: "structural",
+        source_task_id: id,
+        created_by_user_id: null,
+        updated_at: updatedAt,
+        status_changed_at: null,
+        valid_from: NOW_FOR_SKELETON.toISOString(),
+        valid_to: null,
+        created_at: WINDOW_START,
+      })
+      .execute();
+  }
+
+  it("produces byte-identical structured items across two runs against the same frozen DB state", async () => {
+    await seedAssignedTask("task-1", "2026-06-24T18:00:00.000Z");
+    await seedAssignedTask("task-2", "2026-06-24T19:00:00.000Z");
+
+    const input = {
+      db,
+      userId: "user-1",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    };
+
+    const first = await buildDailyBriefSkeleton(input);
+    const second = await buildDailyBriefSkeleton(input);
+
+    expect(first).toEqual(second);
+    expect(first.todos.length).toBeGreaterThan(0);
+  });
+
+  it("appends composeTodos' stale-digest notes as a trailing todos item", async () => {
+    // 15 days before NOW_FOR_SKELETON, well past the 14-day overdue threshold.
+    await seedAssignedTask("task-overdue", "2026-06-24T18:00:00.000Z", "2026-06-10T00:00:00.000Z");
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    const noteItem = skeleton.todos.find((item) => item.structuredPayload?.identityKind === "note");
+    expect(noteItem?.summary).toContain("overdue");
+  });
+
+  async function seedCompanyEntity(id: string, name: string): Promise<void> {
+    await db
+      .insertInto("entities")
+      .values({
+        id,
+        name,
+        source_type: "company",
+        subtype: null,
+        aliases: null,
+        metadata: null,
+        source_ref_id: null,
+        status: "confirmed",
+        hotness: 0,
+        created_at: WINDOW_START,
+        updated_at: WINDOW_START,
+        ai_brief: null,
+      })
+      .execute();
+  }
+
+  async function seedIndexedFile(id: string, source: string, sourceUpdatedAt: string): Promise<void> {
+    await db
+      .insertInto("indexed_files")
+      .values({
+        id,
+        connector_config_id: "config-1",
+        provider_file_id: id,
+        file_name: `${id}.md`,
+        file_type: "message",
+        content_category: "document",
+        source,
+        source_updated_at: sourceUpdatedAt,
+        is_archived: 0,
+        synced_at: NOW_FOR_SKELETON.toISOString(),
+      })
+      .execute();
+  }
+
+  async function seedEntityMention(id: string, entityId: string, fileId: string, mentionedAt: string): Promise<void> {
+    await db
+      .insertInto("entity_mentions")
+      .values({
+        id,
+        entity_id: entityId,
+        indexed_file_id: fileId,
+        chunk_index: null,
+        context_snippet: null,
+        confidence: "EXTRACTED",
+        source: "test",
+        relation: "mentioned",
+        mentioned_at: mentionedAt,
+      })
+      .execute();
+  }
+
+  async function grantFileAccess(fileId: string, email: string): Promise<void> {
+    await db.insertInto("file_access").values({ indexed_file_id: fileId, email }).execute();
+  }
+
+  async function seedPreviousBriefOutput(params: {
+    id: string;
+    generatedAt: string;
+    items: Array<{ sectionKey: string; label: string; identityId: string; carryAgeDays: number }>;
+  }): Promise<void> {
+    await db
+      .insertInto("agent_outputs")
+      .values({
+        id: params.id,
+        agent_key: DAILY_BRIEF_AGENT_KEY,
+        user_id: "user-1",
+        output_date: params.generatedAt.slice(0, 10),
+        timezone: "UTC",
+        status: "completed",
+        trigger_type: "manual",
+        agent_version: DAILY_BRIEF_AGENT_VERSION,
+        generated_at: params.generatedAt,
+        created_at: params.generatedAt,
+        updated_at: params.generatedAt,
+      })
+      .execute();
+    if (params.items.length === 0) return;
+    await db
+      .insertInto("agent_output_items")
+      .values(
+        params.items.map((item, index) => ({
+          id: `${params.id}-item-${index}`,
+          agent_output_id: params.id,
+          section_key: item.sectionKey,
+          title: "Prior item",
+          summary: "Prior summary",
+          priority: "medium",
+          label: item.label,
+          display_ref: null,
+          action_type: null,
+          action_label: null,
+          action_prompt: null,
+          knowledge_refs_json: JSON.stringify({ entityIds: [item.identityId], fileIds: [] }),
+          source_url: null,
+          structured_payload_json: JSON.stringify({
+            identityKind: "entity",
+            identityId: item.identityId,
+            entityId: item.identityId,
+            reason: "new_activity_in_window",
+            carryAgeDays: item.carryAgeDays,
+          }),
+          sort_order: index,
+        })),
+      )
+      .execute();
+  }
+
+  it("carries an entity with no new activity as carried_no_change, aging it by one day", async () => {
+    await seedCompanyEntity("ent-acme", "Acme Co");
+    // Old evidence, before the window: a gmail file that never passes the
+    // two-way check, so only carriedEntityIds keeps ent-acme in the pool.
+    await seedIndexedFile("file-old", "gmail", "2026-06-20T08:00:00.000Z");
+    await seedEntityMention("m-old", "ent-acme", "file-old", "2026-06-20T08:00:00.000Z");
+    await grantFileAccess("file-old", "agent@example.com");
+    await seedPreviousBriefOutput({
+      id: "prev-output-1",
+      generatedAt: WINDOW_START,
+      items: [{ sectionKey: "customer_updates", label: "warm", identityId: "ent-acme", carryAgeDays: 0 }],
+    });
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    const carried = skeleton.customerUpdates.find((item) => item.structuredPayload?.identityId === "ent-acme");
+    expect(carried?.structuredPayload?.reason).toBe("carried_no_change");
+    expect(carried?.structuredPayload?.carryAgeDays).toBe(1);
+    expect(carried?.summary).toContain("No change since");
+  });
+
+  it("suppresses an entity already carried once, instead of carrying it a second day", async () => {
+    await seedCompanyEntity("ent-acme", "Acme Co");
+    await seedIndexedFile("file-old", "gmail", "2026-06-20T08:00:00.000Z");
+    await seedEntityMention("m-old", "ent-acme", "file-old", "2026-06-20T08:00:00.000Z");
+    await grantFileAccess("file-old", "agent@example.com");
+    await seedPreviousBriefOutput({
+      id: "prev-output-1",
+      generatedAt: WINDOW_START,
+      // Already carried once in the previous run: this run must expire it.
+      items: [{ sectionKey: "customer_updates", label: "warm", identityId: "ent-acme", carryAgeDays: 1 }],
+    });
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    expect(skeleton.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-acme")).toBe(false);
+  });
+
+  it("resets carryAgeDays to 0 when a carried entity gets new in-window activity", async () => {
+    await seedCompanyEntity("ent-acme", "Acme Co");
+    // In-window fireflies evidence: real new activity, no two-way gate needed.
+    await seedIndexedFile("file-new", "fireflies", "2026-06-24T20:00:00.000Z");
+    await seedEntityMention("m-new", "ent-acme", "file-new", "2026-06-24T20:00:00.000Z");
+    await grantFileAccess("file-new", "agent@example.com");
+    await seedPreviousBriefOutput({
+      id: "prev-output-1",
+      generatedAt: WINDOW_START,
+      items: [{ sectionKey: "customer_updates", label: "warm", identityId: "ent-acme", carryAgeDays: 1 }],
+    });
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    const carried = skeleton.customerUpdates.find((item) => item.structuredPayload?.identityId === "ent-acme");
+    expect(carried?.structuredPayload?.reason).toBe("carried_with_new_activity");
+    expect(carried?.structuredPayload?.carryAgeDays).toBe(0);
+  });
+});
+
+describe("carry state round-trip through the skeleton and reconciler", () => {
+  let db: Kysely<DB>;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  it("survives briefItemToOutputItem -> parseBriefSkeleton -> reconcileSkeletonSectionItems", async () => {
+    const skeletonItem = briefItemToOutputItem(
+      {
+        sectionKey: "customer_updates",
+        identityKind: "entity",
+        identityId: "ent-carry",
+        title: "Acme Co",
+        label: "warm",
+        reason: "carried_no_change",
+        reasons: ["carried_no_change"],
+        summary: "No change since 2026-06-20. Carried one extra day; it drops tomorrow unless something new lands.",
+        actionLabel: "Plan next step",
+        actionPrompt: "Catch me up on Acme Co and suggest the next step.",
+        evidence: [],
+        carryAgeDays: 1,
+        sortOrder: 0,
+        knowledgeRefs: { entityIds: ["ent-carry"], fileIds: [] },
+        diagnostics: {},
+      } satisfies BriefItem,
+      0,
+    );
+
+    // Simulate persistence: the skeleton is stored as JSON in runtimeContext and
+    // read back the same way parseBriefSkeleton reads agent_outputs.raw_payload_json.
+    const persisted = JSON.parse(
+      JSON.stringify({
+        windowStart: "",
+        windowEnd: "",
+        customerUpdates: [skeletonItem],
+        activeProjects: [],
+        todos: [],
+      }),
+    );
+
+    const result = await dailyBriefDefinition.reconcileItems?.({
+      db,
+      items: [],
+      runtimeContext: { sections: ["customer_updates"], briefSkeleton: persisted },
+    });
+
+    const item = result?.find((entry) => entry.sectionKey === "customer_updates");
+    expect(item?.structuredPayload?.carryAgeDays).toBe(1);
+    expect(item?.structuredPayload?.identityId).toBe("ent-carry");
+  });
+});
+
 describe("dailyBriefDefinition.reconcileItems", () => {
   let db: Kysely<DB>;
 
@@ -979,22 +1212,13 @@ describe("dailyBriefDefinition.reconcileItems", () => {
         attendees: [{ entityId: "person-jane", role: "EM", note: "Owns delivery", emphasis: true }],
       }),
       meetingItem("ghost", { context: "Invented meeting." }),
-      {
-        sectionKey: "todos",
-        title: "Ship the thing",
-        summary: "do it",
-        priority: "high",
-        label: "todo",
-        knowledgeRefs: { entityIds: [], fileIds: [] },
-        sortOrder: 0,
-      },
     ];
 
     const result =
       (await dailyBriefDefinition.reconcileItems?.({
         db,
         items,
-        runtimeContext: { sections: ["meetings", "todos"], todaysMeetings: skeleton },
+        runtimeContext: { sections: ["meetings"], todaysMeetings: skeleton },
       })) ?? [];
 
     const meetings = result.filter((item) => item.sectionKey === DAILY_BRIEF_MEETINGS_SECTION_KEY);
@@ -1014,7 +1238,6 @@ describe("dailyBriefDefinition.reconcileItems", () => {
     expect(meetings[1].summary).toBe("On your calendar today.");
 
     expect(result.some((item) => item.knowledgeRefs.fileIds.includes("ghost"))).toBe(false);
-    expect(result.some((item) => item.sectionKey === "todos")).toBe(true);
   });
 
   it("drops all meeting items when the skeleton is empty", async () => {
@@ -1039,110 +1262,88 @@ describe("dailyBriefDefinition.reconcileItems", () => {
     expect(result).toEqual(items);
   });
 
-  it("restores canonical Task Attention identity and drops pending-review or quiet task todos", async () => {
-    const todo = (title: string, taskId?: string): AgentOutputItemInput => ({
+  function todoSkeletonItem(identityId: string, taskId: string, title: string): AgentOutputItemInput {
+    return {
       sectionKey: "todos",
       title,
       summary: title,
       priority: "medium",
       label: "todo",
-      structuredPayload: taskId ? { taskId } : {},
+      structuredPayload: { identityId, taskId },
+      canonicalTaskId: taskId,
       knowledgeRefs: { entityIds: [], fileIds: [] },
       sortOrder: 0,
-    });
+    };
+  }
+
+  it("rewrites skeleton todos summaries from matching model prose and drops items the model didn't touch", async () => {
     const result =
       (await dailyBriefDefinition.reconcileItems?.({
         db,
         items: [
-          todo("Active attention task", "task-active"),
-          todo("Pending review task", "task-pending"),
-          todo("Quiet memory task", "task-quiet"),
-          todo("Genuinely new work"),
+          {
+            sectionKey: "todos",
+            title: "Model title (ignored)",
+            summary: "Polished prose for the Jira ticket.",
+            priority: "medium",
+            label: "todo",
+            structuredPayload: { identityId: "task-jira" },
+            knowledgeRefs: { entityIds: [], fileIds: [] },
+            sortOrder: 0,
+          },
+          {
+            sectionKey: "todos",
+            title: "Invented todo",
+            summary: "The model made this up.",
+            priority: "medium",
+            label: "todo",
+            structuredPayload: { identityId: "task-ghost" },
+            knowledgeRefs: { entityIds: [], fileIds: [] },
+            sortOrder: 1,
+          },
         ],
         runtimeContext: {
           sections: ["todos"],
-          openDurableTasks: [{ id: "task-active" }, { id: "task-pending" }, { id: "task-quiet" }],
-          taskAttention: {
-            items: [
-              {
-                taskId: "task-active",
-                parentEntityId: "project-1",
-                assigneeEntityId: "person-1",
-                sourcePlatform: "slack",
-                sourceAnchorKey: "slack:42:root",
-                attentionReasons: ["meaningfully_changed"],
-                changedFields: ["priority", "status"],
-              },
-              {
-                taskId: "task-pending",
-                parentEntityId: null,
-                assigneeEntityId: null,
-                sourcePlatform: "whatsapp",
-                sourceAnchorKey: "whatsapp:43:root",
-                attentionReasons: ["pending_completion_review"],
-              },
+          todaysMeetings: [],
+          briefSkeleton: {
+            windowStart: "2026-06-24T00:00:00.000Z",
+            windowEnd: "2026-06-25T00:00:00.000Z",
+            customerUpdates: [],
+            activeProjects: [],
+            todos: [
+              todoSkeletonItem("task-jira", "task-jira", "File the Jira ticket"),
+              todoSkeletonItem("task-gmail", "task-gmail", "Reply to the gmail thread"),
             ],
           },
         },
       })) ?? [];
 
-    expect(result.map((item) => item.title)).toEqual(["Active attention task", "Genuinely new work"]);
-    expect(result[0]).toMatchObject({
-      canonicalTaskId: "task-active",
-      structuredPayload: {
-        taskId: "task-active",
-        parentEntityId: "project-1",
-        assigneeEntityId: "person-1",
-        sourcePlatform: "slack",
-        sourceAnchorKey: "slack:42:root",
-        attentionReasons: ["meaningfully_changed"],
-        changedFields: ["priority", "status"],
-      },
-    });
+    expect(result.map((item) => [item.title, item.summary])).toEqual([
+      ["File the Jira ticket", "Polished prose for the Jira ticket."],
+      ["Reply to the gmail thread", "Reply to the gmail thread"],
+    ]);
+    expect(result.some((item) => item.title === "Invented todo")).toBe(false);
   });
 
-  it("reconciles exact conversation identities without suppressing unrelated same-title todos", async () => {
+  it("dedupes server-composed todos against followupReminder-resolved tasks and appends the looks_resolved review item", async () => {
     const result =
       (await dailyBriefDefinition.reconcileItems?.({
         db,
-        items: [
-          {
-            sectionKey: "todos",
-            title: "Send revised proposal",
-            summary: "Reconstructed by the model.",
-            priority: "medium",
-            label: "todo",
-            structuredPayload: {
-              sourceKey: "slack:channel:C_MATCH",
-              sourceAnchorKey: "slack:42:root",
-            },
-            knowledgeRefs: { entityIds: ["project-1"], fileIds: [] },
-            sortOrder: 0,
-          },
-          {
-            sectionKey: "todos",
-            title: "Send revised proposal",
-            summary: "Jira work with the same title.",
-            priority: "medium",
-            label: "todo",
-            structuredPayload: { sourceKey: "jira:project:OPS" },
-            knowledgeRefs: { entityIds: ["project-1"], fileIds: [] },
-            sortOrder: 1,
-          },
-          {
-            sectionKey: "todos",
-            title: "Send revised proposal",
-            summary: "Email work with the same title.",
-            priority: "medium",
-            label: "todo",
-            structuredPayload: { sourceKey: "gmail:thread:abc" },
-            knowledgeRefs: { entityIds: ["project-1"], fileIds: [] },
-            sortOrder: 2,
-          },
-        ],
+        items: [],
         runtimeContext: {
           sections: ["todos", "looks_resolved", "untracked_followups"],
           todaysMeetings: [],
+          briefSkeleton: {
+            windowStart: "2026-06-24T00:00:00.000Z",
+            windowEnd: "2026-06-25T00:00:00.000Z",
+            customerUpdates: [],
+            activeProjects: [],
+            todos: [
+              todoSkeletonItem("task-jira", "task-jira", "File the Jira ticket"),
+              todoSkeletonItem("task-gmail", "task-gmail", "Reply to the gmail thread"),
+              todoSkeletonItem("task-1", "task-1", "Send revised proposal"),
+            ],
+          },
           followupReminder: {
             status: "ok",
             mode: "durable_only",
@@ -1165,10 +1366,10 @@ describe("dailyBriefDefinition.reconcileItems", () => {
         },
       })) ?? [];
 
-    expect(result.map((item) => [item.sectionKey, item.structuredPayload?.sourceKey ?? null])).toEqual([
-      ["todos", "jira:project:OPS"],
-      ["todos", "gmail:thread:abc"],
-      ["looks_resolved", "slack:channel:C_MATCH"],
+    expect(result.map((item) => [item.sectionKey, item.title])).toEqual([
+      ["todos", "File the Jira ticket"],
+      ["todos", "Reply to the gmail thread"],
+      ["looks_resolved", "Send revised proposal"],
     ]);
   });
 });
@@ -1369,7 +1570,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       })
       .execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attentionArgs = {
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -1381,12 +1582,17 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         sameDayPreviousOutput: null,
         previousDayOutput: null,
       },
-    });
+    };
+    // Compute Task Attention before augmentRuntimeContext, matching the relative
+    // order the two used to run in inside one function (attention before the
+    // later followupReminder logic), since augmentRuntimeContext no longer computes it.
+    const attention = await resolveTaskAttentionForContext(attentionArgs);
+    const context = await dailyBriefDefinition.augmentRuntimeContext?.(attentionArgs);
 
     expect((context?.openDurableTasks as Array<{ id: string }>).map((task) => task.id)).toEqual(
       expect.arrayContaining([recent.taskId, quiet.taskId]),
     );
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       windowStart: "2026-06-24T23:59:59.999Z",
       windowEnd: "2026-06-25T23:59:59.999Z",
       partial: false,
@@ -1456,7 +1662,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         .execute();
     }
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attention = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -1470,7 +1676,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       },
     });
 
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       partial: true,
       items: [
         {
@@ -1533,7 +1739,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         .execute();
     }
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attention = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -1547,7 +1753,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       },
     });
 
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       partial: true,
       items: [
         {
@@ -1614,7 +1820,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       ])
       .execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attention = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -1628,7 +1834,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       },
     });
 
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       items: [
         {
           taskId: changed.taskId,
@@ -1712,7 +1918,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       ])
       .execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attentionResult = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -1725,7 +1931,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         previousDayOutput: null,
       },
     });
-    const attention = context?.taskAttention as {
+    const attention = attentionResult as {
       items: Array<{ taskId: string; attentionReasons: string[] }>;
     };
 
@@ -1897,7 +2103,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       .where("id", "=", previous.row.id)
       .execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attentionArgs = {
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -1910,12 +2116,13 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         sameDayPreviousOutput: null,
         previousDayOutput: null,
       },
-    });
-    const attention = context?.taskAttention as {
+    };
+    const attention = (await resolveTaskAttentionForContext(attentionArgs)) as {
       windowStart: string;
       partial: boolean;
       items: Array<{ taskId: string; changedFields: string[]; attentionReasons: string[] }>;
     };
+    const context = await dailyBriefDefinition.augmentRuntimeContext?.(attentionArgs);
 
     expect((context?.openDurableTasks as Array<{ id: string }>).map((task) => task.id)).toContain(changed.taskId);
     expect(attention.windowStart).toBe("2026-06-25T06:00:00.000Z");
@@ -2018,7 +2225,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       .where("id", "=", previous.row.id)
       .execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attentionResult = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -2031,7 +2238,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         previousDayOutput: null,
       },
     });
-    const attention = context?.taskAttention as {
+    const attention = attentionResult as {
       items: Array<{ taskId: string; attentionReasons: string[]; evidence: { fileIds: string[] } }>;
     };
 
@@ -2093,7 +2300,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         .execute();
     }
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attention = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -2107,7 +2314,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       },
     });
 
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       partial: true,
       items: [
         {
@@ -2145,7 +2352,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
     });
     await db.schema.dropTable("task_activity_events").execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attention = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -2159,7 +2366,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       },
     });
 
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       partial: true,
       items: [
         {
@@ -2195,7 +2402,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
     });
     await db.schema.dropTable("entity_contact_points").execute();
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attention = await resolveTaskAttentionForContext({
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -2209,7 +2416,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
       },
     });
 
-    expect(context?.taskAttention).toMatchObject({
+    expect(attention).toMatchObject({
       partial: true,
       items: [{ taskId: task.taskId, attentionReasons: ["high_priority"] }],
     });
@@ -3052,7 +3259,7 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         .execute();
     }
 
-    const context = await dailyBriefDefinition.augmentRuntimeContext?.({
+    const attentionArgs = {
       db,
       config: createTestConfig(),
       users: createUserRepository(db),
@@ -3065,11 +3272,13 @@ describe("dailyBriefDefinition.augmentRuntimeContext", () => {
         sameDayPreviousOutput: null,
         previousDayOutput: null,
       },
-    });
+    };
+    const attention = await resolveTaskAttentionForContext(attentionArgs);
+    const context = await dailyBriefDefinition.augmentRuntimeContext?.(attentionArgs);
 
     expect((context?.summaryTasks as Array<{ id: string }>).map((task) => task.id)).toContain(activeTask.taskId);
     expect(context?.openDurableTasks).toHaveLength(4);
-    expect((context?.taskAttention as { items: unknown[] }).items).toEqual([]);
+    expect((attention as { items: unknown[] }).items).toEqual([]);
   });
 
   it("caps fallback reminder items when transition reads fail", async () => {

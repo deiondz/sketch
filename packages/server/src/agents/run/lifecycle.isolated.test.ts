@@ -26,14 +26,9 @@ import {
   briefItem,
   createPausedQueueManager,
   createService,
-  createWritingService,
   emptySummaryPayload,
   perSourceSelfModel,
   runtimeContextFromUserMessage,
-  seedEntity,
-  seedIndexedFile,
-  seedMention,
-  seedPersonEntity,
   seedSlackConversationMessage,
   slackSource,
   sourceRoute,
@@ -233,86 +228,16 @@ describe("AgentRunService", () => {
     expect(items).toEqual([{ id: "existing-item", title: "Existing item" }]);
   });
 
-  it("uses referenced file provider URLs instead of agent-provided source URLs", async () => {
+  // Provider-URL sourceUrl safety (never trust an agent-supplied sourceUrl; derive it
+  // only from the referenced file's own provider_url) is exercised directly against
+  // dailyBriefDefinition's enrichItems in daily-brief.test.ts. Every visible Daily
+  // Brief section is now server-owned (see reconcileItems), so a hand-crafted
+  // model-authored item can no longer reach enrichItems through this full-service path.
+
+  it("passes the server-built brief skeleton into the agent runtime message", async () => {
     const tasks: Array<() => Promise<void>> = [];
     const users = createUserRepository(db);
     const user = await users.create({ name: "Agent User", email: "user@example.com" });
-    await seedIndexedFile(db, { id: "safe-source-file", providerUrl: "https://docs.example.com/source" });
-    const service = createWritingService(
-      db,
-      tasks,
-      briefItem({
-        sourceUrl: "javascript:alert(1)",
-        knowledgeRefs: { entityIds: [], fileIds: ["safe-source-file"] },
-      }),
-    );
-
-    const [row] = await service.requestGenerationForUser({
-      agentKey: DAILY_BRIEF_AGENT_KEY,
-      userId: user.id,
-      outputDate: OUTPUT_DATE,
-      triggerType: "manual",
-    });
-    if (!row) throw new Error("Expected a generated output row");
-    await tasks[0]();
-    const output = await service.getByIdForUser(DAILY_BRIEF_AGENT_KEY, row.id, user.id);
-
-    expect(output?.sections.todos[0].sourceUrl).toBe("https://docs.example.com/source");
-  });
-
-  it("drops agent-provided source URLs when referenced files have no provider URL", async () => {
-    const tasks: Array<() => Promise<void>> = [];
-    const users = createUserRepository(db);
-    const user = await users.create({ name: "Agent User", email: "user@example.com" });
-    await seedIndexedFile(db, { id: "source-file-without-url", providerUrl: null });
-    const service = createWritingService(
-      db,
-      tasks,
-      briefItem({
-        sourceUrl: "https://phishing.example.com/source",
-        knowledgeRefs: { entityIds: [], fileIds: ["source-file-without-url"] },
-      }),
-    );
-
-    const [row] = await service.requestGenerationForUser({
-      agentKey: DAILY_BRIEF_AGENT_KEY,
-      userId: user.id,
-      outputDate: OUTPUT_DATE,
-      triggerType: "manual",
-    });
-    if (!row) throw new Error("Expected a generated output row");
-    await tasks[0]();
-    const output = await service.getByIdForUser(DAILY_BRIEF_AGENT_KEY, row.id, user.id);
-
-    expect(output?.sections.todos[0].sourceUrl).toBeNull();
-  });
-
-  it("passes Daily Brief candidate context into the agent runtime message", async () => {
-    const tasks: Array<() => Promise<void>> = [];
-    const users = createUserRepository(db);
-    const user = await users.create({ name: "Agent User", email: "user@example.com" });
-    await db
-      .insertInto("user_provider_identities")
-      .values({
-        id: "provider-identity",
-        user_id: user.id,
-        provider: "google",
-        provider_user_id: "google-user",
-        provider_email: "provider@example.com",
-      })
-      .execute();
-    await seedEntity(db, { id: "entity-provider-email", name: "Provider Email Project", hotness: 1 });
-    await seedIndexedFile(db, {
-      id: "file-provider-email",
-      providerUrl: null,
-      sourceUpdatedAt: NOW.toISOString(),
-      restrictedTo: "provider@example.com",
-    });
-    await seedMention(db, {
-      id: "mention-provider-email",
-      entityId: "entity-provider-email",
-      fileId: "file-provider-email",
-    });
     const runAgent = vi.fn(async (params: Parameters<AgentRunServiceDeps["runAgent"]>[0]) => {
       if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
       await params.agentOutputWriter.write({
@@ -380,13 +305,83 @@ describe("AgentRunService", () => {
     await tasks[0]();
 
     const userMessage = runAgent.mock.calls[0][0].userMessage;
-    expect(userMessage).toContain('"dailyBriefCandidateContext"');
-    expect(userMessage).toContain('"entityWindowDays": 7');
-    expect(userMessage).toContain('"evidenceWindowDays": 30');
-    expect(userMessage).toContain('"Provider Email Project"');
-    expect(userMessage).toContain('"sampleFileIds": [');
-    expect(userMessage).toContain('"file-provider-email"');
-    expect(userMessage).toContain('"hotFallbackEntities": []');
+    const runtimeContext = runtimeContextFromUserMessage(userMessage);
+    expect(runtimeContext.briefSkeleton).toMatchObject({
+      windowStart: expect.any(String),
+      windowEnd: expect.any(String),
+      customerUpdates: [],
+      activeProjects: [],
+      todos: [],
+    });
+    expect(runtimeContext.todaysMeetings).toEqual([]);
+  });
+
+  it("anchors the second run's window on the first run's own generationStartedAt watermark", async () => {
+    const tasks: Array<() => Promise<void>> = [];
+    const users = createUserRepository(db);
+    const user = await users.create({ name: "Agent User", email: "user@example.com" });
+    const runAgent = vi.fn(async (params: Parameters<AgentRunServiceDeps["runAgent"]>[0]) => {
+      if (!params.agentOutputWriter) throw new Error("agentOutputWriter missing");
+      await params.agentOutputWriter.write({
+        outputDate: OUTPUT_DATE,
+        timezone: "UTC",
+        masthead: { title: "Daily Brief", summary: "Summary" },
+        rawPayload: {
+          outputDate: OUTPUT_DATE,
+          timezone: "UTC",
+          masthead: { title: "Daily Brief", summary: "Summary" },
+          items: [],
+        },
+        items: [],
+      });
+      return successfulRunResult();
+    });
+    const service = new AgentRunService({
+      db,
+      config: createTestConfig(),
+      logger: createTestLogger(),
+      users,
+      settings: createSettingsRepository(db),
+      runAgent: runAgent as unknown as AgentRunServiceDeps["runAgent"],
+      runScheduledAgent: runAgent as unknown as AgentRunServiceDeps["runScheduledAgent"],
+      queueManager: createPausedQueueManager(tasks),
+    });
+
+    const [firstRow] = await service.requestGenerationForUser({
+      agentKey: DAILY_BRIEF_AGENT_KEY,
+      userId: user.id,
+      outputDate: OUTPUT_DATE,
+      triggerType: "manual",
+    });
+    if (!firstRow) throw new Error("Expected a generated output row");
+    await tasks.shift()?.();
+    const firstContext = runtimeContextFromUserMessage(runAgent.mock.calls[0][0].userMessage);
+    const firstGenerationStartedAt = firstContext.generationStartedAt;
+    expect(typeof firstGenerationStartedAt).toBe("string");
+
+    const persisted = await db
+      .selectFrom("agent_outputs")
+      .select(["raw_payload_json"])
+      .where("id", "=", firstRow.id)
+      .executeTakeFirstOrThrow();
+    expect(persisted.raw_payload_json).toContain(firstGenerationStartedAt as string);
+
+    // Advance the clock so the second run's window end is strictly after the
+    // first run's watermark (a same-instant anchor is treated as unusable and
+    // falls back to a 24h window, per resolveBriefWindow).
+    vi.setSystemTime(new Date(NOW.getTime() + 60 * 60 * 1000));
+
+    const [secondRow] = await service.requestGenerationForUser({
+      agentKey: DAILY_BRIEF_AGENT_KEY,
+      userId: user.id,
+      outputDate: "2026-06-16",
+      triggerType: "manual",
+    });
+    if (!secondRow) throw new Error("Expected a second generated output row");
+    await tasks.shift()?.();
+    const secondContext = runtimeContextFromUserMessage(runAgent.mock.calls[1][0].userMessage);
+
+    expect((secondContext.briefSkeleton as { windowStart: string }).windowStart).toBe(firstGenerationStartedAt);
   });
 
   it("passes saved non-route Daily Brief section and volume preferences into the runtime message", async () => {

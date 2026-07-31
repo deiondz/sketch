@@ -26,9 +26,14 @@ function isSummaryWindow(value: unknown): value is Record<string, unknown> {
 export function rawPayloadWithRunMetadata(
   rawPayload: WriteAgentOutputPayload,
   runtimeContext: Record<string, unknown>,
-): WriteAgentOutputPayload | (WriteAgentOutputPayload & { summaryWindow: Record<string, unknown> }) {
+): Record<string, unknown> {
   const summaryWindow = runtimeContext.summaryWindow;
-  return isSummaryWindow(summaryWindow) ? { ...rawPayload, summaryWindow } : rawPayload;
+  const generationStartedAt = runtimeContext.generationStartedAt;
+  return {
+    ...rawPayload,
+    ...(isSummaryWindow(summaryWindow) ? { summaryWindow } : {}),
+    ...(typeof generationStartedAt === "string" ? { generationStartedAt } : {}),
+  };
 }
 
 export function localDateInTimezone(now: Date, timezone: string): string {

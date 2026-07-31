@@ -4,6 +4,7 @@ import type { Config } from "../config";
 import type {
   AgentDeliveryConfig,
   AgentKnowledgeRefs,
+  AgentMasthead,
   AgentOutputItemInput,
   AgentSourceConfig,
   AgentStoredItemRow,
@@ -133,10 +134,21 @@ export interface AgentDefinition {
   internalOutputSections?: readonly string[];
   sourceConfig?: AgentSourceConfigDef;
   allowedTools: string[];
+  /** Overrides the engine default agent-run turn budget (see run/generation.ts). */
+  maxTurns?: number;
   /** Allowed range for the per-section item cap; surfaced to the config editor. */
   itemsPerSectionRange: { min: number; max: number };
   /** When true, every output item must cite at least one known entity or file. */
   requiresKnowledgeRefs: boolean;
+  /**
+   * Section keys where `reconcileItems` fully replaces any model-authored item
+   * rather than trusting the model's own knowledgeRefs (so an item may set
+   * `structuredPayload.serverOwnedFollowup` to skip the knowledgeRefs-required
+   * check). Defaults to `["looks_resolved", "untracked_followups"]`. Only add a
+   * section here if `reconcileItems` unconditionally rebuilds every item in it
+   * from server-computed state, the way it already does for those two.
+   */
+  serverOwnedSections?: readonly string[];
   /**
    * Fully static instruction string. Per-user values (enabled sections, item cap,
    * focus) are NOT interpolated here; they flow through the runtime context in the
@@ -168,4 +180,14 @@ export interface AgentDefinition {
   augmentRuntimeContext?(args: AgentRuntimeContextArgs): Promise<Record<string, unknown>>;
   /** Optional: side effects to run after an output is persisted (e.g. task promotion). */
   onOutputSaved?(args: AgentOutputSavedArgs): Promise<void>;
+  /**
+   * Optional: called when a run ends without ever completing a WriteAgentOutput
+   * call (the model never called it, or every attempt was rejected). Only safe
+   * for definitions where `reconcileItems` fully reconstructs every section from
+   * `runtimeContext` alone, independent of the model's own items (an empty items
+   * array is run through the exact same reconcile/enrich/validate/persist path).
+   * Returning null/undefined means no fallback output is written and the run
+   * stays failed.
+   */
+  buildFallbackOutput?(runtimeContext: Record<string, unknown>): { masthead: AgentMasthead } | null;
 }
