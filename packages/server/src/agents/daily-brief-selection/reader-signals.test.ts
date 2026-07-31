@@ -26,7 +26,14 @@ async function seedConnector(db: Kysely<DB>): Promise<void> {
 
 async function seedEntity(
   db: Kysely<DB>,
-  params: { id: string; name: string; sourceType: string; aliases?: string[]; metadata?: Record<string, unknown> },
+  params: {
+    id: string;
+    name: string;
+    sourceType: string;
+    aliases?: string[];
+    metadata?: Record<string, unknown>;
+    status?: string;
+  },
 ): Promise<void> {
   await db
     .insertInto("entities")
@@ -38,7 +45,7 @@ async function seedEntity(
       aliases: params.aliases ? JSON.stringify(params.aliases) : null,
       metadata: params.metadata ? JSON.stringify(params.metadata) : null,
       source_ref_id: null,
-      status: "confirmed",
+      status: params.status ?? "confirmed",
       hotness: 0,
       created_at: NOW,
       updated_at: NOW,
@@ -124,6 +131,39 @@ describe("loadReaderSignals: alias identity", () => {
 
   it("keeps an unambiguous name alias for assignee_name matching", async () => {
     await seedEntity(db, { id: "person-1", name: "Priya Rao", sourceType: "person" });
+
+    const signals = await loadReaderSignals({ db, loginEmails: [], personEntityIds: ["person-1"] });
+
+    expect(signals.nameAliases).toContain("priya rao");
+  });
+
+  it("collects an email recorded only in entity_contact_points", async () => {
+    await seedEntity(db, { id: "person-1", name: "Priya Rao", sourceType: "person" });
+    await db
+      .insertInto("entity_contact_points")
+      .values({
+        id: "cp-1",
+        entity_id: "person-1",
+        kind: "email",
+        value: "priya.secondary@example.com",
+        display_value: null,
+        label: null,
+        source: "test",
+        connector_config_id: null,
+        created_by_user_id: null,
+        verified_at: null,
+        last_contacted_at: null,
+      })
+      .execute();
+
+    const signals = await loadReaderSignals({ db, loginEmails: [], personEntityIds: ["person-1"] });
+
+    expect(signals.aliasEmails).toContain("priya.secondary@example.com");
+  });
+
+  it("does not treat an archived duplicate person as an alias owner", async () => {
+    await seedEntity(db, { id: "person-1", name: "Priya Rao", sourceType: "person" });
+    await seedEntity(db, { id: "person-old", name: "Priya Rao", sourceType: "person", status: "archived" });
 
     const signals = await loadReaderSignals({ db, loginEmails: [], personEntityIds: ["person-1"] });
 

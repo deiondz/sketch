@@ -77,12 +77,33 @@ export async function loadReaderSignals(input: {
         else if (value.length >= 4) nameAliasCandidates.add(value);
       }
     }
+    /**
+     * entity_contact_points is the structured store for person emails (CRM
+     * identity wiring); a secondary address recorded only there must still
+     * count as the reader - identity is the full alias set, not one column.
+     */
+    const contactPoints = await input.db
+      .selectFrom("entity_contact_points")
+      .select("value")
+      .where("entity_id", "in", input.personEntityIds)
+      .where("kind", "=", "email")
+      .execute();
+    for (const row of contactPoints) {
+      const value = row.value.trim().toLowerCase();
+      if (value && emailShaped(value)) aliasEmails.add(value);
+    }
   }
 
+  /**
+   * Archived duplicates are excluded from ambiguity: a retired person entity
+   * that still carries the reader's name must not make the alias look
+   * multi-owner and knock it out of assignee_name matching.
+   */
   const allPeople = await input.db
     .selectFrom("entities")
     .select(["id", "name", "aliases"])
     .where("source_type", "=", "person")
+    .where("status", "!=", "archived")
     .where(whereLiveEntity())
     .execute();
   const aliasOwners = new Map<string, Set<string>>();

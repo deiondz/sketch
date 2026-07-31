@@ -1123,6 +1123,36 @@ describe("resolveSelfCompanyEntityIds", () => {
 
     expect(selfCompanyIds.has("company-acme")).toBe(true);
   });
+
+  it("matches the org name only at a word boundary, never as a bare prefix", async () => {
+    const seedCompany = async (id: string, name: string) => {
+      await db
+        .insertInto("entities")
+        .values({
+          id,
+          name,
+          source_type: "company",
+          subtype: null,
+          aliases: null,
+          metadata: null,
+          source_ref_id: null,
+          status: "confirmed",
+          hotness: 0,
+          created_at: "2026-06-24T08:00:00.000Z",
+          updated_at: "2026-06-24T08:00:00.000Z",
+        })
+        .execute();
+    };
+    await seedCompany("company-meta", "Meta");
+    await seedCompany("company-meta-platforms", "Meta Platforms");
+    await seedCompany("company-metadata", "Metadata Inc");
+
+    const selfCompanyIds = await resolveSelfCompanyEntityIds(db, "Meta");
+
+    expect(selfCompanyIds.has("company-meta")).toBe(true);
+    expect(selfCompanyIds.has("company-meta-platforms")).toBe(true);
+    expect(selfCompanyIds.has("company-metadata")).toBe(false);
+  });
 });
 
 describe("buildDailyBriefSkeleton", () => {

@@ -435,14 +435,23 @@ export async function resolveSelfCompanyEntityIds(db: Kysely<DB>, orgName: strin
 
   const normalizedOrgName = orgName?.trim().toLowerCase();
   if (normalizedOrgName) {
+    /**
+     * Word-boundary matching in TypeScript, not SQL LIKE: `LIKE 'meta%'`
+     * would also swallow an unrelated customer named "Metadata Inc", and a
+     * `%`/`_` inside the configured org name would act as a wildcard. A
+     * company is the org itself only when its name IS the org name or
+     * starts with it at a word boundary ("CanvasX" matches "CanvasX AI").
+     */
     const rows = await db
       .selectFrom("entities")
-      .select("id")
+      .select(["id", "name"])
       .where("source_type", "=", "company")
       .where(whereLiveEntity())
-      .where(sql<boolean>`lower(name) like ${`${normalizedOrgName}%`}`)
       .execute();
-    for (const row of rows) out.add(row.id);
+    for (const row of rows) {
+      const name = row.name.trim().toLowerCase();
+      if (name === normalizedOrgName || name.startsWith(`${normalizedOrgName} `)) out.add(row.id);
+    }
   }
   return out;
 }
