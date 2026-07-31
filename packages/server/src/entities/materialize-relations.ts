@@ -14,6 +14,20 @@ import { createMentionFromFact } from "./materialize-mentions";
 import type { IndexEntityRow, IndexedFileFactRow, MaterializeDeps, MaterializeResult } from "./materialize-types";
 import { proposeEntity } from "./propose";
 
+/**
+ * A relation endpoint suppressed because chat evidence found no confident match
+ * keeps its fact open: the entity can still be created or confirmed from
+ * another source later, and the periodic sweep then materializes the relation.
+ * Every other suppression (tool endpoints, denylisted names, vendor collisions)
+ * is permanent, so those facts keep the stamped skip.
+ */
+function skippedForSuppressedEndpoint(reason: string): MaterializeResult {
+  return {
+    kind: "skipped",
+    reason: reason === "link_only_no_confident_match" ? "relation_endpoint_link_only" : "relation_endpoint_suppressed",
+  };
+}
+
 interface CrmRelationEndpoint {
   source: string;
   sourceId: string;
@@ -49,10 +63,10 @@ export async function materializeLlmRelationFact(
   const linkOnly = fact.indexed_file_id ? await deps.isChatConversationSliceFile(fact.indexed_file_id) : false;
 
   const sourceResult = await materializeRelationEndpoint(deps, fact, source, triggeredByUserId, "source", { linkOnly });
-  if (sourceResult.kind === "suppressed_endpoint") return { kind: "skipped", reason: "relation_endpoint_suppressed" };
+  if (sourceResult.kind === "suppressed_endpoint") return skippedForSuppressedEndpoint(sourceResult.reason);
   if (sourceResult.kind === "queued_held") return sourceResult;
   const targetResult = await materializeRelationEndpoint(deps, fact, target, triggeredByUserId, "target", { linkOnly });
-  if (targetResult.kind === "suppressed_endpoint") return { kind: "skipped", reason: "relation_endpoint_suppressed" };
+  if (targetResult.kind === "suppressed_endpoint") return skippedForSuppressedEndpoint(targetResult.reason);
   if (targetResult.kind === "queued_held") return targetResult;
   if (sourceResult.entity.id === targetResult.entity.id) return { kind: "skipped", reason: "self_relation" };
 
@@ -242,14 +256,14 @@ async function materializeRelationEndpoint(
 ): Promise<
   | { kind: "resolved"; entity: IndexEntityRow; created: boolean }
   | { kind: "queued_held"; reviewId: string; reason: "relation_endpoint" }
-  | { kind: "suppressed_endpoint" }
+  | { kind: "suppressed_endpoint"; reason: string }
 > {
   const raw = readJsonObject(fact.raw);
   const coercedType = normalizeMentionType(coerceMentionType(endpoint.name, endpoint.type));
-  if (coercedType === "tool") return { kind: "suppressed_endpoint" };
+  if (coercedType === "tool") return { kind: "suppressed_endpoint", reason: "tool_endpoint" };
   const normalized = normalizeEntityMatchName(endpoint.type, endpoint.name);
   if (await deps.suppressionRepo.isSuppressed(normalized, endpoint.type)) {
-    return { kind: "suppressed_endpoint" };
+    return { kind: "suppressed_endpoint", reason: "creation_suppressed" };
   }
   const result = await proposeEntity(
     {
@@ -284,7 +298,7 @@ async function materializeRelationEndpoint(
   if (result.kind === "queued") {
     return { kind: "queued_held", reviewId: result.reviewId, reason: "relation_endpoint" };
   }
-  if (result.kind === "suppressed") return { kind: "suppressed_endpoint" };
+  if (result.kind === "suppressed") return { kind: "suppressed_endpoint", reason: result.reason };
   const entity = result.entity;
   registerEntity(deps.index, entity);
   return { kind: "resolved", entity, created: result.kind === "created" };

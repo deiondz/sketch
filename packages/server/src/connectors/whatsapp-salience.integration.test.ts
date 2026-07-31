@@ -295,7 +295,13 @@ function runSalienceIntegrationSuite(label: string, createDb: () => Promise<Kyse
       expect(firstItems[0]?.content).not.toMatch(RAW_IDENTIFIER_PATTERN);
       expect(firstItems[0]?.entitySeeds).toBeUndefined();
       expect(firstItems[0]?.personSeeds).toBeUndefined();
-      expect(firstItems[0]?.attendees).toBeUndefined();
+      /**
+       * Senders become attendees only through a known identity: the teammate
+       * resolves to their user email, the unmapped external number is dropped
+       * rather than seeded from its push name.
+       */
+      expect(firstItems[0]?.attendees).toEqual([{ name: "Tara Teammate", email: seeded.teammateEmail }]);
+      expect(firstItems[0]?.accessEmails).toEqual([seeded.teammateEmail]);
       expect(candidates).toHaveLength(1);
       expect(candidates[0]).toMatchObject({
         group_jid: seeded.groupJid,
@@ -303,6 +309,41 @@ function runSalienceIntegrationSuite(label: string, createDb: () => Promise<Kyse
         last_slice_id: seeded.sliceId,
       });
       expect(candidates[0]?.candidate_ref).not.toMatch(RAW_IDENTIFIER_PATTERN);
+    });
+
+    it("writes attendee facts and per-file membership rows for a synced kept slice", async () => {
+      const seeded = await seedSlice(db, { verdict: "kept", salienceSignals: SALIENCE_SIGNALS });
+      const config = await seedConnectorConfig(db);
+
+      await runConnectorSync(db, config.id, createTestLogger());
+
+      const slice = await db
+        .selectFrom("conversation_slices")
+        .selectAll()
+        .where("id", "=", seeded.sliceId)
+        .executeTakeFirstOrThrow();
+      if (!slice.indexed_file_id) throw new Error("expected linked WhatsApp slice file");
+
+      const attendeeFacts = (await activeFacts(db, slice.indexed_file_id)).filter(
+        (fact) => fact.fact_type === "attendee",
+      );
+      expect(attendeeFacts.map((fact) => [fact.subject_name, fact.subject_email])).toEqual([
+        ["Tara Teammate", seeded.teammateEmail],
+      ]);
+
+      const access = await db
+        .selectFrom("file_access")
+        .select("email")
+        .where("indexed_file_id", "=", slice.indexed_file_id)
+        .execute();
+      expect(access.map((row) => row.email)).toEqual([seeded.teammateEmail]);
+
+      const file = await db
+        .selectFrom("indexed_files")
+        .select("access_scope_id")
+        .where("id", "=", slice.indexed_file_id)
+        .executeTakeFirstOrThrow();
+      expect(file.access_scope_id).not.toBeNull();
     });
 
     it("emits zero structural_seed facts for a kept slice with salience structural entities", async () => {

@@ -204,6 +204,18 @@ function uniqueRollupGroupIds(ids: Array<string | null | undefined>): string[] {
   return [...new Set(ids.filter((id): id is string => Boolean(id)))];
 }
 
+/**
+ * Scope and per-file emails are complementary, not alternatives. The scope is
+ * the live ACL (channel/group membership as it stands now); `file_access` is
+ * the membership record frozen at emission time, which is what gmail threads
+ * already carry and what downstream selection reads to tell "was in the
+ * conversation" from "was mentioned in it". Access checks union the two tiers,
+ * so writing both can only widen visibility, never revoke it.
+ *
+ * `syncFileAccessEmails` replaces the file's whole email set, so a re-emission
+ * refreshes membership rather than accumulating it — and drops per-file grants
+ * added elsewhere (e.g. a review confirm) for that file.
+ */
 async function syncItemAccess(
   repo: ConnectorRepository,
   connectorConfigId: string,
@@ -213,7 +225,8 @@ async function syncItemAccess(
   if (item.accessScope) {
     const scopeId = await repo.upsertAccessScope(connectorConfigId, item.accessScope);
     await repo.setFileAccessScope(indexedFileId, scopeId);
-  } else if (item.accessEmails && item.accessEmails.length > 0) {
+  }
+  if (item.accessEmails && item.accessEmails.length > 0) {
     await repo.syncFileAccessEmails(indexedFileId, item.accessEmails);
   }
 }

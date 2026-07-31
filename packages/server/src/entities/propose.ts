@@ -459,6 +459,26 @@ function canAutoLinkScopedPersonCandidate(input: ProposeInput, candidate: Ranked
   );
 }
 
+/**
+ * The vendor-collision rule gates product BIRTH, not product resolution. A
+ * proposed name that already resolves to a live product entity is a mention of
+ * that product and must link (and mint its mention) even when the same string
+ * also names a company, a tool, or a corporate domain. Only the paths that
+ * would create a brand-new product row, or queue one for a human to create,
+ * consult the rule — so it runs here and in `birthGateOrCreate` rather than at
+ * the top of `proposeEntity`.
+ */
+async function suppressedProductCollision(deps: ProposeDeps, input: ProposeInput): Promise<ProposeResult | null> {
+  if (input.entityType !== "product") return null;
+  const collision = await productCollidesWithThirdParty(deps, input.name);
+  if (!collision.hit) return null;
+  deps.logger?.info(
+    { entityName: input.name, signal: collision.signal },
+    "Suppressed product proposal due to third-party vendor collision",
+  );
+  return { kind: "suppressed", reason: "third_party_vendor_collision" };
+}
+
 async function queueProposal(
   deps: ProposeDeps,
   input: ProposeInput,
@@ -467,6 +487,8 @@ async function queueProposal(
   reason: CandidateReason,
 ): Promise<ProposeResult> {
   if (input.linkOnly) return { kind: "suppressed", reason: "link_only_no_confident_match" };
+  const collision = await suppressedProductCollision(deps, input);
+  if (collision) return collision;
   const isSingle = ranked.length === 1;
   const candidateEntityId = isSingle ? ranked[0].entity.id : null;
   const candidateScore = isSingle ? ranked[0].score : null;
@@ -509,6 +531,8 @@ async function birthGateOrCreate(
   branch: "skipFuzzy" | "ranked_empty",
 ): Promise<ProposeResult> {
   if (input.linkOnly) return { kind: "suppressed", reason: "link_only_no_confident_match" };
+  const collision = await suppressedProductCollision(deps, input);
+  if (collision) return collision;
   if (deps.birthGateTypes?.has(input.entityType)) {
     const effectiveDryRun = (deps.birthGateDryRun ?? true) && !deps.birthGateLiveTypes?.has(input.entityType);
     if (effectiveDryRun) {
@@ -638,17 +662,6 @@ async function decideNameCandidates(
 
 export async function proposeEntity(deps: ProposeDeps, input: ProposeInput): Promise<ProposeResult> {
   const normalized = normalizeMatchName(input.entityType, input.name);
-
-  if (input.entityType === "product") {
-    const collision = await productCollidesWithThirdParty(deps, input.name);
-    if (collision.hit) {
-      deps.logger?.info(
-        { entityName: input.name, signal: collision.signal },
-        "Suppressed product proposal due to third-party vendor collision",
-      );
-      return { kind: "suppressed", reason: "third_party_vendor_collision" };
-    }
-  }
 
   if (input.source && input.sourceId) {
     const found = await deps.entityRepo.getEntityBySourceRef(input.source, input.sourceId);

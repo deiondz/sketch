@@ -18,9 +18,14 @@ export async function materializeLlmExtractedFact(
   if (!mentionType) {
     return { kind: "skipped", reason: "missing_or_invalid_mention_type" };
   }
-  if (mentionType === "team" && deps.birthGateTypes.has("team") && !deps.birthGateDryRun) {
-    return { kind: "skipped", reason: "team_conversational_birth_gated" };
-  }
+  /**
+   * A live team birth gate suppresses team CREATION from conversational
+   * evidence; it must not suppress the mention when the name already resolves
+   * to a live confirmed team. Routing the fact through the normal resolution
+   * path with `linkOnly` keeps creation and review-queue writes suppressed
+   * while confident matches still link and mint their mention.
+   */
+  const teamBirthGated = mentionType === "team" && deps.birthGateTypes.has("team") && !deps.birthGateDryRun;
   const normalized = normalizeEntityMatchName(mentionType, fact.subject_name);
   if (!normalized) {
     return { kind: "skipped", reason: "missing_llm_subject" };
@@ -36,7 +41,9 @@ export async function materializeLlmExtractedFact(
   if (mentionType === "person") {
     return materializePersonFact(deps, fact, { linkOnly: chatSliceOnlyEvidence });
   }
-  return materializeNonPersonLlmEntity(deps, fact, mentionType, { linkOnly: chatSliceOnlyEvidence });
+  return materializeNonPersonLlmEntity(deps, fact, mentionType, {
+    linkOnly: chatSliceOnlyEvidence || teamBirthGated,
+  });
 }
 
 export async function materializeNonPersonLlmEntity(

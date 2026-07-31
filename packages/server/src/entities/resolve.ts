@@ -195,18 +195,15 @@ function parseAliases(raw: string | null): string[] {
   }
 }
 
+/**
+ * Held LLM facts share the sweep's reopen rules so a reason that can still
+ * succeed later (a chat mention whose entity is not confirmed yet) is never
+ * stamped here either. The only divergence is `queued`: a review confirm that
+ * re-queues the fact must leave it open for the next confirm.
+ */
 function shouldMarkHeldFactMaterialized(result: MaterializeResult): boolean {
-  if (result.kind === "entity_created" || result.kind === "entity_linked" || result.kind === "structural") return true;
   if (result.kind === "queued" || result.kind === "queued_held") return false;
-  if (result.kind === "skipped_missing_owner" || result.kind === "deferred_below_threshold") return false;
-  if (result.kind === "skipped") {
-    return (
-      result.reason !== "missing_parent_seed" &&
-      result.reason !== "unknown_fact_type" &&
-      result.reason !== "missing_or_invalid_mention_type"
-    );
-  }
-  return false;
+  return shouldMarkMaterialized(result);
 }
 
 async function fetchRow(ctx: ResolveTxnCtx, reviewId: string): Promise<QueueRow> {

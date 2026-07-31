@@ -121,9 +121,11 @@ export interface SyncedItem {
   /**
    * Scope-level access: assigns all files in a container (workspace, space, drive)
    * to a shared member list. Stored once per scope, referenced by many files.
-   * Mutually exclusive with accessEmails for a given item.
+   * May be combined with accessEmails: the scope is the live ACL, accessEmails
+   * the per-file membership record at emission time (chat slices set both).
    *
-   * Used by: ClickUp (workspace/space), Google Drive (shared drives).
+   * Used by: ClickUp (workspace/space), Google Drive (shared drives),
+   * Slack private channels and WhatsApp groups (with accessEmails).
    */
   accessScope?: {
     scopeType: string;

@@ -497,6 +497,43 @@ async function materializeUnmaterializedFactsInner(
   return summary;
 }
 
+/**
+ * Reasons that keep a fact OPEN (materialized_at stays NULL) because the same
+ * fact can succeed on a later sweep once other data arrives:
+ *
+ * - `missing_parent_seed`, `missing_crm_relation_endpoint`,
+ *   `missing_contact_point_subject_entity` — the referenced entity/seed can be
+ *   materialized by a later fact.
+ * - `unknown_fact_type`, `missing_or_invalid_mention_type` — a future release
+ *   may learn the type; stamping would hide the fact forever.
+ * - `link_only_no_confident_match` — chat-only evidence may not create the
+ *   entity, but another source (or a review confirm) can create it later, and
+ *   the sweep then writes the mention. This is the release mechanism for chat
+ *   mentions; stamping it is what made Slack/WhatsApp slices mention-blind.
+ * - `team_conversational_birth_gated` — still reachable from llm_relation
+ *   facts while the team birth gate is live; the team can be confirmed later.
+ * - `relation_endpoint_link_only` — same as `link_only_no_confident_match`,
+ *   raised through a relation endpoint.
+ *
+ * Everything else is stamped because re-running can only produce the same
+ * outcome: malformed payloads (`invalid_*`, `missing_*` subject fields),
+ * confidence floors that depend only on the stored payload, deliberate
+ * denylists (`creation_suppressed`), permanent vendor collisions
+ * (`third_party_vendor_collision`), and disabled paths (`llm_task_disabled`).
+ * `queued`/`queued_held` and `deferred_below_threshold` are handled by kind:
+ * queued LLM mentions stay open so a review confirm releases them.
+ */
+const REOPENABLE_SKIP_REASONS = new Set([
+  "missing_parent_seed",
+  "missing_crm_relation_endpoint",
+  "unknown_fact_type",
+  "missing_or_invalid_mention_type",
+  "missing_contact_point_subject_entity",
+  "link_only_no_confident_match",
+  "team_conversational_birth_gated",
+  "relation_endpoint_link_only",
+]);
+
 export function shouldMarkMaterialized(result: MaterializeResult): boolean {
   if (
     result.kind === "entity_created" ||
@@ -515,13 +552,7 @@ export function shouldMarkMaterialized(result: MaterializeResult): boolean {
   if (result.kind === "skipped_missing_owner") return false;
   if (result.kind === "deferred_below_threshold") return false;
   if (result.kind === "skipped") {
-    return (
-      result.reason !== "missing_parent_seed" &&
-      result.reason !== "missing_crm_relation_endpoint" &&
-      result.reason !== "unknown_fact_type" &&
-      result.reason !== "missing_or_invalid_mention_type" &&
-      result.reason !== "missing_contact_point_subject_entity"
-    );
+    return !REOPENABLE_SKIP_REASONS.has(result.reason);
   }
   return false;
 }

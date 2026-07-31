@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createConnectorRepository } from "../db/repositories/connectors";
 import { createConversationSlicesRepository } from "../db/repositories/conversation-slices";
 import { createConversationRepository } from "../db/repositories/conversations";
+import { createIndexedFileFactRepository } from "../db/repositories/indexed-file-facts";
 import type { DB } from "../db/schema";
 import type { SlackIndexingFacade } from "../slack/indexing-facade";
 import { createTestDb, createTestPgDb } from "../test-utils";
@@ -20,7 +21,7 @@ const logger = pino({ level: "silent" });
 function fakeFacade(overrides: Partial<SlackIndexingFacade> = {}): SlackIndexingFacade {
   return {
     isConfigured: async () => true,
-    listMemberChannels: async () => [{ id: "C1", name: "general" }],
+    listMemberChannels: async () => [{ id: "C1", name: "general", isPrivate: false }],
     listChannelMembers: async () => ["U0TEAM"],
     getUserInfo: async () => ({ name: "priya", realName: "Priya", email: "priya@example.com", isBot: false }),
     ...overrides,
@@ -489,6 +490,80 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(byId.get(waDisabled)).toBe("file-wa-off");
     });
 
+    it("migration 159 unlinks kept slices so they re-emit with participation and membership data", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const config = await db
+        .selectFrom("connector_configs")
+        .select("id")
+        .where("connector_type", "=", "slack")
+        .executeTakeFirstOrThrow();
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      await db
+        .insertInto("indexed_files")
+        .values(
+          ["file-kept-159", "file-dropped-159"].map((id) => ({
+            id,
+            connector_config_id: config.id,
+            provider_file_id: id,
+            file_name: id,
+            file_type: "slack_conversation_slice",
+            content_category: "document",
+            source: "slack",
+            synced_at: "2026-06-01T00:00:00.000Z",
+          })),
+        )
+        .execute();
+      const slices = createConversationSlicesRepository(db);
+      const seed = async (n: number, verdict: "kept" | "dropped", fileId: string) => {
+        const message = await conversations.insertMessage({
+          conversationId: conversation.id,
+          providerMessageId: `159.${n}`,
+          senderJid: "U0TEAM",
+          senderName: "Roopak",
+          text: `message ${n}`,
+          providerTimestamp: "2026-06-01T00:00:00.000Z",
+          receivedAt: "2026-06-01T00:00:00.000Z",
+        });
+        const slice = await slices.insertIfAbsent({
+          conversationId: conversation.id,
+          firstMessageId: message.row.id,
+          lastMessageId: message.row.id,
+          startedAt: "2026-06-01T00:00:00.000Z",
+          endedAt: "2026-06-01T00:00:00.000Z",
+          messageCount: 1,
+          denoisedMessageIds: [message.row.id],
+          flushReason: "gap",
+          rosterSnapshot: "[]",
+          salienceVerdict: verdict,
+        });
+        await db
+          .updateTable("conversation_slices")
+          .set({ indexed_file_id: fileId })
+          .where("id", "=", slice.row.id)
+          .execute();
+        return slice.row.id;
+      };
+      const kept = await seed(1, "kept", "file-kept-159");
+      const dropped = await seed(2, "dropped", "file-dropped-159");
+
+      const migration = await import("../db/migrations/159-requeue-slices-for-participation");
+      await migration.up(db as unknown as Kysely<unknown>);
+
+      const rows = await db
+        .selectFrom("conversation_slices")
+        .select(["id", "indexed_file_id", "salience_verdict"])
+        .where("id", "in", [kept, dropped])
+        .execute();
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      expect(byId.get(kept)?.indexed_file_id).toBeNull();
+      expect(byId.get(kept)?.salience_verdict).toBe("kept");
+      expect(byId.get(dropped)?.indexed_file_id).toBe("file-dropped-159");
+    });
+
     it("reactivates a disabled singleton so indexing survives owner removal", async () => {
       await ensureSlackConnectorConfig({ db, logger });
       const created = await db
@@ -691,6 +766,275 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(items[0]?.content).toContain("Roopak: Decision: we ship the pricing change on Monday");
       expect(items[0]?.content).not.toContain("Participants:");
       expect(items[0]?.content).not.toContain("(teammate)");
+    });
+
+    it("private-channel slices carry sender attendees and the full membership record", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const teammateMessage = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2000.1",
+        senderJid: "U0TEAM",
+        senderName: "Roopak",
+        text: "Shipping the pricing change on Monday",
+        providerTimestamp: "2026-07-17T11:00:00.000Z",
+        receivedAt: "2026-07-17T11:00:00.000Z",
+      });
+      const guestMessage = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2000.2",
+        senderJid: "U0EXT",
+        senderName: "Guest",
+        text: "Works for us",
+        providerTimestamp: "2026-07-17T11:01:00.000Z",
+        receivedAt: "2026-07-17T11:01:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: teammateMessage.row.id,
+        lastMessageId: guestMessage.row.id,
+        startedAt: "2026-07-17T11:00:00.000Z",
+        endedAt: "2026-07-17T11:01:00.000Z",
+        messageCount: 2,
+        denoisedMessageIds: [teammateMessage.row.id, guestMessage.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const facade = fakeFacade({
+        listMemberChannels: async () => [{ id: "C1", name: "general", isPrivate: true }],
+        listChannelMembers: async () => ["U0TEAM", "U0EXT"],
+        getUserInfo: async (userId: string) =>
+          userId === "U0EXT"
+            ? { name: "guest", realName: "Guest Person", email: "Guest@Client.com", isBot: false }
+            : { name: "roopak", realName: "Roopak", email: "roopak@example.com", isBot: false },
+      });
+
+      const items = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade })) {
+        items.push(item);
+      }
+
+      expect(items).toHaveLength(1);
+      expect(items[0]?.attendees).toEqual([
+        { name: "Roopak", email: "roopak@example.com" },
+        { name: "Guest Person", email: "guest@client.com" },
+      ]);
+      expect(items[0]?.accessEmails).toEqual(["roopak@example.com", "guest@client.com"]);
+      expect(items[0]?.accessScope?.memberEmails).toEqual(["roopak@example.com"]);
+    });
+
+    it("public-channel slices carry attendees but no membership rows", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const message = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2100.1",
+        senderJid: "U0TEAM",
+        senderName: "Roopak",
+        text: "Public decision",
+        providerTimestamp: "2026-07-17T12:00:00.000Z",
+        receivedAt: "2026-07-17T12:00:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: message.row.id,
+        lastMessageId: message.row.id,
+        startedAt: "2026-07-17T12:00:00.000Z",
+        endedAt: "2026-07-17T12:00:00.000Z",
+        messageCount: 1,
+        denoisedMessageIds: [message.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const items = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade: fakeFacade() })) {
+        items.push(item);
+      }
+
+      expect(items).toHaveLength(1);
+      expect(items[0]?.attendees).toEqual([{ name: "Roopak", email: "roopak@example.com" }]);
+      expect(items[0]?.accessEmails).toBeUndefined();
+    });
+
+    it("resolves a departed sender through their Slack profile and drops senders without an email", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const departed = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2200.1",
+        senderJid: "U0GONE",
+        senderName: "Departed",
+        text: "Handing this over",
+        providerTimestamp: "2026-07-17T13:00:00.000Z",
+        receivedAt: "2026-07-17T13:00:00.000Z",
+      });
+      const anonymous = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2200.2",
+        senderJid: "U0NOEMAIL",
+        senderName: "No Email",
+        text: "Ack",
+        providerTimestamp: "2026-07-17T13:01:00.000Z",
+        receivedAt: "2026-07-17T13:01:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: departed.row.id,
+        lastMessageId: anonymous.row.id,
+        startedAt: "2026-07-17T13:00:00.000Z",
+        endedAt: "2026-07-17T13:01:00.000Z",
+        messageCount: 2,
+        denoisedMessageIds: [departed.row.id, anonymous.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const facade = fakeFacade({
+        listChannelMembers: async () => ["U0TEAM"],
+        getUserInfo: async (userId: string) => {
+          if (userId === "U0GONE") {
+            return { name: "gone", realName: "Departed Dev", email: "gone@example.com", isBot: false };
+          }
+          if (userId === "U0NOEMAIL") {
+            return { name: "noemail", realName: "No Email", email: null, isBot: false };
+          }
+          return { name: "roopak", realName: "Roopak", email: "roopak@example.com", isBot: false };
+        },
+      });
+
+      const items = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade })) {
+        items.push(item);
+      }
+
+      expect(items[0]?.attendees).toEqual([{ name: "Departed Dev", email: "gone@example.com" }]);
+    });
+
+    it("migration 158 reopens stamped chat-slice llm facts and leaves other sources alone", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const config = await db
+        .selectFrom("connector_configs")
+        .select("id")
+        .where("connector_type", "=", "slack")
+        .executeTakeFirstOrThrow();
+      const files: Array<[string, string, string, 0 | 1]> = [
+        ["file-slack", "slack", "slack_conversation_slice", 0],
+        ["file-whatsapp", "whatsapp", "whatsapp_conversation_slice", 0],
+        ["file-archived", "slack", "slack_conversation_slice", 1],
+        ["file-gmail", "gmail", "email", 0],
+      ];
+      await db
+        .insertInto("indexed_files")
+        .values(
+          files.map(([id, source, fileType, archived]) => ({
+            id,
+            connector_config_id: config.id,
+            provider_file_id: id,
+            file_name: id,
+            file_type: fileType,
+            content_category: "document",
+            source,
+            content_hash: `hash-${id}`,
+            is_archived: archived,
+            synced_at: "2026-07-01T00:00:00.000Z",
+          })),
+        )
+        .execute();
+      const facts = createIndexedFileFactRepository(db);
+      for (const [id] of files) {
+        await facts.upsertFact({
+          indexedFileId: id,
+          connectorConfigId: config.id,
+          createdByUserId: "user-admin",
+          contentHash: `hash-${id}`,
+          source: "llm_extraction",
+          factType: "llm_extracted",
+          relation: "mentioned",
+          subjectName: "Arco",
+          subjectSource: "llm_extraction",
+          subjectSourceId: `${id}:Arco`,
+          raw: {
+            contentHash: `hash-${id}`,
+            promptVersion: "llm-extraction-v8",
+            model: "gemini",
+            mention: "Arco",
+            type: "product",
+            variations: [],
+          },
+        });
+      }
+      await facts.upsertFact({
+        indexedFileId: "file-slack",
+        connectorConfigId: config.id,
+        createdByUserId: "user-admin",
+        contentHash: "hash-file-slack",
+        source: "llm_extraction",
+        factType: "llm_relation",
+        relation: "works_at",
+        subjectName: "Nadia Rahman",
+        subjectSource: "llm_extraction",
+        subjectSourceId: "file-slack:relation:Nadia Rahman:Arco",
+        raw: {
+          contentHash: "hash-file-slack",
+          promptVersion: "llm-extraction-v8",
+          model: "gemini",
+          relationType: "works_at",
+          confidence: 0.9,
+          source: { name: "Nadia Rahman", type: "person", variations: [] },
+          target: { name: "Arco", type: "company", variations: [] },
+        },
+      });
+      await facts.upsertFact({
+        indexedFileId: "file-slack",
+        connectorConfigId: config.id,
+        createdByUserId: "user-admin",
+        contentHash: "hash-file-slack",
+        source: "slack",
+        factType: "attendee",
+        relation: "attended",
+        subjectName: "Roopak",
+        subjectEmail: "roopak@example.com",
+        subjectSource: "slack",
+        subjectSourceId: "file-slack:roopak@example.com",
+        raw: { providerFileId: "file-slack", attendee: { name: "Roopak", email: "roopak@example.com" } },
+      });
+      await db
+        .updateTable("indexed_file_facts")
+        .set({ materialized_at: "2026-07-02T00:00:00.000Z", materialization_attempts: 5 })
+        .execute();
+
+      const migration = await import("../db/migrations/158-requeue-chat-slice-llm-facts");
+      await migration.up(db as unknown as Kysely<unknown>);
+
+      const rows = await db
+        .selectFrom("indexed_file_facts")
+        .select(["indexed_file_id", "fact_type", "materialized_at", "materialization_attempts"])
+        .execute();
+      const byKey = new Map(rows.map((row) => [`${row.indexed_file_id}:${row.fact_type}`, row]));
+      expect(byKey.get("file-slack:llm_extracted")?.materialized_at).toBeNull();
+      expect(Number(byKey.get("file-slack:llm_extracted")?.materialization_attempts)).toBe(0);
+      expect(byKey.get("file-slack:llm_relation")?.materialized_at).toBeNull();
+      expect(byKey.get("file-slack:attendee")?.materialized_at).not.toBeNull();
+      expect(byKey.get("file-whatsapp:llm_extracted")?.materialized_at).toBeNull();
+      expect(byKey.get("file-archived:llm_extracted")?.materialized_at).not.toBeNull();
+      expect(byKey.get("file-gmail:llm_extracted")?.materialized_at).not.toBeNull();
     });
 
     it("emission with no teammate member archives the linked file and emits nothing", async () => {

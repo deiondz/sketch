@@ -7,6 +7,7 @@ import type { DB } from "../db/schema";
 import {
   type SlackRosterSnapshot,
   parseSlackRosterSnapshot,
+  participantEmailsFromRoster,
   resolveSlackChannelRoster,
   teammateEmailsFromRoster,
 } from "../slack/identity-resolution";
@@ -53,6 +54,8 @@ interface RenderedSlackSlice {
   roster: SlackRosterSnapshot;
   serializedRoster: string;
   teammateEmails: string[];
+  /** Slack user ids that authored the slice's denoised messages, first-seen order. */
+  senderSlackUserIds: string[];
 }
 
 function emptySummary(batchLimit: number): SlackSalienceRunSummary {
@@ -227,6 +230,7 @@ async function renderSlackSlice(
     roster,
     serializedRoster: JSON.stringify(roster),
     teammateEmails: teammateEmailsFromRoster(roster),
+    senderSlackUserIds: [...new Set(rows.map((row) => row.sender_jid).filter((id) => id.length > 0))],
   };
 }
 
@@ -407,6 +411,79 @@ async function archiveLinkedSliceFileIfPresent(db: Kysely<DB>, context: SlackSli
   });
 }
 
+const SLACK_USER_ID_PATTERN = /^[UW][A-Z0-9]+$/;
+
+/**
+ * Resolves the slice's message authors to `{ name, email }` attendees, the
+ * same shape gmail correspondents and Fireflies attendees use, so chat
+ * participation lands in the existing `attendee` fact and its downstream
+ * queries without any new fact type.
+ *
+ * Identity is never invented: the roster is the primary source, a departed
+ * member falls back to their Slack profile, and a sender with no resolvable
+ * email is dropped rather than seeded by name.
+ */
+async function resolveSlackAttendees(options: {
+  facade: SlackIndexingFacade;
+  logger: Logger;
+  roster: SlackRosterSnapshot;
+  senderSlackUserIds: string[];
+  channelId: string;
+}): Promise<Array<{ name: string; email: string }>> {
+  const byUserId = new Map(options.roster.participants.map((participant) => [participant.slackUserId, participant]));
+  const attendees: Array<{ name: string; email: string }> = [];
+  const seen = new Set<string>();
+
+  for (const slackUserId of options.senderSlackUserIds) {
+    if (!SLACK_USER_ID_PATTERN.test(slackUserId)) continue;
+    const participant = byUserId.get(slackUserId);
+    let name = participant?.displayName ?? null;
+    let email = participant?.email ?? null;
+
+    if (!participant) {
+      try {
+        const profile = await options.facade.getUserInfo(slackUserId);
+        if (profile.isBot) continue;
+        name = profile.realName;
+        email = profile.email;
+      } catch (err) {
+        options.logger.warn(
+          { err, channelId: options.channelId, slackUserId },
+          "Slack attendee lookup failed for sender outside the channel roster",
+        );
+        continue;
+      }
+    }
+
+    const normalizedEmail = email?.trim().toLowerCase();
+    if (!name || !normalizedEmail || seen.has(normalizedEmail)) continue;
+    seen.add(normalizedEmail);
+    attendees.push({ name, email: normalizedEmail });
+  }
+
+  return attendees;
+}
+
+/**
+ * Per-emission channel privacy lookup. `conversations.list` is paged once per
+ * sync and cached; when it fails or omits a channel, privacy stays unknown and
+ * the slice keeps scope-only access — writing membership rows for a channel
+ * that might be public would widen visibility on a guess.
+ */
+function createChannelPrivacyLookup(facade: SlackIndexingFacade, logger: Logger) {
+  let privacyByChannelId: Promise<Map<string, boolean>> | null = null;
+  return async (channelId: string): Promise<boolean> => {
+    privacyByChannelId ??= facade
+      .listMemberChannels()
+      .then((channels) => new Map(channels.map((channel) => [channel.id, channel.isPrivate])))
+      .catch((err) => {
+        logger.warn({ err }, "Slack channel privacy lookup failed; emitting slices without membership rows");
+        return new Map<string, boolean>();
+      });
+    return (await privacyByChannelId).get(channelId) === true;
+  };
+}
+
 /**
  * Emits kept Slack slices as SyncedItems. The roster is re-resolved at
  * emission so the access scope reflects current channel membership, not
@@ -425,6 +502,7 @@ export async function* emitSlackSyncedItems(options: {
   const refreshedAfter = new Date(now.getTime() - refreshDays * 24 * 60 * 60_000).toISOString();
   const kept = await listSliceContexts(options.db, "kept", null, refreshedAfter);
   const rosterCache = new Map<string, SlackRosterSnapshot>();
+  const isPrivateChannel = createChannelPrivacyLookup(options.facade, options.logger);
 
   for (const context of kept) {
     let roster = rosterCache.get(context.channelId);
@@ -473,6 +551,22 @@ export async function* emitSlackSyncedItems(options: {
       continue;
     }
 
+    const attendees = await resolveSlackAttendees({
+      facade: options.facade,
+      logger: options.logger,
+      roster,
+      senderSlackUserIds: rendered.senderSlackUserIds,
+      channelId: context.channelId,
+    });
+    /**
+     * Only private channels carry a membership record. A public channel is
+     * org-readable by design, so per-file rows would add nothing and would
+     * grant external roster members access they do not have today.
+     */
+    const membershipEmails = (await isPrivateChannel(context.channelId))
+      ? participantEmailsFromRoster(roster)
+      : undefined;
+
     yield {
       providerFileId: context.slice.id,
       providerUrl: null,
@@ -485,12 +579,14 @@ export async function* emitSlackSyncedItems(options: {
       sourceCreatedAt: context.slice.started_at,
       sourceUpdatedAt: context.slice.ended_at,
       threadId: String(context.conversationId),
+      attendees,
       accessScope: {
         scopeType: "slack_channel",
         providerScopeId: context.channelId,
         label: `#${context.channelName}`,
         memberEmails: teammateEmails,
       },
+      ...(membershipEmails && membershipEmails.length > 0 ? { accessEmails: membershipEmails } : {}),
     };
   }
 }

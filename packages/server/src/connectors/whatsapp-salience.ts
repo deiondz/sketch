@@ -82,6 +82,10 @@ interface RenderedSlice {
   transcript: string;
   content: string;
   teammateEmails: string[];
+  /** Message authors resolved to identities, first-seen order; unmapped senders are dropped. */
+  attendees: Array<{ name: string; email: string }>;
+  /** Emails of every roster participant with a known identity (membership record). */
+  participantEmails: string[];
 }
 
 interface PendingProcessResult {
@@ -373,6 +377,90 @@ async function loadTeammateEmails(db: Kysely<DB>, snapshot: WhatsAppRosterSnapsh
   return uniqueStrings(rows.map((row) => row.email?.trim().toLowerCase() ?? "").filter((email) => email.length > 0));
 }
 
+/**
+ * Email per roster participant, keyed by `participantJidRef`. A WhatsApp
+ * number only gets an email when it is already mapped to a teammate or a CRM
+ * entity; unmapped numbers stay out entirely, so neither the membership record
+ * nor the attendee facts can invent an identity from a phone number.
+ */
+async function loadParticipantEmailsByRef(
+  db: Kysely<DB>,
+  snapshot: WhatsAppRosterSnapshot,
+): Promise<Map<string, string>> {
+  const byRef = new Map<string, string>();
+  const userIds = uniqueStrings(
+    snapshot.participants
+      .filter((participant) => participant.resolutionKind === "teammate" && !!participant.userId)
+      .map((participant) => participant.userId as string),
+  );
+  const entityIds = uniqueStrings(
+    snapshot.participants.filter((participant) => !!participant.entityId).map((p) => p.entityId as string),
+  );
+
+  const userEmails = new Map<string, string>();
+  if (userIds.length > 0) {
+    const rows = await db
+      .selectFrom("users")
+      .select(["id", "email"])
+      .where("id", "in", userIds)
+      .where("email", "is not", null)
+      .execute();
+    for (const row of rows) {
+      const email = row.email?.trim().toLowerCase();
+      if (email) userEmails.set(row.id, email);
+    }
+  }
+
+  const entityEmails = new Map<string, string>();
+  if (entityIds.length > 0) {
+    const rows = await db
+      .selectFrom("entity_contact_points")
+      .select(["entity_id", "value"])
+      .where("entity_id", "in", entityIds)
+      .where("kind", "=", "email")
+      .orderBy("value", "asc")
+      .execute();
+    for (const row of rows) {
+      const email = row.value.trim().toLowerCase();
+      if (email && !entityEmails.has(row.entity_id)) entityEmails.set(row.entity_id, email);
+    }
+  }
+
+  for (const participant of snapshot.participants) {
+    const email =
+      (participant.userId ? userEmails.get(participant.userId) : undefined) ??
+      (participant.entityId ? entityEmails.get(participant.entityId) : undefined);
+    if (email) byRef.set(participant.participantJidRef, email);
+  }
+  return byRef;
+}
+
+/**
+ * Message authors as `{ name, email }`, the shape gmail correspondents and
+ * Fireflies attendees already use, so chat participation reuses the `attendee`
+ * fact and every query that reads it.
+ */
+function resolveWhatsAppAttendees(
+  snapshot: WhatsAppRosterSnapshot,
+  messages: WhatsAppTranscriptMessage[],
+  emailsByRef: Map<string, string>,
+): Array<{ name: string; email: string }> {
+  const bySenderRef = rosterBySenderRef(snapshot);
+  const attendees: Array<{ name: string; email: string }> = [];
+  const seen = new Set<string>();
+  for (const message of messages) {
+    const participant = bySenderRef.get(stableWhatsAppParticipantJidRef(message.senderJid));
+    if (!participant) continue;
+    const email = emailsByRef.get(participant.participantJidRef);
+    if (!email || seen.has(email)) continue;
+    const name = sanitizeWhatsAppDisplayText(participant.displayName);
+    if (!name) continue;
+    seen.add(email);
+    attendees.push({ name, email });
+  }
+  return attendees;
+}
+
 async function renderSlice(db: Kysely<DB>, context: SliceContext, logger: Logger): Promise<RenderedSlice> {
   const roster = await buildWhatsAppRosterSnapshot({
     db,
@@ -392,6 +480,7 @@ async function renderSlice(db: Kysely<DB>, context: SliceContext, logger: Logger
   const titleGroup = sanitizeWhatsAppDisplayText(context.groupName) || "WhatsApp group";
   const content = `Group: ${titleGroup}\n\nTranscript:\n${transcript}`;
   assertNoRawWhatsAppIdentifiers(content);
+  const emailsByRef = await loadParticipantEmailsByRef(db, roster.snapshot);
   return {
     rosterSnapshot: roster.snapshot,
     serializedRosterSnapshot: roster.serializedSnapshot,
@@ -399,6 +488,8 @@ async function renderSlice(db: Kysely<DB>, context: SliceContext, logger: Logger
     transcript,
     content,
     teammateEmails: await loadTeammateEmails(db, roster.snapshot),
+    attendees: resolveWhatsAppAttendees(roster.snapshot, messages, emailsByRef),
+    participantEmails: uniqueStrings([...emailsByRef.values()]),
   };
 }
 
@@ -545,12 +636,20 @@ async function syncedItemForKeptSlice(
       sourceCreatedAt: context.slice.started_at,
       sourceUpdatedAt: context.slice.ended_at,
       threadId: String(context.conversationId),
+      attendees: rendered.attendees,
       accessScope: {
         scopeType: "whatsapp_group",
         providerScopeId: context.groupJid,
         label: titleGroup,
         memberEmails: rendered.teammateEmails,
       },
+      /**
+       * Every group is private-equivalent, so the membership record is always
+       * written. Participants whose identity is unknown contribute no email;
+       * the slice then stays restricted to its scope rather than becoming
+       * org-readable.
+       */
+      ...(rendered.participantEmails.length > 0 ? { accessEmails: rendered.participantEmails } : {}),
     },
   };
 }

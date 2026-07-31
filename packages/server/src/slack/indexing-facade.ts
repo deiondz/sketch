@@ -7,6 +7,13 @@ import type { UserCache } from "./user-cache";
 export interface SlackIndexingChannel {
   id: string;
   name: string;
+  /**
+   * Private channels get per-file membership rows; public ones stay
+   * scope-only. `conversations.list` already returns `is_private`, so privacy
+   * comes from Slack itself rather than from locally cached channel rows,
+   * which only exist for channels the bot has interacted with.
+   */
+  isPrivate: boolean;
 }
 
 export interface SlackIndexingUser {
@@ -88,7 +95,11 @@ export function createSlackIndexingFacade(options: CreateSlackIndexingFacadeOpti
         });
         for (const channel of result.channels ?? []) {
           if (channel.id && channel.is_member === true) {
-            channels.push({ id: channel.id, name: channel.name ?? "unknown" });
+            channels.push({
+              id: channel.id,
+              name: channel.name ?? "unknown",
+              isPrivate: channel.is_private === true,
+            });
           }
         }
         cursor = result.response_metadata?.next_cursor || undefined;

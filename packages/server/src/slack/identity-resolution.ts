@@ -130,6 +130,19 @@ export function teammateEmailsFromRoster(snapshot: SlackRosterSnapshot): string[
   return [...new Set(emails)];
 }
 
+/**
+ * Every roster member with a known email, regardless of kind. Teammate emails
+ * alone describe the access scope; the full list is the channel's membership
+ * record, and the external/CRM emails in it are what lets downstream selection
+ * see whether a counterpart was actually in the conversation.
+ */
+export function participantEmailsFromRoster(snapshot: SlackRosterSnapshot): string[] {
+  const emails = snapshot.participants
+    .map((participant) => participant.email?.trim().toLowerCase())
+    .filter((email): email is string => !!email);
+  return [...new Set(emails)];
+}
+
 export function parseSlackRosterSnapshot(raw: string | null): SlackRosterSnapshot | null {
   if (!raw) return null;
   try {
