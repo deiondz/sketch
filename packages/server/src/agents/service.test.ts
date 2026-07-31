@@ -137,6 +137,20 @@ describe("Agent output writer failures", () => {
     expect(output?.masthead_json).toContain("No new activity or open items found for this window.");
   });
 
+  it("falls back to a completed skeleton output when the agent run itself throws", async () => {
+    // A provider/network exception during runAgent must not skip the fallback:
+    // the skeleton was already built before the model ran, so a total run
+    // exception should not lose that work either.
+    const output = await runOutputWriterScenario(db, async () => {
+      throw new Error("Simulated provider/network failure");
+    });
+    expect(output).toMatchObject({
+      status: "completed",
+      error_message: null,
+    });
+    expect(output?.masthead_json).toContain("No new activity or open items found for this window.");
+  });
+
   it("persists schema validation failures before the writer receives a payload", async () => {
     const output = await runConversationSummaryWriterScenario(db, async (params) => {
       const writeTool = createWriteAgentOutputTool(params.agentOutputWriter);

@@ -865,6 +865,31 @@ describe("buildDailyBriefSkeleton", () => {
         created_at: WINDOW_START,
       })
       .execute();
+    // Structural tasks are minted from a connector file in production and
+    // always carry evidence; seed one visible to "agent@example.com" (the
+    // reader in this describe block) so these fixtures pass the pool's
+    // visible-evidence gate the same way a real structural task would. Dated
+    // just before WINDOW_START (not `updatedAt`, which callers set inside the
+    // window) so it grants visibility without also flipping the task into the
+    // "moved" bucket ahead of its intended bucket (overdue, backlog, etc).
+    const fileId = `${id}-evidence-file`;
+    await db
+      .insertInto("indexed_files")
+      .values({
+        id: fileId,
+        connector_config_id: "config-1",
+        provider_file_id: fileId,
+        file_name: `${fileId}.md`,
+        file_type: "message",
+        content_category: "document",
+        source: "linear",
+        source_updated_at: "2026-06-23T18:00:00.000Z",
+        is_archived: 0,
+        synced_at: NOW_FOR_SKELETON.toISOString(),
+      })
+      .execute();
+    await db.insertInto("file_access").values({ indexed_file_id: fileId, email: "agent@example.com" }).execute();
+    await db.insertInto("task_evidence").values({ task_id: id, kind: "file", ref_id: fileId }).execute();
   }
 
   it("produces byte-identical structured items across two runs against the same frozen DB state", async () => {
@@ -874,6 +899,7 @@ describe("buildDailyBriefSkeleton", () => {
     const input = {
       db,
       userId: "user-1",
+      sourceKey: "",
       userEmails: ["agent@example.com"],
       personEntityIds: ["person-reader"],
       contentUserEmails: ["agent@example.com"],
@@ -896,6 +922,7 @@ describe("buildDailyBriefSkeleton", () => {
     const skeleton = await buildDailyBriefSkeleton({
       db,
       userId: "user-1",
+      sourceKey: "",
       userEmails: ["agent@example.com"],
       personEntityIds: ["person-reader"],
       contentUserEmails: ["agent@example.com"],
@@ -970,6 +997,7 @@ describe("buildDailyBriefSkeleton", () => {
   async function seedPreviousBriefOutput(params: {
     id: string;
     generatedAt: string;
+    sourceKey?: string;
     items: Array<{ sectionKey: string; label: string; identityId: string; carryAgeDays: number }>;
   }): Promise<void> {
     await db
@@ -978,6 +1006,7 @@ describe("buildDailyBriefSkeleton", () => {
         id: params.id,
         agent_key: DAILY_BRIEF_AGENT_KEY,
         user_id: "user-1",
+        source_key: params.sourceKey ?? "",
         output_date: params.generatedAt.slice(0, 10),
         timezone: "UTC",
         status: "completed",
@@ -1035,6 +1064,7 @@ describe("buildDailyBriefSkeleton", () => {
     const skeleton = await buildDailyBriefSkeleton({
       db,
       userId: "user-1",
+      sourceKey: "",
       userEmails: ["agent@example.com"],
       personEntityIds: ["person-reader"],
       contentUserEmails: ["agent@example.com"],
@@ -1064,6 +1094,7 @@ describe("buildDailyBriefSkeleton", () => {
     const skeleton = await buildDailyBriefSkeleton({
       db,
       userId: "user-1",
+      sourceKey: "",
       userEmails: ["agent@example.com"],
       personEntityIds: ["person-reader"],
       contentUserEmails: ["agent@example.com"],
@@ -1090,6 +1121,7 @@ describe("buildDailyBriefSkeleton", () => {
     const skeleton = await buildDailyBriefSkeleton({
       db,
       userId: "user-1",
+      sourceKey: "",
       userEmails: ["agent@example.com"],
       personEntityIds: ["person-reader"],
       contentUserEmails: ["agent@example.com"],
@@ -1101,6 +1133,255 @@ describe("buildDailyBriefSkeleton", () => {
     const carried = skeleton.customerUpdates.find((item) => item.structuredPayload?.identityId === "ent-acme");
     expect(carried?.structuredPayload?.reason).toBe("carried_with_new_activity");
     expect(carried?.structuredPayload?.carryAgeDays).toBe(0);
+  });
+
+  async function seedStructuralTask(params: {
+    id: string;
+    title: string;
+    updatedAt: string;
+    dueAt?: string | null;
+  }): Promise<void> {
+    await db
+      .insertInto("tasks")
+      .values({
+        id: params.id,
+        parent_entity_id: null,
+        parent_source_ref: null,
+        parent_name: null,
+        source: "linear",
+        external_ref: null,
+        title: params.title,
+        normalized_title: params.title.toLowerCase(),
+        status: "open",
+        status_raw: null,
+        status_authority: "source",
+        assignee_entity_id: "person-reader",
+        assignee_name: null,
+        proposed_assignee_name: null,
+        priority: null,
+        due_at: params.dueAt ?? null,
+        provenance: "structural",
+        source_task_id: params.id,
+        created_by_user_id: null,
+        updated_at: params.updatedAt,
+        status_changed_at: null,
+        valid_from: NOW_FOR_SKELETON.toISOString(),
+        valid_to: null,
+        created_at: WINDOW_START,
+      })
+      .execute();
+  }
+
+  async function seedTaskEvidence(taskId: string, fileId: string): Promise<void> {
+    await db.insertInto("task_evidence").values({ task_id: taskId, kind: "file", ref_id: fileId }).execute();
+  }
+
+  it("excludes a structural todo whose only evidence is invisible to the reader, but includes it for admin bypass", async () => {
+    // Dated before WINDOW_START so it doesn't also land the task in the
+    // "moved" bucket - the point under test is pool inclusion, not bucketing.
+    await seedStructuralTask({
+      id: "task-invisible",
+      title: "Fix the invisible bug",
+      updatedAt: "2026-06-24T18:00:00.000Z",
+    });
+    await seedIndexedFile("file-invisible", "gmail", "2026-06-23T18:00:00.000Z");
+    await grantFileAccess("file-invisible", "someone-else@example.com");
+    await seedTaskEvidence("task-invisible", "file-invisible");
+
+    const forReader = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+    expect(forReader.todos.some((item) => item.structuredPayload?.identityId === "task-invisible")).toBe(false);
+
+    const forAdmin = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: undefined,
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+    expect(forAdmin.todos.some((item) => item.structuredPayload?.identityId === "task-invisible")).toBe(true);
+  });
+
+  it("filters a structural todo's displayed evidence to files the reader can see", async () => {
+    await seedStructuralTask({
+      id: "task-mixed-evidence",
+      title: "Review the mixed evidence task",
+      updatedAt: "2026-06-24T18:00:00.000Z",
+    });
+    await seedIndexedFile("file-visible-evidence", "gmail", "2026-06-23T18:00:00.000Z");
+    await grantFileAccess("file-visible-evidence", "agent@example.com");
+    await seedIndexedFile("file-hidden-evidence", "gmail", "2026-06-23T19:00:00.000Z");
+    await grantFileAccess("file-hidden-evidence", "someone-else@example.com");
+    await seedTaskEvidence("task-mixed-evidence", "file-visible-evidence");
+    await seedTaskEvidence("task-mixed-evidence", "file-hidden-evidence");
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    const item = skeleton.todos.find((entry) => entry.structuredPayload?.identityId === "task-mixed-evidence");
+    expect(item).toBeDefined();
+    expect(item?.knowledgeRefs.fileIds).toEqual(["file-visible-evidence"]);
+  });
+
+  it("trims a cap-full section to make room for its trailing note, keeping the total at cap", async () => {
+    const CAP = 2;
+    // Evidence dated before WINDOW_START on all three: satisfies the
+    // visible-evidence pool gate without landing any of them in the "moved"
+    // bucket, which would change which bucket each falls into.
+    await seedStructuralTask({ id: "task-a", title: "Ship feature A", updatedAt: "2026-06-24T18:00:00.000Z" });
+    await seedIndexedFile("task-a-evidence-file", "linear", "2026-06-23T18:00:00.000Z");
+    await grantFileAccess("task-a-evidence-file", "agent@example.com");
+    await seedTaskEvidence("task-a", "task-a-evidence-file");
+
+    await seedStructuralTask({ id: "task-b", title: "Ship feature B", updatedAt: "2026-06-24T19:00:00.000Z" });
+    await seedIndexedFile("task-b-evidence-file", "linear", "2026-06-23T19:00:00.000Z");
+    await grantFileAccess("task-b-evidence-file", "agent@example.com");
+    await seedTaskEvidence("task-b", "task-b-evidence-file");
+
+    // 15 days before NOW_FOR_SKELETON, well past the 14-day overdue threshold - generates the stale-digest note.
+    await seedStructuralTask({
+      id: "task-overdue",
+      title: "Ship feature overdue",
+      updatedAt: "2026-06-24T18:00:00.000Z",
+      dueAt: "2026-06-10T00:00:00.000Z",
+    });
+    await seedIndexedFile("task-overdue-evidence-file", "linear", "2026-06-23T20:00:00.000Z");
+    await grantFileAccess("task-overdue-evidence-file", "agent@example.com");
+    await seedTaskEvidence("task-overdue", "task-overdue-evidence-file");
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: CAP,
+      orgName: null,
+    });
+
+    expect(skeleton.todos).toHaveLength(CAP);
+    expect(skeleton.todos.at(-1)?.structuredPayload?.identityKind).toBe("note");
+    expect(skeleton.todos.at(-1)?.summary).toContain("overdue");
+  });
+
+  it("anchors the selection window and carry state on this route's own previous output, not another route's", async () => {
+    await seedCompanyEntity("ent-route-a", "Route A Co");
+    await seedIndexedFile("file-old-a", "gmail", "2026-06-20T08:00:00.000Z");
+    await seedEntityMention("m-old-a", "ent-route-a", "file-old-a", "2026-06-20T08:00:00.000Z");
+    await grantFileAccess("file-old-a", "agent@example.com");
+    await seedPreviousBriefOutput({
+      id: "prev-route-a",
+      generatedAt: "2026-06-24T06:00:00.000Z",
+      sourceKey: "route-a",
+      items: [{ sectionKey: "customer_updates", label: "warm", identityId: "ent-route-a", carryAgeDays: 0 }],
+    });
+    await seedPreviousBriefOutput({
+      id: "prev-route-b",
+      generatedAt: "2026-06-24T18:00:00.000Z",
+      sourceKey: "route-b",
+      items: [],
+    });
+
+    const skeletonA = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "route-a",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+    expect(skeletonA.windowStart).toBe("2026-06-24T06:00:00.000Z");
+    expect(skeletonA.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-route-a")).toBe(true);
+
+    const skeletonB = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "route-b",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+    expect(skeletonB.windowStart).toBe("2026-06-24T18:00:00.000Z");
+    expect(skeletonB.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-route-a")).toBe(false);
+  });
+
+  it("treats reader activity under a person-entity alias email as personally touched, not gated out of the section", async () => {
+    await seedCompanyEntity("ent-acme", "Acme Co");
+    // Unrestricted (no access_scope_id, no file_access rows) so it's visible
+    // to the reader by default - isolates the affinity signal below from
+    // content-visibility grants.
+    await seedIndexedFile("file-new", "fireflies", "2026-06-24T20:00:00.000Z");
+    await seedEntityMention("m-new", "ent-acme", "file-new", "2026-06-24T20:00:00.000Z");
+    // The reader's alias email, discovered from their person entity's
+    // metadata - not one of their login emails, and the only affinity signal
+    // for this entity.
+    await db
+      .updateTable("entities")
+      .set({ metadata: JSON.stringify({ email: "reader-alias@example.com" }) })
+      .where("id", "=", "person-reader")
+      .execute();
+    await db
+      .insertInto("indexed_file_facts")
+      .values({
+        id: "fact-alias-attendee",
+        indexed_file_id: "file-new",
+        source: "google_calendar",
+        fact_type: "attendee",
+        relation: "attendee",
+        subject_name: "Reader Person",
+        subject_email: "reader-alias@example.com",
+        fact_key: "file-new:reader-alias@example.com",
+      })
+      .execute();
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    // requirePersonalTier drops any entity that isn't personally touched and
+    // has no prior relationship - inclusion here proves the alias email
+    // counted as a touch, not just the "You are on this" summary line.
+    const item = skeleton.customerUpdates.find((entry) => entry.structuredPayload?.identityId === "ent-acme");
+    expect(item).toBeDefined();
+    expect(item?.summary).toContain("You are on this");
   });
 });
 

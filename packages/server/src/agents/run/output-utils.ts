@@ -154,3 +154,16 @@ export function emptySections(def: AgentDefinition): Record<string, AgentApiItem
   for (const section of def.sections) sections[section.key] = [];
   return sections;
 }
+
+export function describeThrown(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const AGENT_OUTPUT_WRITER_ERROR_LIMIT = 500;
+
+export function sanitizeAgentOutputWriterError(error: unknown): string {
+  const collapsed = describeThrown(error).replace(/\s+/g, " ").trim() || "WriteAgentOutput failed.";
+  return collapsed.length > AGENT_OUTPUT_WRITER_ERROR_LIMIT
+    ? `${collapsed.slice(0, AGENT_OUTPUT_WRITER_ERROR_LIMIT - 1)}…`
+    : collapsed;
+}

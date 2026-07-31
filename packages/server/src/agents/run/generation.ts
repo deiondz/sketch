@@ -23,23 +23,16 @@ import { AgentDeliveryTargetError } from "./contracts";
 import {
   addDays,
   deliveryPlatformForRoute,
+  describeThrown,
   firstRunLookbackHoursForSchedule,
   rawPayloadWithRunMetadata,
+  sanitizeAgentOutputWriterError,
 } from "./output-utils";
 import { AgentRunOutputLayer } from "./outputs";
 import type { ScheduledRunAdmission } from "./queue";
 import { enabledSectionsForScope, maxItemsPerSectionForScope, sourceAsDelivery } from "./routing";
 
 const INTERNAL_OUTPUT_SECTION_ITEM_LIMIT = 25;
-const AGENT_OUTPUT_WRITER_ERROR_LIMIT = 500;
-
-function sanitizeAgentOutputWriterError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  const collapsed = message.replace(/\s+/g, " ").trim() || "WriteAgentOutput failed.";
-  return collapsed.length > AGENT_OUTPUT_WRITER_ERROR_LIMIT
-    ? `${collapsed.slice(0, AGENT_OUTPUT_WRITER_ERROR_LIMIT - 1)}…`
-    : collapsed;
-}
 
 export function pairPersistedVisibleItems(
   items: AgentOutputItemInput[],
@@ -243,20 +236,28 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
         agentAllowedTools: def.allowedTools,
         agentOutputWriter: writer,
       };
-      let result: RunAgentResult;
-      if (output.trigger_type === "scheduled" && scheduledAdmission) {
-        result = await this.deps.runScheduledAgent(agentParams, {
-          signal: scheduledAdmission.controller.signal,
-          onStart: () => {
-            if (scheduledAdmission.state === "queued") scheduledAdmission.state = "active";
-          },
-        });
-      } else {
-        result = await this.deps.runAgent(agentParams);
+      let result: RunAgentResult | undefined;
+      let runAgentError: unknown;
+      try {
+        if (output.trigger_type === "scheduled" && scheduledAdmission) {
+          result = await this.deps.runScheduledAgent(agentParams, {
+            signal: scheduledAdmission.controller.signal,
+            onStart: () => {
+              if (scheduledAdmission.state === "queued") scheduledAdmission.state = "active";
+            },
+          });
+        } else {
+          result = await this.deps.runAgent(agentParams);
+        }
+      } catch (err) {
+        if (err instanceof AgentRunAdmissionCancelledError) throw err;
+        runAgentError = err;
+        this.deps.logger.error({ err, agentKey, outputId, userId }, "Agent: generation failed");
       }
-      // Only fall back when nothing was ever actually persisted for this run. A
-      // rejection recorded after persistence (e.g. onOutputSaved throwing once the
-      // real output already landed) must not be papered over by a skeleton retry.
+      // Only fall back when nothing was ever actually persisted for this run (a
+      // rejection recorded after persistence must not be papered over), whether
+      // the model never wrote or the run itself threw (e.g. provider failure) -
+      // the skeleton was already built before the model ran either way.
       if (!saved && !lastWriteErrorAfterPersistence && def.buildFallbackOutput) {
         const fallback = def.buildFallbackOutput(runtimeContext);
         if (fallback) {
@@ -283,9 +284,10 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
         }
       }
       if (!saved) {
-        const originalStageMessage = writeAttempted
-          ? (lastWriteError ?? "WriteAgentOutput failed.")
-          : "Agent did not call WriteAgentOutput.";
+        const originalStageMessage =
+          (writeAttempted && lastWriteError) ||
+          (runAgentError !== undefined ? describeThrown(runAgentError) : undefined) ||
+          (writeAttempted ? "WriteAgentOutput failed." : "Agent did not call WriteAgentOutput.");
         const message = fallbackError
           ? `${originalStageMessage} Skeleton fallback also failed: ${fallbackError}`
           : originalStageMessage;
@@ -297,7 +299,7 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
       } else {
         await this.deps.db
           .updateTable("agent_outputs")
-          .set({ agent_run_id: result.sessionId || null })
+          .set({ agent_run_id: result?.sessionId || null })
           .where("id", "=", outputId)
           .execute();
         await this.deliverCompletedOutput(def, outputId, user.id);

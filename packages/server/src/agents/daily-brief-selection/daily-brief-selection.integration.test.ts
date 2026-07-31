@@ -258,6 +258,14 @@ describe("daily-brief-selection loaders on Postgres", () => {
         created_at: WINDOW_START,
       })
       .execute();
+    // Structural tasks always carry evidence in production; seed one dated
+    // before WINDOW_START (not `updatedAt`) so the visible-evidence gate is
+    // satisfied without also flipping the task into the "moved" bucket ahead
+    // of the bucket assignment under test. contentUserEmails: undefined in
+    // these tests is admin bypass, so no file_access grant is needed.
+    const fileId = `${params.id}-evidence-file`;
+    await seedFile(db, { id: fileId, source: "linear", sourceUpdatedAt: "2026-07-27T18:00:00.000Z" });
+    await db.insertInto("task_evidence").values({ task_id: params.id, kind: "file", ref_id: fileId }).execute();
   }
 
   it("composes a todos section: a real task_activity_events row in-window is 'moved'", async () => {
@@ -290,6 +298,7 @@ describe("daily-brief-selection loaders on Postgres", () => {
       nameAliases: [],
       windowStart: WINDOW_START,
       windowEnd: WINDOW_END,
+      contentUserEmails: undefined,
     });
 
     expect(composed.items).toHaveLength(1);
@@ -312,6 +321,7 @@ describe("daily-brief-selection loaders on Postgres", () => {
       nameAliases: [],
       windowStart: WINDOW_START,
       windowEnd: WINDOW_END,
+      contentUserEmails: undefined,
     });
 
     // Falls through to the plain backlog bucket rather than being classified

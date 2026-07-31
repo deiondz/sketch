@@ -483,10 +483,16 @@ interface CarriedEntitiesBySection {
  * Loads the entities carried forward from the previous completed daily_brief
  * run so this run's selection can decide whether to keep showing them
  * (carried_no_change) or expire them (carry_expired). Reads the same anchor
- * row computeBriefWindow uses, then the anchor output's raw items directly
- * (not the formatted-for-context view, which strips structuredPayload).
+ * row computeBriefWindow uses (same user AND route), then the anchor output's
+ * raw items directly (not the formatted-for-context view, which strips
+ * structuredPayload).
  */
-async function loadCarriedEntities(db: Kysely<DB>, userId: string, now: Date): Promise<CarriedEntitiesBySection> {
+async function loadCarriedEntities(
+  db: Kysely<DB>,
+  userId: string,
+  sourceKey: string,
+  now: Date,
+): Promise<CarriedEntitiesBySection> {
   const empty: CarriedEntitiesBySection = { customerUpdates: new Map(), activeProjects: new Map() };
 
   const anchor = await db
@@ -494,6 +500,7 @@ async function loadCarriedEntities(db: Kysely<DB>, userId: string, now: Date): P
     .select(["id"])
     .where("agent_key", "=", DAILY_BRIEF_AGENT_KEY)
     .where("user_id", "=", userId)
+    .where("source_key", "=", sourceKey)
     .where("status", "=", "completed")
     .where("generated_at", "is not", null)
     .where("generated_at", "<=", now.toISOString())
@@ -542,6 +549,7 @@ async function loadCarriedEntities(db: Kysely<DB>, userId: string, now: Date): P
 export async function buildDailyBriefSkeleton(input: {
   db: Kysely<DB>;
   userId: string;
+  sourceKey: string;
   userEmails: string[];
   personEntityIds: string[];
   contentUserEmails: string[] | undefined;
@@ -551,8 +559,8 @@ export async function buildDailyBriefSkeleton(input: {
 }): Promise<DailyBriefSkeleton> {
   const { db } = input;
   const [window, carried] = await Promise.all([
-    computeBriefWindow({ db, userId: input.userId, now: input.now }),
-    loadCarriedEntities(db, input.userId, input.now),
+    computeBriefWindow({ db, userId: input.userId, sourceKey: input.sourceKey, now: input.now }),
+    loadCarriedEntities(db, input.userId, input.sourceKey, input.now),
   ]);
   const windowStartMs = Date.parse(window.start);
   const windowEndMs = Date.parse(window.end);
@@ -630,7 +638,10 @@ export async function buildDailyBriefSkeleton(input: {
   const affinity = await loadReaderAffinity({
     db,
     userId: input.userId,
-    userEmails: input.userEmails,
+    // Alias emails (login + any discovered from the reader's person entity),
+    // not just login emails - identity is a set, and file_access/ACL rows may
+    // only carry an alias the reader is not logged in with.
+    userEmails: readerSignals.aliasEmails,
     personEntityIds: input.personEntityIds,
     fileIds: candidateFileIds,
     entityIds: [...customerEntityIds, ...projectEntityIds],
@@ -699,15 +710,28 @@ export async function buildDailyBriefSkeleton(input: {
     nameAliases: readerSignals.nameAliases,
     windowStart: window.start,
     windowEnd: window.end,
+    contentUserEmails: input.contentUserEmails,
   });
   const todosNote = todos.notes.length > 0 ? todos.notes.join(" ") : null;
 
   return {
     windowStart: window.start,
     windowEnd: window.end,
-    customerUpdates: appendNoteItem(customerItems.map(briefItemToOutputItem), "customer_updates", "warm", customerNote),
-    activeProjects: appendNoteItem(projectItems.map(briefItemToOutputItem), "active_projects", "active", projectNote),
-    todos: appendNoteItem(todos.items.map(briefItemToOutputItem), "todos", "todo", todosNote),
+    customerUpdates: appendNoteItem(
+      customerItems.map(briefItemToOutputItem),
+      "customer_updates",
+      "warm",
+      customerNote,
+      input.cap,
+    ),
+    activeProjects: appendNoteItem(
+      projectItems.map(briefItemToOutputItem),
+      "active_projects",
+      "active",
+      projectNote,
+      input.cap,
+    ),
+    todos: appendNoteItem(todos.items.map(briefItemToOutputItem), "todos", "todo", todosNote, input.cap),
   };
 }
 
@@ -715,16 +739,25 @@ export async function buildDailyBriefSkeleton(input: {
  * Renders a section-level note (org-active entities, stale digests) as a
  * trailing low-priority item — the output schema has no section-note concept,
  * so a note item is the smallest way to surface it without inventing one.
+ *
+ * The note occupies the last slot under the cap: when selection already fills
+ * the section to `cap`, appending a note on top would produce cap+1 items,
+ * which validateAgentOutputLimits rejects outright — a full section with a
+ * note would fail both the model write and the skeleton fallback every time.
+ * Items are already ranked best-first, so trimming the tail drops the
+ * lowest-priority item to make room.
  */
 function appendNoteItem(
   items: AgentOutputItemInput[],
   sectionKey: string,
   label: string,
   note: string | null,
+  cap: number,
 ): AgentOutputItemInput[] {
   if (!note) return items;
+  const trimmed = items.length >= cap ? items.slice(0, Math.max(cap - 1, 0)) : items;
   return [
-    ...items,
+    ...trimmed,
     {
       sectionKey,
       title: "Also worth knowing",
@@ -738,7 +771,7 @@ function appendNoteItem(
       structuredPayload: { identityKind: "note", identityId: `note:${sectionKey}`, serverOwnedFollowup: true },
       canonicalTaskId: null,
       knowledgeRefs: { entityIds: [], fileIds: [], relationshipIds: [], mentionIds: [], sourceRefIds: [], factIds: [] },
-      sortOrder: items.length,
+      sortOrder: trimmed.length,
     },
   ];
 }
@@ -1589,6 +1622,7 @@ function legacyReminderCandidates(
 }
 
 async function augmentRuntimeContext(args: AgentRuntimeContextArgs): Promise<Record<string, unknown>> {
+  const sourceKey = readString(args.baseContext.sourceKey) ?? "";
   const taskRepo = createTaskRepository(args.db);
   const outputRepo = createAgentOutputRepository(args.db);
   const followups = createConversationFollowupsRepository(args.db);
@@ -1663,6 +1697,7 @@ async function augmentRuntimeContext(args: AgentRuntimeContextArgs): Promise<Rec
     buildDailyBriefSkeleton({
       db: args.db,
       userId: args.userId,
+      sourceKey,
       userEmails,
       personEntityIds: assigneeEntityIds,
       contentUserEmails,
@@ -2013,7 +2048,11 @@ export const dailyBriefDefinition: AgentDefinition = {
   buildInstructions,
   buildRuntimeContext: async (params) => {
     const todaysMeetings = await buildTodaysMeetings(params);
-    return { todaysMeetings, generationStartedAt: params.now.toISOString() };
+    return {
+      todaysMeetings,
+      generationStartedAt: params.now.toISOString(),
+      sourceKey: params.agentConfig?.sourceKey ?? "",
+    };
   },
   reconcileItems: async ({ items, runtimeContext }) => {
     const sections = Array.isArray(runtimeContext.sections) ? (runtimeContext.sections as string[]) : [];

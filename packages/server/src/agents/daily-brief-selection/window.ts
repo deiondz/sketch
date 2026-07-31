@@ -69,18 +69,27 @@ function readGenerationStartedAt(rawPayloadJson: string | null): string | null {
 }
 
 /**
- * Loads the latest completed `daily_brief` output for this user at or before
- * `now`, then resolves the window from it. Mirrors the anchor lookup in
- * `agents/run/outputs.ts#getPreviousOutputForContext` (latest completed
- * output is the right anchor, independent of calendar date).
+ * Loads the latest completed `daily_brief` output for this user and route at
+ * or before `now`, then resolves the window from it. Mirrors the anchor
+ * lookup in `agents/run/outputs.ts#getPreviousOutputForContext` (latest
+ * completed output is the right anchor, independent of calendar date),
+ * including its `source_key` scoping — without it, a user with more than one
+ * daily-brief route could anchor this run's window on a different route's
+ * output.
  */
-export async function computeBriefWindow(input: { db: Kysely<DB>; userId: string; now: Date }): Promise<BriefWindow> {
+export async function computeBriefWindow(input: {
+  db: Kysely<DB>;
+  userId: string;
+  sourceKey: string;
+  now: Date;
+}): Promise<BriefWindow> {
   const end = input.now.toISOString();
   const row = await input.db
     .selectFrom("agent_outputs")
     .select(["generated_at", "raw_payload_json"])
     .where("agent_key", "=", "daily_brief")
     .where("user_id", "=", input.userId)
+    .where("source_key", "=", input.sourceKey)
     .where("status", "=", "completed")
     .where("generated_at", "is not", null)
     .where("generated_at", "<=", end)
