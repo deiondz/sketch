@@ -62,9 +62,12 @@ describe("Daily Brief durable-task hooks", () => {
     });
 
     const before = await countTasks(db);
-    // Daily Brief's todos section is entirely server-composed from existing tasks
-    // (see reconcileItems / composeTodos); the model no longer mints brand-new
-    // todos mid-generation, so a generation run must never create a new task row.
+    /**
+     * Daily Brief's todos section is entirely server-composed from existing
+     * tasks (see reconcileItems / composeTodos); the model no longer mints
+     * brand-new todos mid-generation, so a generation run must never create a
+     * new task row.
+     */
     const run = await runAndCapture(db, user.id, OUTPUT_DATE, [], { createTasks: true });
     const after = await countTasks(db);
 
@@ -73,19 +76,23 @@ describe("Daily Brief durable-task hooks", () => {
     expect(after).toBe(before);
   });
 
-  // A dedicated "recent Summarizer outputs / user-owned summary tasks reach Daily
-  // Brief context" test no longer applies: recentSummaries/summaryTasks were
-  // model-facing-only runtime context fields, and the model no longer explores
-  // them (todos are entirely server-composed via composeTodos). The date-window
-  // computation that fed those fields (dailyBriefSummarySince,
-  // loadRecentSummariesForBrief) still runs internally to feed followupReminder,
-  // and stays covered by the followupReminder-focused tests in daily-brief.test.ts.
-
-  // A dedicated "create-tasks toggle promotes a genuinely new Brief todo" test no
-  // longer applies: todos are entirely server-composed from existing tasks (see
-  // composeTodos), so onOutputSaved's promoteBriefTask create-path is unreachable
-  // for Daily Brief regardless of the createTasks toggle. The toggle's data
-  // plumbing into runtime context is covered above (tasksWithToggle.context.createTasks).
+  /**
+   * A dedicated "recent Summarizer outputs / user-owned summary tasks reach
+   * Daily Brief context" test no longer applies: recentSummaries/summaryTasks
+   * were model-facing-only runtime context fields, and the model no longer
+   * explores them (todos are entirely server-composed via composeTodos). The
+   * date-window computation that fed those fields (dailyBriefSummarySince,
+   * loadRecentSummariesForBrief) still runs internally to feed
+   * followupReminder, and stays covered by the followupReminder-focused
+   * tests in daily-brief.test.ts.
+   *
+   * A dedicated "create-tasks toggle promotes a genuinely new Brief todo"
+   * test no longer applies: todos are entirely server-composed from existing
+   * tasks (see composeTodos), so onOutputSaved's promoteBriefTask
+   * create-path is unreachable for Daily Brief regardless of the
+   * createTasks toggle. The toggle's data plumbing into runtime context is
+   * covered above (tasksWithToggle.context.createTasks).
+   */
 });
 
 describe("Agent output writer failures", () => {
@@ -137,10 +144,12 @@ describe("Agent output writer failures", () => {
     expect(output?.masthead_json).toContain("No new activity or open items found for this window.");
   });
 
+  /**
+   * A provider/network exception during runAgent must not skip the
+   * fallback: the skeleton was already built before the model ran, so a
+   * total run exception should not lose that work either.
+   */
   it("falls back to a completed skeleton output when the agent run itself throws", async () => {
-    // A provider/network exception during runAgent must not skip the fallback:
-    // the skeleton was already built before the model ran, so a total run
-    // exception should not lose that work either.
     const output = await runOutputWriterScenario(db, async () => {
       throw new Error("Simulated provider/network failure");
     });

@@ -109,8 +109,8 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
     expect(result.staleCounts.backlog).toBe(1);
   });
 
+  /** updated_at is fresh (bulk re-extraction stamp) but the real evidence is stale. */
   it("uses the latest task-evidence date over updated_at for signal age", () => {
-    // updated_at is fresh (bulk re-extraction stamp) but the real evidence is stale.
     const result = bucketTodoTasks({
       rows: [task({ id: "t", updatedAt: isoDaysAgo(0), latestEvidenceAt: isoDaysAgo(15) })],
       cap: 10,

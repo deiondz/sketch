@@ -57,10 +57,12 @@ describe("filterDirectlyAccessibleFileIds", () => {
     await db.destroy();
   });
 
+  /**
+   * This is the direct-visibility contract: entity-share propagation is not
+   * consulted here, only the file's own ACL. A file scoped to someone else's
+   * email must stay invisible to this reader.
+   */
   it("excludes a file whose ACL does not include the reader, even though the mention pipeline surfaced it", async () => {
-    // This is the direct-visibility contract: entity-share propagation is not
-    // consulted here, only the file's own ACL. A file scoped to someone else's
-    // email must stay invisible to this reader.
     await seedFile(db, { id: "file-restricted" });
     await db
       .insertInto("file_access")

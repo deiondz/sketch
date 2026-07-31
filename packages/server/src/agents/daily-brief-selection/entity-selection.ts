@@ -327,8 +327,10 @@ export function selectEntities(input: {
     admitted.push(candidate);
   }
 
-  // Cap is a ceiling, never a floor: overflow and unclaimed carries are
-  // suppressed rather than padded in to fill the section.
+  /**
+   * Cap is a ceiling, never a floor: overflow and unclaimed carries are
+   * suppressed rather than padded in to fill the section.
+   */
   const items = admitted.slice(0, input.cap);
   for (const overflow of admitted.slice(input.cap)) {
     suppressed.push({

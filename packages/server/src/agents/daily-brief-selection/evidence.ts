@@ -1,5 +1,6 @@
 import type { Kysely } from "kysely";
 import { sql } from "kysely";
+import { parseEmailAddrJson } from "../../connectors/email/envelope-metadata";
 import { whereLiveEntity } from "../../db/repositories/entities";
 import type { DB } from "../../db/schema";
 import { parseTimestampMs } from "../../timestamps";
@@ -304,6 +305,24 @@ function matchesEvidenceRules(file: { source: string; fileType: string | null },
 }
 
 /**
+ * `from_json` is always a JSON-serialized single `EmailAddr` (`{ email,
+ * name? }`, see envelope-metadata.ts), never a raw header string - parses it
+ * and returns the lowercased address, or null if it's missing or malformed.
+ * A substring match against the raw JSON here would match `ann@example.com`
+ * against a sender like `joann@example.com`, letting an inbound-only
+ * newsletter thread pass the two-way gate.
+ */
+function extractSenderEmail(fromJson: string | null): string | null {
+  if (!fromJson) return null;
+  try {
+    const email = parseEmailAddrJson(fromJson).email?.trim().toLowerCase();
+    return email || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Gmail files whose thread contains at least one message sent FROM a tenant
  * address. Inbound-only threads (newsletters, automated reports) fail this and
  * carry zero customer-evidence weight.
@@ -343,8 +362,8 @@ export async function loadTwoWayGmailFileIds(db: Kysely<DB>, gmailFileIds: strin
       .execute();
     for (const row of rows) {
       if (!row.thread_id || outboundThreads.has(row.thread_id)) continue;
-      const from = (row.from_json ?? "").toLowerCase();
-      if (tenantEmails.some((email) => from.includes(email))) outboundThreads.add(row.thread_id);
+      const senderEmail = extractSenderEmail(row.from_json);
+      if (senderEmail && tenantEmails.includes(senderEmail)) outboundThreads.add(row.thread_id);
     }
   }
   for (const [fileId, threadId] of fileThreads) {

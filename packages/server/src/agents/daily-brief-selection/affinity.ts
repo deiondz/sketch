@@ -121,11 +121,13 @@ export async function loadReaderAffinity(input: {
     for (const row of shareRows) mark(row.indexed_file_id, "file_acl");
   }
 
+  /**
+   * Live task definition mirrors loadCorroboratedPriorEntityIds: a
+   * done/dropped task must not keep marking the entity personally touched
+   * forever, which would promote org-tier activity with AFFINITY_MULTIPLIER.
+   */
   const taskLinkedEntityIds = new Set<string>();
   if (input.entityIds.length > 0) {
-    // Live task definition mirrors loadCorroboratedPriorEntityIds: a
-    // done/dropped task must not keep marking the entity personally touched
-    // forever, which would promote org-tier activity with AFFINITY_MULTIPLIER.
     const rows = await inChunks(input.entityIds, (chunk) =>
       input.db
         .selectFrom("tasks")

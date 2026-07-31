@@ -213,7 +213,7 @@ describe("daily-brief-selection loaders on Postgres", () => {
         thread_id: "thread-pg",
         subject: "hello",
         sent_at: NOW,
-        from_json: JSON.stringify([{ email: "customer@acme.com" }]),
+        from_json: JSON.stringify({ email: "customer@acme.com" }),
         to_json: "[]",
         cc_json: "[]",
         owner_email: null,
@@ -225,6 +225,13 @@ describe("daily-brief-selection loaders on Postgres", () => {
     expect(twoWay.has("file-inbound")).toBe(false);
   });
 
+  /**
+   * Structural tasks always carry evidence in production; seeds one dated
+   * before WINDOW_START (not `updatedAt`) so the visible-evidence gate is
+   * satisfied without also flipping the task into the "moved" bucket ahead
+   * of the bucket assignment under test. contentUserEmails: undefined in
+   * these tests is admin bypass, so no file_access grant is needed.
+   */
   async function seedTask(
     db: Kysely<DB>,
     params: { id: string; updatedAt: string; dueAt?: string | null },
@@ -258,11 +265,6 @@ describe("daily-brief-selection loaders on Postgres", () => {
         created_at: WINDOW_START,
       })
       .execute();
-    // Structural tasks always carry evidence in production; seed one dated
-    // before WINDOW_START (not `updatedAt`) so the visible-evidence gate is
-    // satisfied without also flipping the task into the "moved" bucket ahead
-    // of the bucket assignment under test. contentUserEmails: undefined in
-    // these tests is admin bypass, so no file_access grant is needed.
     const fileId = `${params.id}-evidence-file`;
     await seedFile(db, { id: fileId, source: "linear", sourceUpdatedAt: "2026-07-27T18:00:00.000Z" });
     await db.insertInto("task_evidence").values({ task_id: params.id, kind: "file", ref_id: fileId }).execute();
@@ -305,12 +307,17 @@ describe("daily-brief-selection loaders on Postgres", () => {
     expect(composed.items[0].reason).toBe("moved");
   });
 
+  /**
+   * updated_at falls inside the window (simulating a bulk re-extraction
+   * sweep), but there is no task_activity_events row and no in-window task
+   * evidence, so this must NOT be classified as "moved" - it falls through
+   * to the plain backlog bucket instead. The fix under test is the bucket
+   * assignment, not whether updated_at is later used as a recency fallback
+   * for bucketing.
+   */
   it("does NOT mark a task 'moved' from updated_at alone (bulk re-extraction stamp, not real movement)", async () => {
     await seedBaseline(db);
     await seedEntity(db, { id: "person-pg", name: "Reader Person", sourceType: "person" });
-    // updated_at falls inside the window (simulating a bulk re-extraction sweep),
-    // but there is no task_activity_events row and no in-window task evidence —
-    // this must NOT be classified as "moved".
     await seedTask(db, { id: "task-pg", updatedAt: "2026-07-28T18:00:00.000Z" });
 
     const composed = await composeTodos({
@@ -324,9 +331,6 @@ describe("daily-brief-selection loaders on Postgres", () => {
       contentUserEmails: undefined,
     });
 
-    // Falls through to the plain backlog bucket rather than being classified
-    // as "moved" — the fix under test is the bucket assignment, not whether
-    // updated_at is later used as a recency fallback for bucketing.
     expect(composed.items).toHaveLength(1);
     expect(composed.items[0].reason).toBe("backlog");
   });

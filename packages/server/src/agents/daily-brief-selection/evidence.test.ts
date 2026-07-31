@@ -32,9 +32,14 @@ async function seedFile(db: Kysely<DB>, id: string): Promise<void> {
     .execute();
 }
 
+/**
+ * from_json mirrors what persistEnvelopeMetadata actually writes: a single
+ * JSON-serialized `EmailAddr` object (`{ email, name? }`), never an array
+ * and never a raw "Name <addr>" header string.
+ */
 async function seedEnvelope(
   db: Kysely<DB>,
-  params: { fileId: string; threadId: string; fromEmail: string },
+  params: { fileId: string; threadId: string; fromEmail: string; fromName?: string },
 ): Promise<void> {
   await db
     .insertInto("email_message_envelopes")
@@ -46,7 +51,7 @@ async function seedEnvelope(
       thread_id: params.threadId,
       subject: "hello",
       sent_at: NOW,
-      from_json: JSON.stringify([{ email: params.fromEmail }]),
+      from_json: JSON.stringify({ email: params.fromEmail, ...(params.fromName ? { name: params.fromName } : {}) }),
       to_json: "[]",
       cc_json: "[]",
       owner_email: null,
@@ -110,6 +115,42 @@ describe("loadTwoWayGmailFileIds", () => {
     const twoWay = await loadTwoWayGmailFileIds(db, ["file-newsletter"]);
 
     expect(twoWay.has("file-newsletter")).toBe(false);
+  });
+
+  /**
+   * A substring match against the raw from_json would match "ann@example.com"
+   * against sender "joann@example.com" - exactly the false positive that lets
+   * an inbound-only newsletter thread pass the two-way gate.
+   */
+  it("does not treat a sender whose address merely contains a tenant address as outbound", async () => {
+    await db
+      .insertInto("users")
+      .values({ id: "tenant-1", name: "Ann", email: "ann@example.com", type: "human", auth_role: "member" })
+      .execute();
+    await seedFile(db, "file-lookalike");
+    await seedEnvelope(db, { fileId: "file-lookalike", threadId: "thread-3", fromEmail: "joann@example.com" });
+
+    const twoWay = await loadTwoWayGmailFileIds(db, ["file-lookalike"]);
+
+    expect(twoWay.has("file-lookalike")).toBe(false);
+  });
+
+  it("admits a real sender at the tenant address, including a display name", async () => {
+    await db
+      .insertInto("users")
+      .values({ id: "tenant-1", name: "Ann", email: "ann@example.com", type: "human", auth_role: "member" })
+      .execute();
+    await seedFile(db, "file-real-sender");
+    await seedEnvelope(db, {
+      fileId: "file-real-sender",
+      threadId: "thread-4",
+      fromEmail: "ann@example.com",
+      fromName: "Ann",
+    });
+
+    const twoWay = await loadTwoWayGmailFileIds(db, ["file-real-sender"]);
+
+    expect(twoWay.has("file-real-sender")).toBe(true);
   });
 });
 

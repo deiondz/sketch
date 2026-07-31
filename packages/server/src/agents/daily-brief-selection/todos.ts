@@ -338,9 +338,11 @@ export async function composeTodos(input: {
   const { rows, evidenceByTask } = await loadTodoTaskRows(input);
   const { selected, staleCounts } = bucketTodoTasks({ rows, cap: input.cap, windowEnd: input.windowEnd });
 
-  // evidenceByTask already carries every visible evidence file for the whole
-  // pool, ordered by recency - reuse it for display instead of re-querying,
-  // just cap it to the top 3 per selected task.
+  /**
+   * evidenceByTask already carries every visible evidence file for the whole
+   * pool, ordered by recency - reuse it for display instead of re-querying,
+   * just cap it to the top 3 per selected task.
+   */
   const fileMeta = await loadFileMeta(
     input.db,
     selected.flatMap(({ row }) => (evidenceByTask.get(row.id) ?? []).slice(0, 3).map((entry) => entry.fileId)),

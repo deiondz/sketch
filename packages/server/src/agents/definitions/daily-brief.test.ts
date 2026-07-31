@@ -145,7 +145,7 @@ describe("dailyBriefDefinition.buildInstructions", () => {
     expect(instructions).toContain("Never add, drop, merge, or reorder items");
     expect(instructions).toContain("untracked_followups and looks_resolved are entirely server-resolved");
 
-    // Formatting-only run: no knowledge-graph exploration tools are available.
+    /** Formatting-only run: no knowledge-graph exploration tools are available. */
     expect(instructions).not.toContain("GetEntityContext");
     expect(instructions).not.toContain("dailyBriefCandidateContext");
     expect(instructions).not.toContain("taskAttention");
@@ -173,13 +173,25 @@ describe("dailyBriefDefinition.buildFallbackOutput", () => {
   });
 
   it("does not claim an empty window when the skeleton is empty but a meeting is scheduled", () => {
-    const fallback = dailyBriefDefinition.buildFallbackOutput?.({ todaysMeetings: [meeting()] });
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["meetings"],
+      todaysMeetings: [meeting()],
+    });
     expect(fallback?.masthead.summary).not.toContain("No new activity or open items found for this window.");
     expect(fallback?.masthead.summary).toContain("1 item");
   });
 
+  it("does not count a meeting when the meetings section is disabled", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["todos"],
+      todaysMeetings: [meeting()],
+    });
+    expect(fallback?.masthead.summary).toBe("No new activity or open items found for this window.");
+  });
+
   it("counts followupReminder pending/looksResolved/untracked items in the fallback total", () => {
     const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["todos", "looks_resolved", "untracked_followups"],
       followupReminder: {
         status: "ok",
         mode: "hybrid",
@@ -193,6 +205,7 @@ describe("dailyBriefDefinition.buildFallbackOutput", () => {
 
   it("falls back to the error-path count when the followup reminder read failed", () => {
     const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["untracked_followups"],
       followupReminder: {
         status: "error",
         code: "read_failed",
@@ -210,6 +223,32 @@ describe("dailyBriefDefinition.buildFallbackOutput", () => {
       },
     });
     expect(fallback?.masthead.summary).toContain("1 item");
+  });
+
+  it("excludes disabled sections from the total, even when the skeleton has items for them", () => {
+    const skeletonWithTodos = {
+      windowStart: "",
+      windowEnd: "",
+      customerUpdates: [],
+      activeProjects: [],
+      todos: [
+        {
+          sectionKey: "todos",
+          title: "Ship the release",
+          summary: "Summary",
+          priority: "medium" as const,
+          label: "todo",
+          knowledgeRefs: { entityIds: [], fileIds: [] },
+          sortOrder: 0,
+        },
+      ],
+    };
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      // todos deliberately excluded from the route's enabled sections.
+      sections: ["customer_updates", "active_projects"],
+      briefSkeleton: skeletonWithTodos,
+    });
+    expect(fallback?.masthead.summary).toBe("No new activity or open items found for this window.");
   });
 });
 
@@ -894,6 +933,15 @@ describe("buildDailyBriefSkeleton", () => {
     await db.destroy();
   });
 
+  /**
+   * Structural tasks are minted from a connector file in production and
+   * always carry evidence; seeds one visible to "agent@example.com" (the
+   * reader in this describe block) so these fixtures pass the pool's
+   * visible-evidence gate the same way a real structural task would. Dated
+   * just before WINDOW_START (not `updatedAt`, which callers set inside the
+   * window) so it grants visibility without also flipping the task into the
+   * "moved" bucket ahead of its intended bucket (overdue, backlog, etc).
+   */
   async function seedAssignedTask(id: string, updatedAt: string, dueAt: string | null = null): Promise<void> {
     await db
       .insertInto("tasks")
@@ -924,13 +972,6 @@ describe("buildDailyBriefSkeleton", () => {
         created_at: WINDOW_START,
       })
       .execute();
-    // Structural tasks are minted from a connector file in production and
-    // always carry evidence; seed one visible to "agent@example.com" (the
-    // reader in this describe block) so these fixtures pass the pool's
-    // visible-evidence gate the same way a real structural task would. Dated
-    // just before WINDOW_START (not `updatedAt`, which callers set inside the
-    // window) so it grants visibility without also flipping the task into the
-    // "moved" bucket ahead of its intended bucket (overdue, backlog, etc).
     const fileId = `${id}-evidence-file`;
     await db
       .insertInto("indexed_files")
@@ -974,8 +1015,8 @@ describe("buildDailyBriefSkeleton", () => {
     expect(first.todos.length).toBeGreaterThan(0);
   });
 
+  /** dueAt is 15 days before NOW_FOR_SKELETON, well past the 14-day overdue threshold. */
   it("appends composeTodos' stale-digest notes as a trailing todos item", async () => {
-    // 15 days before NOW_FOR_SKELETON, well past the 14-day overdue threshold.
     await seedAssignedTask("task-overdue", "2026-06-24T18:00:00.000Z", "2026-06-10T00:00:00.000Z");
 
     const skeleton = await buildDailyBriefSkeleton({
@@ -1107,10 +1148,12 @@ describe("buildDailyBriefSkeleton", () => {
       .execute();
   }
 
+  /**
+   * Old evidence, before the window: a gmail file that never passes the
+   * two-way check, so only carriedEntityIds keeps ent-acme in the pool.
+   */
   it("carries an entity with no new activity as carried_no_change, aging it by one day", async () => {
     await seedCompanyEntity("ent-acme", "Acme Co");
-    // Old evidence, before the window: a gmail file that never passes the
-    // two-way check, so only carriedEntityIds keeps ent-acme in the pool.
     await seedIndexedFile("file-old", "gmail", "2026-06-20T08:00:00.000Z");
     await seedEntityMention("m-old", "ent-acme", "file-old", "2026-06-20T08:00:00.000Z");
     await grantFileAccess("file-old", "agent@example.com");
@@ -1143,10 +1186,10 @@ describe("buildDailyBriefSkeleton", () => {
     await seedIndexedFile("file-old", "gmail", "2026-06-20T08:00:00.000Z");
     await seedEntityMention("m-old", "ent-acme", "file-old", "2026-06-20T08:00:00.000Z");
     await grantFileAccess("file-old", "agent@example.com");
+    /** Already carried once in the previous run: this run must expire it. */
     await seedPreviousBriefOutput({
       id: "prev-output-1",
       generatedAt: WINDOW_START,
-      // Already carried once in the previous run: this run must expire it.
       items: [{ sectionKey: "customer_updates", label: "warm", identityId: "ent-acme", carryAgeDays: 1 }],
     });
 
@@ -1165,9 +1208,9 @@ describe("buildDailyBriefSkeleton", () => {
     expect(skeleton.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-acme")).toBe(false);
   });
 
+  /** In-window fireflies evidence: real new activity, no two-way gate needed. */
   it("resets carryAgeDays to 0 when a carried entity gets new in-window activity", async () => {
     await seedCompanyEntity("ent-acme", "Acme Co");
-    // In-window fireflies evidence: real new activity, no two-way gate needed.
     await seedIndexedFile("file-new", "fireflies", "2026-06-24T20:00:00.000Z");
     await seedEntityMention("m-new", "ent-acme", "file-new", "2026-06-24T20:00:00.000Z");
     await grantFileAccess("file-new", "agent@example.com");
@@ -1235,9 +1278,12 @@ describe("buildDailyBriefSkeleton", () => {
     await db.insertInto("task_evidence").values({ task_id: taskId, kind: "file", ref_id: fileId }).execute();
   }
 
+  /**
+   * Evidence dated before WINDOW_START so it doesn't also land the task in
+   * the "moved" bucket - the point under test is pool inclusion, not
+   * bucketing.
+   */
   it("excludes a structural todo whose only evidence is invisible to the reader, but includes it for admin bypass", async () => {
-    // Dated before WINDOW_START so it doesn't also land the task in the
-    // "moved" bucket - the point under test is pool inclusion, not bucketing.
     await seedStructuralTask({
       id: "task-invisible",
       title: "Fix the invisible bug",
@@ -1304,11 +1350,15 @@ describe("buildDailyBriefSkeleton", () => {
     expect(item?.knowledgeRefs.fileIds).toEqual(["file-visible-evidence"]);
   });
 
+  /**
+   * Evidence dated before WINDOW_START on all three: satisfies the
+   * visible-evidence pool gate without landing any of them in the "moved"
+   * bucket, which would change which bucket each falls into. task-overdue's
+   * dueAt is 15 days before NOW_FOR_SKELETON, well past the 14-day overdue
+   * threshold, generating the stale-digest note.
+   */
   it("trims a cap-full section to make room for its trailing note, keeping the total at cap", async () => {
     const CAP = 2;
-    // Evidence dated before WINDOW_START on all three: satisfies the
-    // visible-evidence pool gate without landing any of them in the "moved"
-    // bucket, which would change which bucket each falls into.
     await seedStructuralTask({ id: "task-a", title: "Ship feature A", updatedAt: "2026-06-24T18:00:00.000Z" });
     await seedIndexedFile("task-a-evidence-file", "linear", "2026-06-23T18:00:00.000Z");
     await grantFileAccess("task-a-evidence-file", "agent@example.com");
@@ -1319,7 +1369,6 @@ describe("buildDailyBriefSkeleton", () => {
     await grantFileAccess("task-b-evidence-file", "agent@example.com");
     await seedTaskEvidence("task-b", "task-b-evidence-file");
 
-    // 15 days before NOW_FOR_SKELETON, well past the 14-day overdue threshold - generates the stale-digest note.
     await seedStructuralTask({
       id: "task-overdue",
       title: "Ship feature overdue",
@@ -1394,16 +1443,21 @@ describe("buildDailyBriefSkeleton", () => {
     expect(skeletonB.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-route-a")).toBe(false);
   });
 
+  /**
+   * file-new is unrestricted (no access_scope_id, no file_access rows) so
+   * it's visible to the reader by default, isolating the affinity signal
+   * below from content-visibility grants. The affinity signal itself comes
+   * from the reader's alias email, discovered from their person entity's
+   * metadata - not one of their login emails, and the only affinity signal
+   * for this entity. requirePersonalTier drops any entity that isn't
+   * personally touched and has no prior relationship, so the entity's
+   * inclusion below proves the alias email counted as a touch, not just the
+   * "You are on this" summary line.
+   */
   it("treats reader activity under a person-entity alias email as personally touched, not gated out of the section", async () => {
     await seedCompanyEntity("ent-acme", "Acme Co");
-    // Unrestricted (no access_scope_id, no file_access rows) so it's visible
-    // to the reader by default - isolates the affinity signal below from
-    // content-visibility grants.
     await seedIndexedFile("file-new", "fireflies", "2026-06-24T20:00:00.000Z");
     await seedEntityMention("m-new", "ent-acme", "file-new", "2026-06-24T20:00:00.000Z");
-    // The reader's alias email, discovered from their person entity's
-    // metadata - not one of their login emails, and the only affinity signal
-    // for this entity.
     await db
       .updateTable("entities")
       .set({ metadata: JSON.stringify({ email: "reader-alias@example.com" }) })
@@ -1435,9 +1489,6 @@ describe("buildDailyBriefSkeleton", () => {
       orgName: null,
     });
 
-    // requirePersonalTier drops any entity that isn't personally touched and
-    // has no prior relationship - inclusion here proves the alias email
-    // counted as a touch, not just the "You are on this" summary line.
     const item = skeleton.customerUpdates.find((entry) => entry.structuredPayload?.identityId === "ent-acme");
     expect(item).toBeDefined();
     expect(item?.summary).toContain("You are on this");
@@ -1475,15 +1526,18 @@ describe("buildDailyBriefSkeleton", () => {
       })
       .execute();
 
+    /**
+     * personEntityIds is empty on purpose: a new user, or a failed
+     * person-entity lookup, must still resolve their own brief-created
+     * todos via created_by_user_id alone - the bug this test guards against
+     * dropped the whole pool query whenever both assigneeEntityIds and
+     * nameAliases were empty.
+     */
     const skeleton = await buildDailyBriefSkeleton({
       db,
       userId: "user-1",
       sourceKey: "",
       userEmails: ["agent@example.com"],
-      // Empty on purpose: a new user, or a failed person-entity lookup, must
-      // still resolve their own brief-created todos via created_by_user_id
-      // alone - the bug this test guards against dropped the whole pool
-      // query whenever both assigneeEntityIds and nameAliases were empty.
       personEntityIds: [],
       contentUserEmails: ["agent@example.com"],
       now: NOW_FOR_SKELETON,
@@ -1494,20 +1548,22 @@ describe("buildDailyBriefSkeleton", () => {
     expect(skeleton.todos.some((item) => item.structuredPayload?.identityId === "task-creator-owned")).toBe(true);
   });
 
+  /**
+   * file-visible-old is stale (20 days before windowEnd): on its own this
+   * task would collapse into the stale-backlog digest, not appear as an
+   * item. file-hidden-new is fresh, in-window evidence the reader cannot
+   * see, and must not leak into "moved" or recency - which would wrongly
+   * make the task look freshly touched instead of stale.
+   */
   it("does not mark a todo moved, or refresh its recency, from in-window evidence the reader cannot see", async () => {
     await seedStructuralTask({
       id: "task-hidden-movement",
       title: "Renew the vendor contract",
       updatedAt: "2026-06-05T00:00:00.000Z",
     });
-    // Stale visible evidence (20 days before windowEnd): on its own this task
-    // would collapse into the stale-backlog digest, not appear as an item.
     await seedIndexedFile("file-visible-old", "gmail", "2026-06-05T00:00:00.000Z");
     await grantFileAccess("file-visible-old", "agent@example.com");
     await seedTaskEvidence("task-hidden-movement", "file-visible-old");
-    // Fresh in-window evidence the reader cannot see: must not leak into
-    // "moved" or recency, which would wrongly make the task look freshly
-    // touched instead of stale.
     await seedIndexedFile("file-hidden-new", "gmail", "2026-06-24T20:00:00.000Z");
     await grantFileAccess("file-hidden-new", "someone-else@example.com");
     await seedTaskEvidence("task-hidden-movement", "file-hidden-new");
@@ -1555,6 +1611,11 @@ describe("buildDailyBriefSkeleton", () => {
     expect(item?.structuredPayload?.reason).toBe("moved");
   });
 
+  /**
+   * requirePersonalTier drops any entity that isn't personally touched and
+   * has no prior relationship - a done task must not keep the entity
+   * personal-tier-eligible forever.
+   */
   it("does not treat a done task's parent entity as personally touched (task-link affinity requires a live task)", async () => {
     await seedCompanyEntity("ent-acme", "Acme Co");
     await seedIndexedFile("file-new", "fireflies", "2026-06-24T20:00:00.000Z");
@@ -1601,9 +1662,6 @@ describe("buildDailyBriefSkeleton", () => {
       orgName: null,
     });
 
-    // requirePersonalTier drops any entity that isn't personally touched and
-    // has no prior relationship - a done task must not keep the entity
-    // personal-tier-eligible forever.
     expect(skeleton.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-acme")).toBe(false);
   });
 });
@@ -1641,8 +1699,11 @@ describe("carry state round-trip through the skeleton and reconciler", () => {
       0,
     );
 
-    // Simulate persistence: the skeleton is stored as JSON in runtimeContext and
-    // read back the same way parseBriefSkeleton reads agent_outputs.raw_payload_json.
+    /**
+     * Simulates persistence: the skeleton is stored as JSON in
+     * runtimeContext and read back the same way parseBriefSkeleton reads
+     * agent_outputs.raw_payload_json.
+     */
     const persisted = JSON.parse(
       JSON.stringify({
         windowStart: "",

@@ -428,7 +428,18 @@ async function resolveSelfCompanyEntityIds(db: Kysely<DB>, orgName: string | nul
   return out;
 }
 
-/** Converts a selection-engine BriefItem into the generic output-item shape the writer persists. */
+/**
+ * Converts a selection-engine BriefItem into the generic output-item shape
+ * the writer persists.
+ *
+ * structuredPayload.carryAgeDays is persisted so the next run's
+ * buildDailyBriefSkeleton can rebuild this section's CarriedEntities from
+ * the previous completed output's items. structuredPayload.serverOwnedFollowup
+ * is set for task items only: composeTodos only ever selects existing tasks,
+ * never mints one, and a self-created todo may legitimately carry no
+ * evidence/parent entity, so serverOwnedFollowup exempts it from
+ * requiresKnowledgeRefs.
+ */
 export function briefItemToOutputItem(item: BriefItem, index: number): AgentOutputItemInput {
   return {
     sectionKey: item.sectionKey,
@@ -444,12 +455,7 @@ export function briefItemToOutputItem(item: BriefItem, index: number): AgentOutp
       identityKind: item.identityKind,
       identityId: item.identityId,
       reason: item.reason,
-      // Persisted so the next run's buildDailyBriefSkeleton can rebuild this
-      // section's CarriedEntities from the previous completed output's items.
       carryAgeDays: item.carryAgeDays,
-      // Server-owned: composeTodos only ever selects existing tasks, never mints
-      // one, and a self-created todo may legitimately carry no evidence/parent
-      // entity. serverOwnedFollowup exempts it from requiresKnowledgeRefs.
       serverOwnedFollowup: item.identityKind === "task" ? true : undefined,
       ...(item.identityKind === "task" ? { taskId: item.identityId } : { entityId: item.identityId }),
     },
@@ -635,12 +641,15 @@ export async function buildDailyBriefSkeleton(input: {
   const candidateFileIds = [...restrictedCompanies, ...restrictedProjects].flatMap((activity) =>
     activity.evidenceFiles.map((file) => file.fileId),
   );
+  /**
+   * userEmails is the reader's full alias set (login + any discovered from
+   * their person entity), not just login emails - identity is a set, and
+   * file_access/ACL rows may only carry an alias the reader is not logged in
+   * with.
+   */
   const affinity = await loadReaderAffinity({
     db,
     userId: input.userId,
-    // Alias emails (login + any discovered from the reader's person entity),
-    // not just login emails - identity is a set, and file_access/ACL rows may
-    // only carry an alias the reader is not logged in with.
     userEmails: readerSignals.aliasEmails,
     personEntityIds: input.personEntityIds,
     fileIds: candidateFileIds,
@@ -1989,17 +1998,22 @@ async function appendBriefTaskActivity(
 }
 
 /**
- * Item count for the fallback masthead line. Must match what
- * reconcileFollowupReminderItems actually renders for this view: pending +
- * looksResolved + untracked when the reminder read succeeded, or just the
- * error-path fallback list when it didn't - otherwise the fallback masthead
- * can claim "no activity" above a brief that still shows meetings or
- * follow-up items.
+ * Per-destination-section item counts for the fallback masthead line. Must
+ * match where reconcileFollowupReminderItems actually renders each list:
+ * pending merges into the todos section, looksResolved has its own section,
+ * and untracked (or the error-path fallback list, which reconciles into the
+ * same bucket) has its own section - each must be gated on that section
+ * being enabled, or the masthead total can count items a disabled section
+ * never shows.
  */
-function countFollowupReminderItems(view: FollowupReminderView): number {
+function countFollowupReminderItems(view: FollowupReminderView): {
+  pending: number;
+  looksResolved: number;
+  untracked: number;
+} {
   return view.status === "ok"
-    ? view.pending.length + view.looksResolved.length + view.untracked.length
-    : view.fallback.length;
+    ? { pending: view.pending.length, looksResolved: view.looksResolved.length, untracked: view.untracked.length }
+    : { pending: 0, looksResolved: 0, untracked: view.fallback.length };
 }
 
 export const dailyBriefDefinition: AgentDefinition = {
@@ -2101,17 +2115,25 @@ export const dailyBriefDefinition: AgentDefinition = {
   augmentRuntimeContext,
   onOutputSaved,
   buildFallbackOutput: (runtimeContext) => {
+    const sections = Array.isArray(runtimeContext.sections) ? (runtimeContext.sections as string[]) : [];
+    const enabled = (key: string) => sections.includes(key);
+
     const skeleton = parseBriefSkeleton(runtimeContext.briefSkeleton);
-    const meetingsCount = parseTodaysMeetings(runtimeContext.todaysMeetings).length;
+    const meetingsCount = enabled(DAILY_BRIEF_MEETINGS_SECTION_KEY)
+      ? parseTodaysMeetings(runtimeContext.todaysMeetings).length
+      : 0;
     const reminder = runtimeContext.followupReminder;
-    const reminderCount =
-      reminder && typeof reminder === "object" ? countFollowupReminderItems(reminder as FollowupReminderView) : 0;
+    const reminderCounts =
+      reminder && typeof reminder === "object"
+        ? countFollowupReminderItems(reminder as FollowupReminderView)
+        : { pending: 0, looksResolved: 0, untracked: 0 };
     const total =
-      skeleton.customerUpdates.length +
-      skeleton.activeProjects.length +
-      skeleton.todos.length +
-      meetingsCount +
-      reminderCount;
+      (enabled("customer_updates") ? skeleton.customerUpdates.length : 0) +
+      (enabled("active_projects") ? skeleton.activeProjects.length : 0) +
+      (enabled("todos") ? skeleton.todos.length + reminderCounts.pending : 0) +
+      (enabled("looks_resolved") ? reminderCounts.looksResolved : 0) +
+      (enabled("untracked_followups") ? reminderCounts.untracked : 0) +
+      meetingsCount;
     return {
       masthead: {
         title: "Today's Brief",

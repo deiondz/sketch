@@ -228,12 +228,14 @@ describe("AgentRunService", () => {
     expect(items).toEqual([{ id: "existing-item", title: "Existing item" }]);
   });
 
-  // Provider-URL sourceUrl safety (never trust an agent-supplied sourceUrl; derive it
-  // only from the referenced file's own provider_url) is exercised directly against
-  // dailyBriefDefinition's enrichItems in daily-brief.test.ts. Every visible Daily
-  // Brief section is now server-owned (see reconcileItems), so a hand-crafted
-  // model-authored item can no longer reach enrichItems through this full-service path.
-
+  /**
+   * Provider-URL sourceUrl safety (never trust an agent-supplied sourceUrl;
+   * derive it only from the referenced file's own provider_url) is exercised
+   * directly against dailyBriefDefinition's enrichItems in
+   * daily-brief.test.ts. Every visible Daily Brief section is now
+   * server-owned (see reconcileItems), so a hand-crafted model-authored item
+   * can no longer reach enrichItems through this full-service path.
+   */
   it("passes the server-built brief skeleton into the agent runtime message", async () => {
     const tasks: Array<() => Promise<void>> = [];
     const users = createUserRepository(db);
@@ -366,9 +368,11 @@ describe("AgentRunService", () => {
       .executeTakeFirstOrThrow();
     expect(persisted.raw_payload_json).toContain(firstGenerationStartedAt as string);
 
-    // Advance the clock so the second run's window end is strictly after the
-    // first run's watermark (a same-instant anchor is treated as unusable and
-    // falls back to a 24h window, per resolveBriefWindow).
+    /**
+     * Advance the clock so the second run's window end is strictly after the
+     * first run's watermark (a same-instant anchor is treated as unusable
+     * and falls back to a 24h window, per resolveBriefWindow).
+     */
     vi.setSystemTime(new Date(NOW.getTime() + 60 * 60 * 1000));
 
     const [secondRow] = await service.requestGenerationForUser({

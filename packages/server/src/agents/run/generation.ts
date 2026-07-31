@@ -254,10 +254,11 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
         runAgentError = err;
         this.deps.logger.error({ err, agentKey, outputId, userId }, "Agent: generation failed");
       }
-      // Only fall back when nothing was ever actually persisted for this run (a
-      // rejection recorded after persistence must not be papered over), whether
-      // the model never wrote or the run itself threw (e.g. provider failure) -
-      // the skeleton was already built before the model ran either way.
+      /**
+       * Falls back only when nothing was ever persisted (a post-persistence
+       * rejection must not be papered over) - whether the model never wrote
+       * or the run itself threw, the skeleton was already built either way.
+       */
       if (!saved && !lastWriteErrorAfterPersistence && def.buildFallbackOutput) {
         const fallback = def.buildFallbackOutput(runtimeContext);
         if (fallback) {
