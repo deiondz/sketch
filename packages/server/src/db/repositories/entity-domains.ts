@@ -632,10 +632,15 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
      * used when a chat slice's attendee identities are corrected and the
      * file's evidence must be rebuilt. A row whose evidence came only from
      * this file is deleted outright — re-materialization of the corrected
-     * attendees re-creates it with current identities. A row with evidence
-     * from other files keeps its observed-person list: the flattened
-     * (people[], files[]) schema cannot attribute a person to a specific
-     * file, so cross-file rows shed only the file reference. Runs on the
+     * attendees re-creates it with current identities. For cross-file rows
+     * the flattened (people[], files[]) schema stores no person-to-file
+     * pairing, so attribution is recovered from entity_mentions (every
+     * observation path mints the person's mention on the observing file):
+     * a person still mentioned on a remaining evidence file is kept, one
+     * whose only mention was the withdrawn file is dropped so promotion
+     * cannot later revive their works_at edge off an unrelated file. The
+     * caller deletes this file's mentions before invoking this, which is
+     * what makes the withdrawn identities invisible here. Runs on the
      * caller's connection so it can participate in an enclosing transaction.
      */
     async removeDomainObservationEvidenceFile(indexedFileId: string): Promise<void> {
@@ -653,11 +658,30 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
           await db.deleteFrom("entity_candidates").where("id", "=", row.id).execute();
           continue;
         }
+        const people = parseJsonArray(row.observed_person_entity_ids);
+        let retainedPeople = people;
+        if (people.length > 0) {
+          const mentioned = await db
+            .selectFrom("entity_mentions")
+            .select("entity_id")
+            .distinct()
+            .where("entity_id", "in", people)
+            .where("indexed_file_id", "in", files)
+            .execute();
+          const mentionedIds = new Set(mentioned.map((m) => m.entity_id));
+          retainedPeople = people.filter((id) => mentionedIds.has(id));
+        }
+        if (retainedPeople.length === 0) {
+          await db.deleteFrom("entity_candidates").where("id", "=", row.id).execute();
+          continue;
+        }
         await db
           .updateTable("entity_candidates")
           .set({
+            observed_person_entity_ids: JSON.stringify(retainedPeople),
             evidence_file_ids: JSON.stringify(files),
             seen_file_ids: JSON.stringify(seenFiles),
+            seen_count: retainedPeople.length,
             updated_at: now,
           })
           .where("id", "=", row.id)

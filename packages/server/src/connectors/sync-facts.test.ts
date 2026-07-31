@@ -353,6 +353,43 @@ describe("emitFactsForSyncedItem", () => {
       observedPersonEntityId: oldEntity.id,
       evidenceFileId: "file-2",
     });
+    await db
+      .insertInto("entity_mentions")
+      .values({
+        id: "mention-old-file-2",
+        entity_id: oldEntity.id,
+        indexed_file_id: "file-2",
+        confidence: "EXTRACTED",
+        source: "fireflies_attendee",
+        relation: "attended",
+        mentioned_at: new Date().toISOString(),
+      })
+      .execute();
+    const chatOnlyEntity = await entityRepo.upsertPersonEntity({
+      name: "Chat Only",
+      email: "chatonly@shared.com",
+      subtype: "external",
+      source: "slack",
+      sourceId: "chat-only",
+    });
+    await db
+      .insertInto("entity_mentions")
+      .values({
+        id: "mention-chat-only",
+        entity_id: chatOnlyEntity.id,
+        indexed_file_id: "file-1",
+        confidence: "EXTRACTED",
+        source: "slack_attendee",
+        relation: "attended",
+        mentioned_at: new Date().toISOString(),
+      })
+      .execute();
+    await domainsRepo.upsertDomainObservation({
+      domain: "shared.com",
+      proposedCompanyName: "Shared",
+      observedPersonEntityId: chatOnlyEntity.id,
+      evidenceFileId: "file-1",
+    });
 
     await emit([{ name: "New Identity", email: "new@example.com" }]);
 
@@ -381,12 +418,12 @@ describe("emitFactsForSyncedItem", () => {
     expect(relationships.map((row) => row.id)).toEqual([sharedRelationshipId]);
     const observations = await db
       .selectFrom("entity_candidates")
-      .select(["domain", "evidence_file_ids"])
+      .select(["domain", "evidence_file_ids", "observed_person_entity_ids", "seen_count"])
       .where("type", "=", "domain_observation")
       .execute();
-    expect(observations.map((row) => [row.domain, row.evidence_file_ids])).toEqual([
-      ["shared.com", JSON.stringify(["file-2"])],
-    ]);
+    expect(
+      observations.map((row) => [row.domain, row.evidence_file_ids, row.observed_person_entity_ids, row.seen_count]),
+    ).toEqual([["shared.com", JSON.stringify(["file-2"]), JSON.stringify([oldEntity.id]), 1]]);
   });
 
   it("leaves attendee facts of snapshot connectors alone when identities shift", async () => {

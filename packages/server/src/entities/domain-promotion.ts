@@ -98,6 +98,33 @@ export async function finalizeDomainPromotion(
     isPrimary: true,
   });
 
+  /**
+   * Evidence is attributed per person, not as a people-times-files Cartesian
+   * product: the candidate row stores flattened people[]/files[] arrays with
+   * no pairing, and blanket evidence lets an unrelated file prop up a
+   * person's works_at edge after their own file is withdrawn (chat attendee
+   * identity corrections). Every observation path mints the person's mention
+   * on the observing file before promotion runs, so entity_mentions is the
+   * per-person attribution source. A person with no mention on any evidence
+   * file still gets the works_at row, just no evidence rows — matching the
+   * platform rule that email_domain works_at may exist evidence-less.
+   */
+  const attributedFileIds = new Map<string, string[]>();
+  if (input.observedPersonEntityIds.length > 0 && input.evidenceFileIds.length > 0) {
+    const mentionPairs = await db
+      .selectFrom("entity_mentions")
+      .select(["entity_id", "indexed_file_id"])
+      .distinct()
+      .where("entity_id", "in", input.observedPersonEntityIds)
+      .where("indexed_file_id", "in", input.evidenceFileIds)
+      .execute();
+    for (const pair of mentionPairs) {
+      const fileIds = attributedFileIds.get(pair.entity_id) ?? [];
+      fileIds.push(pair.indexed_file_id);
+      attributedFileIds.set(pair.entity_id, fileIds);
+    }
+  }
+
   for (const personId of input.observedPersonEntityIds) {
     const relationshipId = await domainsRepo.upsertWorksAt({
       personEntityId: personId,
@@ -106,7 +133,7 @@ export async function finalizeDomainPromotion(
       confidenceScore: 0.9,
       source: "email_domain",
     });
-    for (const fileId of input.evidenceFileIds) {
+    for (const fileId of attributedFileIds.get(personId) ?? []) {
       await domainsRepo.addEvidence({
         relationshipId,
         indexedFileId: fileId,

@@ -290,6 +290,62 @@ describe("ELP-02: affiliation inference", () => {
     expect(companyMentions[0].source).toBe("email_domain");
   });
 
+  it("promotion attributes works_at evidence per person via mentions, not a people-times-files product", async () => {
+    const domainsRepo = createEntityDomainsRepository(db);
+    const entityRepo = createEntityRepository(db);
+    const fileA = await seedFile(db, "file-pair-a");
+    const fileB = await seedFile(db, "file-pair-b");
+    const personA = await entityRepo.upsertPersonEntity({
+      name: "Pair A",
+      email: "a@pairco.com",
+      subtype: "external",
+      source: "fireflies",
+      sourceId: "pair-a",
+    });
+    const personB = await entityRepo.upsertPersonEntity({
+      name: "Pair B",
+      email: "b@pairco.com",
+      subtype: "external",
+      source: "fireflies",
+      sourceId: "pair-b",
+    });
+    await entityRepo.createMention({
+      entityId: personA.id,
+      indexedFileId: fileA,
+      confidence: "EXTRACTED",
+      source: "fireflies_attendee",
+      relation: "attended",
+    });
+    await entityRepo.createMention({
+      entityId: personB.id,
+      indexedFileId: fileB,
+      confidence: "EXTRACTED",
+      source: "fireflies_attendee",
+      relation: "attended",
+    });
+    await inferAffiliationFromEmail(
+      { db, domainsRepo },
+      { personEntityId: personA.id, email: "a@pairco.com", evidenceFileId: fileA },
+    );
+    await inferAffiliationFromEmail(
+      { db, domainsRepo },
+      { personEntityId: personB.id, email: "b@pairco.com", evidenceFileId: fileB },
+    );
+
+    const result = await sweepDomainPromotions(db, createTestLogger());
+    expect(result.promoted).toBe(1);
+    expect(result.worksAtCreated).toBe(2);
+
+    const evidence = await db
+      .selectFrom("entity_relationship_evidence")
+      .innerJoin("entity_relationships", "entity_relationships.id", "entity_relationship_evidence.relationship_id")
+      .select(["entity_relationships.source_entity_id", "entity_relationship_evidence.indexed_file_id"])
+      .where("entity_relationship_evidence.note", "like", "domain_promotion:%")
+      .execute();
+    const pairs = evidence.map((row) => `${row.source_entity_id}|${row.indexed_file_id}`).sort();
+    expect(pairs).toEqual([`${personA.id}|${fileA}`, `${personB.id}|${fileB}`].sort());
+  });
+
   it("role-account local-parts (hello@, support@, info@) skip works_at and candidate accumulation", async () => {
     const domainsRepo = createEntityDomainsRepository(db);
     const entityRepo = createEntityRepository(db);
