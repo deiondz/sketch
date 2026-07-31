@@ -80,6 +80,7 @@ import { wireWhatsAppHandlers } from "./whatsapp/adapter";
 import { createDbAuthState, readStoredPairing } from "./whatsapp/auth-store";
 import { WhatsAppBackfillWorker } from "./whatsapp/backfill-worker";
 import { WhatsAppBot } from "./whatsapp/bot";
+import { isBaileysDisconnected } from "./whatsapp/disconnect-alert-state";
 import { type WhatsAppSocketFacade, isWhatsAppPaired } from "./whatsapp/facade-contract";
 import { GatewayClientFacade } from "./whatsapp/gateway-client-facade";
 import { InProcessWhatsAppLease, WhatsAppGatewaySupervisor } from "./whatsapp/gateway/supervisor";
@@ -366,6 +367,19 @@ export async function createServer(config: Config, options?: CreateServerOptions
           const stored = await readStoredPairing(db, logger);
           return { connected: false, phoneNumber: stored.phoneNumber, lid: stored.lid, paired: stored.paired };
         },
+        /**
+         * Runs when the child is gone — including while quarantine is deliberately suppressing
+         * respawn. Clears the quarantine too, so the tenant that re-pairs afterwards does not
+         * inherit the dead session's pause.
+         */
+        logoutFallback: async () => {
+          const leases = createWhatsAppSessionLeaseRepository(db, {
+            ...(config.DB_TYPE === "sqlite" ? { sqlitePath: config.SQLITE_PATH } : {}),
+          });
+          const authState = await createDbAuthState(db, logger);
+          await authState.clearCreds("admin-disconnect-no-active-auth-state");
+          await leases.clearQuarantine();
+        },
       });
     };
     if (connect) await whatsappSupervisor.start();
@@ -497,19 +511,8 @@ export async function createServer(config: Config, options?: CreateServerOptions
           users,
           settings: settingsRepo,
           definitions: createOperationalAlertDefinitions({
-            /**
-             * Paired but not live. Bare `!isLive` would hold a permanently active disconnected
-             * alert for a tenant that is intentionally unpaired, and before liveness became
-             * honest this predicate read stored credentials — which is why ~770 consecutive
-             * failures each raised an alert that was immediately discarded as resolved.
-             */
-            isBaileysGatewayDisconnected: async () => {
-              if (whatsappSupervisor) {
-                return whatsappSupervisor.requiresPairing || !whatsappSupervisor.isConnected;
-              }
-              if (!whatsappBot) return false;
-              return (await whatsappBot.isPaired()) && !whatsappBot.isConnected;
-            },
+            isBaileysGatewayDisconnected: () =>
+              isBaileysDisconnected({ supervisor: whatsappSupervisor, bot: whatsappBot }),
             getConnectedWhatsAppNumber: async () => (await whatsapp.pairing.status()).phoneNumber ?? null,
             reconnectUrl: channelsReconnectUrl(config.BASE_URL),
           }),

@@ -34,6 +34,55 @@ describe("GatewayClientFacade", () => {
     expect(WHATSAPP_GATEWAY_SEND_TIMEOUT_MS).toBe(60_000);
   });
 
+  /**
+   * Disconnect is the recovery path an admin reaches for exactly when the connection is broken, so
+   * it must not require a live gateway child. Quarantine deliberately suppresses child respawn,
+   * which would otherwise leave the button dead for precisely the tenants who need it.
+   */
+  it("unpairs from the parent when the gateway child cannot be reached", async () => {
+    const logoutFallback = vi.fn().mockResolvedValue(undefined);
+    const facade = new GatewayClientFacade({
+      baseUrl: "http://127.0.0.1:3901",
+      token: "secret",
+      logger: createTestLogger(),
+      fetch: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      logoutFallback,
+    });
+
+    await expect(facade.pairing.logout()).resolves.toBeUndefined();
+    expect(logoutFallback).toHaveBeenCalledOnce();
+  });
+
+  it("does not use the parent fallback when the child handles the logout", async () => {
+    const logoutFallback = vi.fn().mockResolvedValue(undefined);
+    const facade = new GatewayClientFacade({
+      baseUrl: "http://127.0.0.1:3901",
+      token: "secret",
+      logger: createTestLogger(),
+      fetch: async () => json({ ok: true }),
+      logoutFallback,
+    });
+
+    await facade.pairing.logout();
+
+    expect(logoutFallback).not.toHaveBeenCalled();
+  });
+
+  it("still surfaces the failure when no parent fallback is configured", async () => {
+    const facade = new GatewayClientFacade({
+      baseUrl: "http://127.0.0.1:3901",
+      token: "secret",
+      logger: createTestLogger(),
+      fetch: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+
+    await expect(facade.pairing.logout()).rejects.toThrow();
+  });
+
   it("rejects a successful HTTP response that violates the facade contract", async () => {
     const facade = new GatewayClientFacade({
       baseUrl: "http://127.0.0.1:3901",
