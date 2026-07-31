@@ -105,9 +105,13 @@ export async function finalizeDomainPromotion(
    * person's works_at edge after their own file is withdrawn (chat attendee
    * identity corrections). Every observation path mints the person's mention
    * on the observing file before promotion runs, so entity_mentions is the
-   * per-person attribution source. A person with no mention on any evidence
-   * file still gets the works_at row, just no evidence rows — matching the
-   * platform rule that email_domain works_at may exist evidence-less.
+   * per-person attribution source — restricted to participant sources
+   * (attendee/correspondent/person_seed, the email-bearing fact paths that
+   * mint domain observations), because an LLM name-drop on a file is not
+   * evidence of an email at this domain. A person with no such mention on
+   * any evidence file still gets the works_at row, just no evidence rows —
+   * matching the platform rule that email_domain works_at may exist
+   * evidence-less.
    */
   const attributedFileIds = new Map<string, string[]>();
   if (input.observedPersonEntityIds.length > 0 && input.evidenceFileIds.length > 0) {
@@ -117,6 +121,13 @@ export async function finalizeDomainPromotion(
       .distinct()
       .where("entity_id", "in", input.observedPersonEntityIds)
       .where("indexed_file_id", "in", input.evidenceFileIds)
+      .where((eb) =>
+        eb.or([
+          eb("source", "like", "%_attendee"),
+          eb("source", "like", "%_correspondent"),
+          eb("source", "like", "%_person_seed"),
+        ]),
+      )
       .execute();
     for (const pair of mentionPairs) {
       const fileIds = attributedFileIds.get(pair.entity_id) ?? [];

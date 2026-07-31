@@ -868,7 +868,7 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(items[0]?.accessEmails).toEqual([]);
     });
 
-    it("unknown channel privacy omits the membership record instead of guessing", async () => {
+    it("unknown channel privacy defers unlinked slices and no-touches linked ones", async () => {
       await ensureSlackConnectorConfig({ db, logger });
       const conversations = createConversationRepository(db);
       const conversation = await conversations.getOrCreate(
@@ -903,13 +903,45 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
         },
       });
 
-      const items = [];
+      const unlinked = [];
       for await (const item of emitSlackSyncedItems({ db, logger, facade })) {
-        items.push(item);
+        unlinked.push(item);
       }
+      expect(unlinked).toHaveLength(0);
 
-      expect(items).toHaveLength(1);
-      expect("accessEmails" in (items[0] ?? {})).toBe(false);
+      const config = await db
+        .selectFrom("connector_configs")
+        .select("id")
+        .where("connector_type", "=", "slack")
+        .executeTakeFirstOrThrow();
+      await db
+        .insertInto("indexed_files")
+        .values({
+          id: "file-privacy-linked",
+          connector_config_id: config.id,
+          provider_file_id: "file-privacy-linked",
+          file_name: "file-privacy-linked",
+          file_type: "slack_conversation_slice",
+          content_category: "document",
+          source: "slack",
+          content_hash: "hash-privacy",
+          is_archived: 0,
+          synced_at: "2026-07-17T14:00:00.000Z",
+        })
+        .execute();
+      await db.updateTable("conversation_slices").set({ indexed_file_id: "file-privacy-linked" }).execute();
+
+      const linked = [];
+      for await (const item of emitSlackSyncedItems({
+        db,
+        logger,
+        facade,
+        now: new Date("2026-07-18T00:00:00.000Z"),
+      })) {
+        linked.push(item);
+      }
+      expect(linked).toHaveLength(1);
+      expect("accessEmails" in (linked[0] ?? {})).toBe(false);
     });
 
     it("resolves a departed sender through their Slack profile and drops senders without an email", async () => {
@@ -969,6 +1001,97 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       }
 
       expect(items[0]?.attendees).toEqual([{ name: "Departed Dev", email: "gone@example.com" }]);
+    });
+
+    it("a transient sender lookup failure defers the slice instead of dropping the attendee", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const departed = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2400.1",
+        senderJid: "U0GONE",
+        senderName: "Departed",
+        text: "Handing this over",
+        providerTimestamp: "2026-07-17T15:00:00.000Z",
+        receivedAt: "2026-07-17T15:00:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: departed.row.id,
+        lastMessageId: departed.row.id,
+        startedAt: "2026-07-17T15:00:00.000Z",
+        endedAt: "2026-07-17T15:00:00.000Z",
+        messageCount: 1,
+        denoisedMessageIds: [departed.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const facade = fakeFacade({
+        getUserInfo: async (userId: string) => {
+          if (userId === "U0GONE") throw new Error("ratelimited");
+          return { name: "roopak", realName: "Roopak", email: "roopak@example.com", isBot: false };
+        },
+      });
+
+      const items = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade })) {
+        items.push(item);
+      }
+      expect(items).toHaveLength(0);
+      const slice = await db.selectFrom("conversation_slices").select("indexed_file_id").executeTakeFirstOrThrow();
+      expect(slice.indexed_file_id).toBeNull();
+    });
+
+    it("a definitive user_not_found drops the sender but still emits the slice", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const departed = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2500.1",
+        senderJid: "U0GONE",
+        senderName: "Departed",
+        text: "Handing this over",
+        providerTimestamp: "2026-07-17T16:00:00.000Z",
+        receivedAt: "2026-07-17T16:00:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: departed.row.id,
+        lastMessageId: departed.row.id,
+        startedAt: "2026-07-17T16:00:00.000Z",
+        endedAt: "2026-07-17T16:00:00.000Z",
+        messageCount: 1,
+        denoisedMessageIds: [departed.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const facade = fakeFacade({
+        getUserInfo: async (userId: string) => {
+          if (userId === "U0GONE") {
+            throw Object.assign(new Error("user_not_found"), { data: { error: "user_not_found" } });
+          }
+          return { name: "roopak", realName: "Roopak", email: "roopak@example.com", isBot: false };
+        },
+      });
+
+      const items = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade })) {
+        items.push(item);
+      }
+      expect(items).toHaveLength(1);
+      expect(items[0]?.attendees).toEqual([]);
     });
 
     it("migration 158 reopens stamped chat-slice llm facts, archived slices included, and leaves other sources alone", async () => {

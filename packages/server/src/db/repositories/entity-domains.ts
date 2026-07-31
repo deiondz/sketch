@@ -638,7 +638,11 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
      * observation path mints the person's mention on the observing file):
      * a person still mentioned on a remaining evidence file is kept, one
      * whose only mention was the withdrawn file is dropped so promotion
-     * cannot later revive their works_at edge off an unrelated file. The
+     * cannot later revive their works_at edge off an unrelated file. Only
+     * participant mention sources count (attendee/correspondent/person_seed,
+     * the email-bearing fact paths that mint domain observations) — an LLM
+     * name-drop on another file is not evidence of an email at this domain
+     * and must not keep the person in the candidate. The
      * caller deletes this file's mentions before invoking this, which is
      * what makes the withdrawn identities invisible here. Runs on the
      * caller's connection so it can participate in an enclosing transaction.
@@ -667,6 +671,13 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
             .distinct()
             .where("entity_id", "in", people)
             .where("indexed_file_id", "in", files)
+            .where((eb) =>
+              eb.or([
+                eb("source", "like", "%_attendee"),
+                eb("source", "like", "%_correspondent"),
+                eb("source", "like", "%_person_seed"),
+              ]),
+            )
             .execute();
           const mentionedIds = new Set(mentioned.map((m) => m.entity_id));
           retainedPeople = people.filter((id) => mentionedIds.has(id));

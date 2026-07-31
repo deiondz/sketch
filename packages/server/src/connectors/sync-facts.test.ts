@@ -384,6 +384,18 @@ describe("emitFactsForSyncedItem", () => {
         mentioned_at: new Date().toISOString(),
       })
       .execute();
+    await db
+      .insertInto("entity_mentions")
+      .values({
+        id: "mention-chat-only-llm",
+        entity_id: chatOnlyEntity.id,
+        indexed_file_id: "file-2",
+        confidence: "INFERRED",
+        source: "llm_extraction",
+        relation: "mentioned",
+        mentioned_at: new Date().toISOString(),
+      })
+      .execute();
     await domainsRepo.upsertDomainObservation({
       domain: "shared.com",
       proposedCompanyName: "Shared",

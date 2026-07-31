@@ -414,6 +414,17 @@ async function archiveLinkedSliceFileIfPresent(db: Kysely<DB>, context: SlackSli
 const SLACK_USER_ID_PATTERN = /^[UW][A-Z0-9]+$/;
 
 /**
+ * Slack's users.info reports a permanently unknowable user as the
+ * `user_not_found` platform error; anything else (rate limit, network,
+ * auth) is transient and must not be conflated with "this person has no
+ * profile" — dropping an attendee on a transient error would permanently
+ * lose their participation on a slice that only emits once.
+ */
+function isSlackUserNotFound(err: unknown): boolean {
+  return (err as { data?: { error?: string } } | null)?.data?.error === "user_not_found";
+}
+
+/**
  * Resolves the slice's message authors to `{ name, email }` attendees, the
  * same shape gmail correspondents and Fireflies attendees use, so chat
  * participation lands in the existing `attendee` fact and its downstream
@@ -421,7 +432,9 @@ const SLACK_USER_ID_PATTERN = /^[UW][A-Z0-9]+$/;
  *
  * Identity is never invented: the roster is the primary source, a departed
  * member falls back to their Slack profile, and a sender with no resolvable
- * email is dropped rather than seeded by name.
+ * email is dropped rather than seeded by name. Only a definitive
+ * `user_not_found` drops a sender; a transient lookup failure throws so the
+ * caller defers the whole slice emission and retries next sync.
  */
 async function resolveSlackAttendees(options: {
   facade: SlackIndexingFacade;
@@ -447,9 +460,10 @@ async function resolveSlackAttendees(options: {
         name = profile.realName;
         email = profile.email;
       } catch (err) {
+        if (!isSlackUserNotFound(err)) throw err;
         options.logger.warn(
           { err, channelId: options.channelId, slackUserId },
-          "Slack attendee lookup failed for sender outside the channel roster",
+          "Slack sender outside the channel roster has no profile; dropping attendee",
         );
         continue;
       }
@@ -559,20 +573,40 @@ export async function* emitSlackSyncedItems(options: {
       continue;
     }
 
-    const attendees = await resolveSlackAttendees({
-      facade: options.facade,
-      logger: options.logger,
-      roster,
-      senderSlackUserIds: rendered.senderSlackUserIds,
-      channelId: context.channelId,
-    });
+    let attendees: Array<{ name: string; email: string }>;
+    try {
+      attendees = await resolveSlackAttendees({
+        facade: options.facade,
+        logger: options.logger,
+        roster,
+        senderSlackUserIds: rendered.senderSlackUserIds,
+        channelId: context.channelId,
+      });
+    } catch (err) {
+      options.logger.warn(
+        { err, sliceId: context.slice.id, channelId: context.channelId },
+        "Slack attendee resolution failed; deferring slice emission to the next sync",
+      );
+      continue;
+    }
     /**
      * Only private channels carry a membership record. Public channels emit
      * an explicit empty record so a channel that flips private→public sheds
      * the per-file grants written while it was private; unknown privacy emits
-     * nothing and leaves existing rows as they are.
+     * nothing and leaves existing rows as they are. A slice that has never
+     * been linked has no existing rows to leave alone, so emitting it under
+     * unknown privacy would bake in a missing membership record forever
+     * (selection is unlinked-or-recent, and a backfilled slice is usually
+     * outside the recent window) — defer it instead and retry next sync.
      */
     const privacy = await channelPrivacy(context.channelId);
+    if (privacy === "unknown" && context.slice.indexed_file_id === null) {
+      options.logger.warn(
+        { sliceId: context.slice.id, channelId: context.channelId },
+        "Slack channel privacy unknown; deferring first emission of slice to the next sync",
+      );
+      continue;
+    }
     const membershipEmails =
       privacy === "private" ? participantEmailsFromRoster(roster) : privacy === "public" ? [] : undefined;
 
