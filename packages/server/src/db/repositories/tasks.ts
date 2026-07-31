@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type Kysely, type Selectable, sql } from "kysely";
 import { normalizeName } from "../../connectors/name-normalize";
-import { fileAccessFilterSql } from "../../connectors/search";
 import type { DB, EntitiesTable, TasksTable } from "../schema";
 import type { AgentKnowledgeRefs, AgentOutputItemInput } from "./agent-outputs";
 import type { FileViewer } from "./connectors";
@@ -103,15 +102,6 @@ export interface ReanchorNullParentTasksResult {
   taskIds: string[];
   indexedFileIds: string[];
   parentEntityIds: string[];
-}
-
-export interface LoadOpenDurableTasksForBriefOptions {
-  userId: string;
-  userEmails: string[];
-  assigneeEntityIds?: string[];
-  activeSummarySourceKeys?: string[];
-  activeSummaryConversationIds?: number[];
-  limit?: number;
 }
 
 export interface LoadSummaryTasksForBriefOptions {
@@ -397,40 +387,6 @@ export function createTaskRepository(db: Kysely<DB>) {
       })
         .where("tasks.id", "in", ids)
         .limit(ids.length)
-        .execute();
-    },
-
-    async loadOpenDurableTasksForBrief(opts: LoadOpenDurableTasksForBriefOptions): Promise<Selectable<TasksTable>[]> {
-      const visibleFileEvidence =
-        opts.userEmails.length === 0
-          ? sql<boolean>`false`
-          : sql<boolean>`EXISTS (
-            SELECT 1 FROM task_evidence
-            INNER JOIN indexed_files ON indexed_files.id = task_evidence.ref_id
-            WHERE task_evidence.task_id = tasks.id
-              AND task_evidence.kind = 'file'
-              AND ${fileAccessFilterSql(opts.userEmails)}
-          )`;
-      const assigneeEntityIds = [...new Set(opts.assigneeEntityIds ?? [])].filter(Boolean);
-      return db
-        .selectFrom("tasks")
-        .selectAll("tasks")
-        .where("tasks.valid_to", "is", null)
-        .where("tasks.status", "in", ["open", "in_progress"])
-        .where((eb) =>
-          eb.or([
-            eb.and([eb("tasks.provenance", "=", "structural"), visibleFileEvidence]),
-            eb.and([
-              eb("tasks.provenance", "in", ["brief", "summary"]),
-              eb.or([
-                eb("tasks.created_by_user_id", "=", opts.userId),
-                ...(assigneeEntityIds.length > 0 ? [eb("tasks.assignee_entity_id", "in", assigneeEntityIds)] : []),
-              ]),
-            ]),
-          ]),
-        )
-        .orderBy("tasks.updated_at", "desc")
-        .limit(opts.limit ?? 50)
         .execute();
     },
 

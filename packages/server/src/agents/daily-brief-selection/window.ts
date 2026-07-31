@@ -71,8 +71,7 @@ function readGenerationStartedAt(rawPayloadJson: string | null): string | null {
 /**
  * Loads the latest completed `daily_brief` output for this user at or before
  * `now`, then resolves the window from it. Mirrors the anchor lookup in
- * `agents/run/outputs.ts#getPreviousOutputForContext` and
- * `agents/daily-brief-task-attention.ts#loadPreviousBrief` (latest completed
+ * `agents/run/outputs.ts#getPreviousOutputForContext` (latest completed
  * output is the right anchor, independent of calendar date).
  */
 export async function computeBriefWindow(input: { db: Kysely<DB>; userId: string; now: Date }): Promise<BriefWindow> {

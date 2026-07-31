@@ -9,7 +9,7 @@ import { createUserRepository } from "../db/repositories/users";
 import type { DB } from "../db/schema";
 import type { QueueManager } from "../queue";
 import { createTestConfig, createTestDb, createTestLogger } from "../test-utils";
-import { CONVERSATION_SUMMARY_AGENT_KEY, CONVERSATION_SUMMARY_AGENT_VERSION } from "./definitions/conversation-summary";
+import { CONVERSATION_SUMMARY_AGENT_KEY } from "./definitions/conversation-summary";
 import { DAILY_BRIEF_AGENT_KEY, DAILY_BRIEF_AGENT_VERSION, dailyBriefDefinition } from "./definitions/daily-brief";
 import { allowSlackDelivery, slackSource, sourceRoute } from "./run/test-helpers";
 import { AgentRunService, type AgentRunServiceDeps } from "./service";
@@ -28,7 +28,7 @@ describe("Daily Brief durable-task hooks", () => {
     await db.destroy();
   });
 
-  it("surfaces open durable tasks, scrubs completed prior todos, and never double-promotes a server-linked task", async () => {
+  it("never double-promotes a server-linked task and keeps the createTasks toggle plumbed through", async () => {
     const users = createUserRepository(db);
     const user = await users.create({
       name: "Daily Brief User",
@@ -68,88 +68,18 @@ describe("Daily Brief durable-task hooks", () => {
     const run = await runAndCapture(db, user.id, OUTPUT_DATE, [], { createTasks: true });
     const after = await countTasks(db);
 
-    expect((run.context.openDurableTasks as Array<{ title: string }>).map((task) => task.title)).toEqual([
-      "Open durable task",
-    ]);
-    expect(priorTitles(run.context.sameDayPreviousOutput)).toEqual(["Open prior todo"]);
-    expect(priorTitles(run.context.previousDayOutput)).toEqual(["Open prior todo"]);
     expect(run.instructions).toContain("briefSkeleton.todos");
     expect(tasksWithToggle.context.createTasks).toBe(true);
     expect(after).toBe(before);
   });
 
-  it("adds recent Summarizer outputs and user-owned summary tasks to Daily Brief context without replaying old summaries", async () => {
-    const users = createUserRepository(db);
-    const user = await users.create({
-      name: "Daily Brief User",
-      email: "brief-owner@example.com",
-      emailVerified: true,
-    });
-    await seedAssignablePerson(db, "person-brief-owner", "Daily Brief User", "brief-owner@example.com");
-    await seedIndexedFile(db, "brief-file-1", user.id);
-    await seedCompletedOutput(db, user.id, OUTPUT_DATE, { generatedAt: "2026-06-15T08:00:00.000Z" });
-    const oldSummaryId = await seedSummaryOutput(db, user.id, {
-      generatedAt: "2026-06-15T07:00:00.000Z",
-      title: "Old chat action",
-    });
-    const recentSummaryId = await seedSummaryOutput(db, user.id, {
-      generatedAt: "2026-06-15T09:00:00.000Z",
-      title: "Recent chat action",
-    });
-    const taskRepo = createTaskRepository(db);
-    const summaryTask = await taskRepo.upsertTask({
-      parentEntityId: null,
-      parentSourceRef: null,
-      parentName: null,
-      source: "summary",
-      externalRef: null,
-      title: "Recent chat action",
-      status: "open",
-      statusRaw: "action_item",
-      statusAuthority: "local",
-      assigneeEntityId: null,
-      priority: "medium",
-      dueAt: null,
-      provenance: "summary",
-      sourceTaskId: "summary-recent-chat-action",
-      createdByUserId: user.id,
-    });
-
-    const run = await runAndCapture(db, user.id, OUTPUT_DATE, [], { createTasks: false });
-
-    expect(run.context.recentSummaries as Array<{ outputId: string; actionItems: Array<{ title: string }> }>).toEqual([
-      {
-        outputId: recentSummaryId,
-        generatedAt: "2026-06-15T09:00:00.000Z",
-        summaryWindow: { start: "2026-06-15T08:00:00.000Z", end: "2026-06-15T09:00:00.000Z" },
-        actionItems: [
-          {
-            id: expect.any(String),
-            title: "Recent chat action",
-            summary: "Recent chat action summary",
-            priority: "high",
-            sourceLabels: ["#launch"],
-            messageIds: ["message-recent-chat-action"],
-          },
-        ],
-      },
-    ]);
-    expect(JSON.stringify(run.context.recentSummaries)).not.toContain(oldSummaryId);
-    expect(run.context.summaryTasks).toEqual([
-      {
-        id: summaryTask.taskId,
-        title: "Recent chat action",
-        status: "open",
-        statusRaw: "action_item",
-        provenance: "summary",
-        parentEntityId: null,
-        updatedAt: expect.any(String),
-      },
-    ]);
-    // summaryTasks/recentSummaries stay in the runtime context but are no longer
-    // mentioned in the model-facing instructions: todos are entirely server-composed
-    // now, so the model has nothing to do with these lists.
-  });
+  // A dedicated "recent Summarizer outputs / user-owned summary tasks reach Daily
+  // Brief context" test no longer applies: recentSummaries/summaryTasks were
+  // model-facing-only runtime context fields, and the model no longer explores
+  // them (todos are entirely server-composed via composeTodos). The date-window
+  // computation that fed those fields (dailyBriefSummarySince,
+  // loadRecentSummariesForBrief) still runs internally to feed followupReminder,
+  // and stays covered by the followupReminder-focused tests in daily-brief.test.ts.
 
   // A dedicated "create-tasks toggle promotes a genuinely new Brief todo" test no
   // longer applies: todos are entirely server-composed from existing tasks (see
@@ -562,11 +492,6 @@ async function runAndCapture(
   };
 }
 
-function priorTitles(output: unknown): string[] {
-  const items = (output as { items?: Array<{ title: string }> } | null)?.items ?? [];
-  return items.map((item) => item.title);
-}
-
 async function countTasks(db: Kysely<DB>): Promise<number> {
   const row = await db
     .selectFrom("tasks")
@@ -617,57 +542,6 @@ async function seedCompletedOutput(
       .where("id", "=", running.row.id)
       .execute();
   }
-}
-
-async function seedSummaryOutput(
-  db: Kysely<DB>,
-  userId: string,
-  params: { generatedAt: string; title: string },
-): Promise<string> {
-  const repo = createAgentOutputRepository(db);
-  const outputDate = params.generatedAt.slice(0, 10);
-  const running = await repo.createRunning({
-    agentKey: CONVERSATION_SUMMARY_AGENT_KEY,
-    agentVersion: CONVERSATION_SUMMARY_AGENT_VERSION,
-    userId,
-    outputDate,
-    periodKey: outputDate,
-    sourceKey: "slack:channel:C_LAUNCH",
-    sourceLabel: "#launch",
-    timezone: "UTC",
-    triggerType: "manual",
-  });
-  await repo.completeOutput({
-    outputId: running.row.id,
-    masthead: { title: "Conversation Summary", summary: "Summary" },
-    rawPayload: {
-      outputDate,
-      timezone: "UTC",
-      summaryWindow: { start: "2026-06-15T08:00:00.000Z", end: params.generatedAt },
-      items: [],
-    },
-    items: [
-      {
-        sectionKey: "action_items",
-        title: params.title,
-        summary: `${params.title} summary`,
-        priority: "high",
-        label: "action_item",
-        knowledgeRefs: { entityIds: [], fileIds: [] },
-        structuredPayload: {
-          sourceLabels: ["#launch"],
-          messageIds: [`message-${params.title.toLowerCase().replaceAll(" ", "-")}`],
-        },
-        sortOrder: 0,
-      },
-    ],
-  });
-  await db
-    .updateTable("agent_outputs")
-    .set({ generated_at: params.generatedAt, updated_at: params.generatedAt })
-    .where("id", "=", running.row.id)
-    .execute();
-  return running.row.id;
 }
 
 async function seedIndexedFile(db: Kysely<DB>, id: string, userId: string): Promise<void> {

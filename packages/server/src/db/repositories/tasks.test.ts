@@ -108,10 +108,6 @@ describe("createTaskRepository sqlite", () => {
       .where("title", "in", ["Ship Slack capture", "Entity-only todo", "Typed brief provenance"])
       .execute();
     const durable = rows.filter((row) => row.title === "Ship Slack capture").sort((a, b) => a.id.localeCompare(b.id));
-    const u1Visible = await repo.loadOpenDurableTasksForBrief({
-      userId: "brief-u1",
-      userEmails: ["u1@example.com", "alias-u1@example.com"],
-    });
     const u1Listed = await repo.listTasksByParent("project-x", {
       viewer: { email: "u1@example.com", isAdmin: false },
       userId: "brief-u1",
@@ -166,7 +162,6 @@ describe("createTaskRepository sqlite", () => {
       status_authority: "local",
       created_by_user_id: null,
     });
-    expect(u1Visible.map((task) => task.created_by_user_id)).toEqual(["brief-u1"]);
     expect(u1Listed.map((task) => task.created_by_user_id)).toEqual(["brief-u1"]);
     expect(u2Listed.map((task) => task.created_by_user_id)).toEqual(["brief-u2"]);
     expect(adminListed.map((task) => task.created_by_user_id).sort()).toEqual(["brief-u1", "brief-u2"]);
@@ -964,7 +959,7 @@ describe("createTaskRepository sqlite", () => {
     ]);
   });
 
-  it("preserves reader-owned ownerless Summarizer action items in durable task memory", async () => {
+  it("preserves reader-owned ownerless Summarizer action items without inventing an assignee", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedProject(db, "linkedin-workflow-connect", "Linkedin Workflow Connect");
     const repo = createTaskRepository(db);
@@ -986,12 +981,6 @@ describe("createTaskRepository sqlite", () => {
       .where("source", "=", "summary")
       .where("title", "=", "Document acceptance criteria for Sketch task assignment")
       .execute();
-    const personal = await repo.loadOpenDurableTasksForBrief({
-      userId: "summary-u1",
-      userEmails: ["summary@example.com"],
-      activeSummarySourceKeys: ["route:inactive"],
-      activeSummaryConversationIds: [],
-    });
 
     expect(result.status).toBe("upserted");
     expect(rows).toEqual([
@@ -1001,7 +990,6 @@ describe("createTaskRepository sqlite", () => {
         proposed_assignee_name: null,
       }),
     ]);
-    expect(personal.map((task) => task.id)).toContain(rows[0]?.id);
   });
 
   it("leaves Summarizer task parents unlinked when qualified project names are ambiguous", async () => {
@@ -1229,7 +1217,7 @@ describe("createTaskRepository sqlite", () => {
     });
   });
 
-  it("includes reader-owned ownerless summary tasks and updates only local task statuses", async () => {
+  it("updates only local task statuses, respecting owner and admin permissions", async () => {
     await seedUser(db, "summary-u1", "summary@example.com");
     await seedUser(db, "summary-u2", "other@example.com");
     await seedProject(db, "project-x", "Project X");
@@ -1268,10 +1256,6 @@ describe("createTaskRepository sqlite", () => {
       sourceTaskId: "linear-300",
     });
 
-    const durable = await repo.loadOpenDurableTasksForBrief({
-      userId: "summary-u1",
-      userEmails: ["summary@example.com"],
-    });
     const updated = await repo.updateLocalTaskStatus({ taskId: local.taskId, userId: "summary-u1", status: "done" });
     const otherUserUpdate = await repo.updateLocalTaskStatus({
       taskId: local.taskId,
@@ -1302,7 +1286,6 @@ describe("createTaskRepository sqlite", () => {
       .orderBy("id")
       .execute();
 
-    expect(durable.map((task) => task.id)).toContain(local.taskId);
     expect(updated).toMatchObject({
       id: local.taskId,
       status: "done",
