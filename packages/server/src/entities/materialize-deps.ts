@@ -367,7 +367,7 @@ function unregisterEntity(index: LookupIndex, entityId: string): void {
   index.personScopeKeysByEntityId.delete(entityId);
 }
 
-function isChatConversationSliceEvidence(source: string | null, fileType: string | null): boolean {
+export function isChatConversationSliceEvidence(source: string | null, fileType: string | null): boolean {
   return (
     (source === WHATSAPP_CONNECTOR_TYPE && fileType === WHATSAPP_CONVERSATION_SLICE_FILE_TYPE) ||
     (source === SLACK_CONNECTOR_TYPE && fileType === SLACK_CONVERSATION_SLICE_FILE_TYPE)

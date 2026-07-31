@@ -59,7 +59,11 @@ async function seedConnectorConfig(db: Kysely<DB>, id = "config-test", createdBy
     .execute();
 }
 
-async function seedIndexedFile(db: Kysely<DB>, id: string, opts: { configId?: string; source?: string } = {}) {
+async function seedIndexedFile(
+  db: Kysely<DB>,
+  id: string,
+  opts: { configId?: string; source?: string; fileType?: string } = {},
+) {
   await db
     .insertInto("indexed_files")
     .values({
@@ -67,7 +71,7 @@ async function seedIndexedFile(db: Kysely<DB>, id: string, opts: { configId?: st
       connector_config_id: opts.configId ?? "config-test",
       provider_file_id: `p-${id}`,
       file_name: `${id}.md`,
-      file_type: "meeting_transcript",
+      file_type: opts.fileType ?? "meeting_transcript",
       content_category: "document",
       source: opts.source ?? "fireflies",
       source_path: null,
@@ -206,6 +210,35 @@ describe("confirmReview", () => {
 
   afterEach(async () => {
     await db.destroy();
+  });
+
+  it("skips the file_access grant for chat-slice evidence but still writes the mention", async () => {
+    const target = await entityRepo.upsertPersonEntity({
+      name: "Priya Patel",
+      email: "priya@acme.com",
+      subtype: "external",
+      source: "seed",
+      sourceId: "seed:pp",
+    });
+    await seedIndexedFile(db, "file-slice", { source: "slack", fileType: "slack_conversation_slice" });
+    await seedIndexedFile(db, "file-meeting");
+
+    const reviewId = await queuePendingRow(db, {
+      proposedName: "Priya",
+      candidateEntityId: target.id,
+      fileIds: ["file-slice", "file-meeting"],
+      source: "slack",
+    });
+    const row = await reviewRepo.getById(reviewId);
+    if (!row?.candidate_generated_at) throw new Error("missing candidate_generated_at");
+
+    await confirmReview({ db, userId: USER_ID }, reviewId, { candidateGeneratedAt: row.candidate_generated_at });
+
+    const access = await db.selectFrom("file_access").selectAll().where("email", "=", "priya@acme.com").execute();
+    expect(access.map((a) => a.indexed_file_id)).toEqual(["file-meeting"]);
+
+    const mentions = await db.selectFrom("entity_mentions").selectAll().where("entity_id", "=", target.id).execute();
+    expect(mentions.map((m) => m.indexed_file_id).sort()).toEqual(["file-meeting", "file-slice"]);
   });
 
   it("happy path: appends alias, materializes ACL + mentions, marks confirmed", async () => {

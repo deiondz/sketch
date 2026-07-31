@@ -214,7 +214,11 @@ function uniqueRollupGroupIds(ids: Array<string | null | undefined>): string[] {
  *
  * `syncFileAccessEmails` replaces the file's whole email set, so a re-emission
  * refreshes membership rather than accumulating it — and drops per-file grants
- * added elsewhere (e.g. a review confirm) for that file.
+ * added elsewhere (e.g. a review confirm) for that file. An EXPLICIT empty
+ * array revokes all rows (a private Slack channel that became public must shed
+ * the grants written while it was private); null or absent leaves existing
+ * rows untouched — legacy connectors normalize "no emails" to null, so their
+ * behavior is unchanged.
  */
 async function syncItemAccess(
   repo: ConnectorRepository,
@@ -226,7 +230,7 @@ async function syncItemAccess(
     const scopeId = await repo.upsertAccessScope(connectorConfigId, item.accessScope);
     await repo.setFileAccessScope(indexedFileId, scopeId);
   }
-  if (item.accessEmails && item.accessEmails.length > 0) {
+  if (item.accessEmails != null) {
     await repo.syncFileAccessEmails(indexedFileId, item.accessEmails);
   }
 }

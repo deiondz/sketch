@@ -42,6 +42,7 @@ import {
   materializeFromFact,
   shouldMarkMaterialized,
 } from "./materialize";
+import { isChatConversationSliceEvidence } from "./materialize-deps";
 import { mergeEntitiesInTransaction } from "./merge";
 
 type Entity = Selectable<EntitiesTable>;
@@ -292,6 +293,17 @@ async function insertHeldMention(
  * Ensure (file, email) is in file_access. UNIQUE INDEX (indexed_file_id,
  * email) from migration 021 makes the ON CONFLICT path safe.
  */
+async function loadChatSliceFileIds(db: Kysely<DB>, fileIds: string[]): Promise<Set<string>> {
+  const unique = [...new Set(fileIds)];
+  if (unique.length === 0) return new Set();
+  const rows = await db
+    .selectFrom("indexed_files")
+    .select(["id", "source", "file_type"])
+    .where("id", "in", unique)
+    .execute();
+  return new Set(rows.filter((row) => isChatConversationSliceEvidence(row.source, row.file_type)).map((row) => row.id));
+}
+
 async function ensureFileAccess(ctx: ResolveTxnCtx, indexedFileId: string, email: string): Promise<void> {
   await sql`
     INSERT INTO file_access (indexed_file_id, email)
@@ -304,6 +316,12 @@ async function ensureFileAccess(ctx: ResolveTxnCtx, indexedFileId: string, email
  * Materialize held evidence against `target`. For person entities, also
  * grants `target.email` access on each evidence file. Companies are a
  * no-op for the ACL branch since they don't carry an email.
+ *
+ * Chat conversation slices are excluded from the ACL branch entirely: slice
+ * emission is the sole file_access writer for chat files (membership record,
+ * replaced wholesale on every re-emission), and a public-channel slice must
+ * never gain a per-file grant just because an attendee review was confirmed.
+ * The mention is still written — only the access grant is skipped.
  */
 async function materializeEvidence(
   ctx: ResolveTxnCtx,
@@ -312,9 +330,13 @@ async function materializeEvidence(
   confidence: "confirmed" | "inferred",
 ): Promise<void> {
   const targetEmail = target.source_type === "person" ? readEmail(target.metadata) : null;
+  const chatSliceFileIds = await loadChatSliceFileIds(
+    ctx.db,
+    evidence.map((ev) => ev.indexed_file_id),
+  );
   for (const ev of evidence) {
     if (ev.source === "llm_extraction") continue;
-    if (targetEmail) {
+    if (targetEmail && !chatSliceFileIds.has(ev.indexed_file_id)) {
       await ensureFileAccess(ctx, ev.indexed_file_id, targetEmail);
     }
     await insertHeldMention(ctx, target.id, ev.indexed_file_id, ev.source, confidence);

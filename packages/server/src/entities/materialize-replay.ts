@@ -510,10 +510,15 @@ async function materializeUnmaterializedFactsInner(
  *   entity, but another source (or a review confirm) can create it later, and
  *   the sweep then writes the mention. This is the release mechanism for chat
  *   mentions; stamping it is what made Slack/WhatsApp slices mention-blind.
- * - `team_conversational_birth_gated` — still reachable from llm_relation
- *   facts while the team birth gate is live; the team can be confirmed later.
  * - `relation_endpoint_link_only` — same as `link_only_no_confident_match`,
  *   raised through a relation endpoint.
+ *
+ * Both link-only reasons are only reachable from chat-slice evidence, so
+ * reopening them never puts gmail/fireflies/linear facts into a re-sweep loop.
+ * `team_conversational_birth_gated` stays stamped for the same reason in
+ * reverse: it is now returned only for facts with non-chat evidence, where
+ * reopening would re-sweep the same outcome forever (chat team facts route
+ * through the link-only path instead).
  *
  * Everything else is stamped because re-running can only produce the same
  * outcome: malformed payloads (`invalid_*`, `missing_*` subject fields),
@@ -530,7 +535,6 @@ const REOPENABLE_SKIP_REASONS = new Set([
   "missing_or_invalid_mention_type",
   "missing_contact_point_subject_entity",
   "link_only_no_confident_match",
-  "team_conversational_birth_gated",
   "relation_endpoint_link_only",
 ]);
 

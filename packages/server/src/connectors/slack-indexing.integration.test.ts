@@ -829,7 +829,7 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(items[0]?.accessScope?.memberEmails).toEqual(["roopak@example.com"]);
     });
 
-    it("public-channel slices carry attendees but no membership rows", async () => {
+    it("public-channel slices carry attendees and an explicit empty membership record", async () => {
       await ensureSlackConnectorConfig({ db, logger });
       const conversations = createConversationRepository(db);
       const conversation = await conversations.getOrCreate(
@@ -865,7 +865,51 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
 
       expect(items).toHaveLength(1);
       expect(items[0]?.attendees).toEqual([{ name: "Roopak", email: "roopak@example.com" }]);
-      expect(items[0]?.accessEmails).toBeUndefined();
+      expect(items[0]?.accessEmails).toEqual([]);
+    });
+
+    it("unknown channel privacy omits the membership record instead of guessing", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const message = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2300.1",
+        senderJid: "U0TEAM",
+        senderName: "Roopak",
+        text: "Privacy unknown",
+        providerTimestamp: "2026-07-17T14:00:00.000Z",
+        receivedAt: "2026-07-17T14:00:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: message.row.id,
+        lastMessageId: message.row.id,
+        startedAt: "2026-07-17T14:00:00.000Z",
+        endedAt: "2026-07-17T14:00:00.000Z",
+        messageCount: 1,
+        denoisedMessageIds: [message.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const facade = fakeFacade({
+        listMemberChannels: async () => {
+          throw new Error("conversations.list unavailable");
+        },
+      });
+
+      const items = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade })) {
+        items.push(item);
+      }
+
+      expect(items).toHaveLength(1);
+      expect("accessEmails" in (items[0] ?? {})).toBe(false);
     });
 
     it("resolves a departed sender through their Slack profile and drops senders without an email", async () => {

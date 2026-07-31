@@ -197,6 +197,55 @@ describe("processSyncedItem access", () => {
     expect(access.map((row) => row.email)).toEqual(["counterpart@client.com", "teammate@example.com"]);
   });
 
+  it("revokes all rows on an explicit empty membership record and leaves rows alone when absent", async () => {
+    const database = await seed();
+    db = database;
+    const repo = createConnectorRepository(database);
+
+    const first = await processSyncedItem({
+      db: database,
+      repo,
+      connectorConfigId: "cfg-slack",
+      connectorType: "slack",
+      item: sliceItem(),
+      existingHashes: new Map(),
+    });
+    const indexedFileId = first.kind === "skipped_empty" ? "" : first.indexedFileId;
+    const rowsFor = () =>
+      database.selectFrom("file_access").select("email").where("indexed_file_id", "=", indexedFileId).execute();
+    expect((await rowsFor()).length).toBe(2);
+
+    await processSyncedItem({
+      db: database,
+      repo,
+      connectorConfigId: "cfg-slack",
+      connectorType: "slack",
+      item: sliceItem({ accessEmails: undefined }),
+      existingHashes: await loadExistingContentHashes(database, "slack", "cfg-slack"),
+    });
+    expect((await rowsFor()).length).toBe(2);
+
+    await processSyncedItem({
+      db: database,
+      repo,
+      connectorConfigId: "cfg-slack",
+      connectorType: "slack",
+      item: sliceItem({ accessEmails: null }),
+      existingHashes: await loadExistingContentHashes(database, "slack", "cfg-slack"),
+    });
+    expect((await rowsFor()).length).toBe(2);
+
+    await processSyncedItem({
+      db: database,
+      repo,
+      connectorConfigId: "cfg-slack",
+      connectorType: "slack",
+      item: sliceItem({ accessEmails: [] }),
+      existingHashes: await loadExistingContentHashes(database, "slack", "cfg-slack"),
+    });
+    expect(await rowsFor()).toEqual([]);
+  });
+
   it("refreshes membership on re-emission of unchanged content", async () => {
     db = await seed();
     const repo = createConnectorRepository(db);

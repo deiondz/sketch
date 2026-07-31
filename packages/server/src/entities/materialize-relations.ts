@@ -47,7 +47,16 @@ export async function materializeLlmRelationFact(
   const sourceConfidence = typeof raw.sourceConfidence === "number" ? raw.sourceConfidence : 0;
   const targetConfidence = typeof raw.targetConfidence === "number" ? raw.targetConfidence : 0;
   if (!relationType || !source || !target) return { kind: "skipped", reason: "invalid_llm_relation" };
-  if (deps.birthGateTypes.has("team") && (source.type === "team" || target.type === "team")) {
+  const linkOnly = fact.indexed_file_id ? await deps.isChatConversationSliceFile(fact.indexed_file_id) : false;
+  /**
+   * Team endpoints under the birth gate keep their terminal stamped skip for
+   * non-chat facts: reopening them would re-sweep the same outcome forever.
+   * Chat-slice facts run with `linkOnly` instead — existing teams resolve and
+   * the relation lands, unknown names suppress into the reopenable
+   * relation_endpoint_link_only skip so the sweep releases the fact once the
+   * team is confirmed from another source.
+   */
+  if (deps.birthGateTypes.has("team") && (source.type === "team" || target.type === "team") && !linkOnly) {
     return { kind: "skipped", reason: "team_conversational_birth_gated" };
   }
   if (!isHighConfidenceRelation(confidenceScore)) return { kind: "skipped", reason: "low_confidence_relation" };
@@ -59,8 +68,6 @@ export async function materializeLlmRelationFact(
   }
   const triggeredByUserId = deps.resolveOwner(fact);
   if (!triggeredByUserId) return { kind: "skipped_missing_owner", reason: "missing_fact_owner" };
-
-  const linkOnly = fact.indexed_file_id ? await deps.isChatConversationSliceFile(fact.indexed_file_id) : false;
 
   const sourceResult = await materializeRelationEndpoint(deps, fact, source, triggeredByUserId, "source", { linkOnly });
   if (sourceResult.kind === "suppressed_endpoint") return skippedForSuppressedEndpoint(sourceResult.reason);

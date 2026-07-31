@@ -18,13 +18,6 @@ export async function materializeLlmExtractedFact(
   if (!mentionType) {
     return { kind: "skipped", reason: "missing_or_invalid_mention_type" };
   }
-  /**
-   * A live team birth gate suppresses team CREATION from conversational
-   * evidence; it must not suppress the mention when the name already resolves
-   * to a live confirmed team. Routing the fact through the normal resolution
-   * path with `linkOnly` keeps creation and review-queue writes suppressed
-   * while confident matches still link and mint their mention.
-   */
   const teamBirthGated = mentionType === "team" && deps.birthGateTypes.has("team") && !deps.birthGateDryRun;
   const normalized = normalizeEntityMatchName(mentionType, fact.subject_name);
   if (!normalized) {
@@ -34,16 +27,29 @@ export async function materializeLlmExtractedFact(
   if (fileCount < deps.llmPromotionThreshold) {
     return { kind: "deferred_below_threshold", reason: "below_promotion_threshold" };
   }
+  /**
+   * Teams join the chat-slice-only check only while their birth gate is live:
+   * a chat-only team fact then runs the normal resolution path with `linkOnly`,
+   * so an existing live confirmed team gets its mention while creation and
+   * review-queue writes stay suppressed and the fact stays open until the team
+   * exists. A gated team fact with any non-chat evidence keeps the terminal
+   * stamped skip it always had — reopening it would put gmail/fireflies/linear
+   * team facts into an endless identical-outcome re-sweep.
+   */
   const chatSliceOnlyEvidence =
-    (mentionType === "person" || mentionType === "company" || mentionType === "tool") &&
+    (mentionType === "person" ||
+      mentionType === "company" ||
+      mentionType === "tool" ||
+      (mentionType === "team" && teamBirthGated)) &&
     (await deps.hasOnlyChatConversationSliceEvidence(normalized, mentionType));
+  if (teamBirthGated && !chatSliceOnlyEvidence) {
+    return { kind: "skipped", reason: "team_conversational_birth_gated" };
+  }
 
   if (mentionType === "person") {
     return materializePersonFact(deps, fact, { linkOnly: chatSliceOnlyEvidence });
   }
-  return materializeNonPersonLlmEntity(deps, fact, mentionType, {
-    linkOnly: chatSliceOnlyEvidence || teamBirthGated,
-  });
+  return materializeNonPersonLlmEntity(deps, fact, mentionType, { linkOnly: chatSliceOnlyEvidence });
 }
 
 export async function materializeNonPersonLlmEntity(

@@ -136,7 +136,10 @@ export interface SyncedItem {
   /**
    * Per-file email access list. Used when access varies per file
    * (e.g., Google Drive My Drive files with individual sharing).
-   * null → no per-file restrictions.
+   * null or absent → existing rows are left untouched.
+   * [] (explicit empty) → all existing rows are revoked; chat slices use
+   * this when a private channel turns public or no group member maps to an
+   * identity.
    */
   accessEmails?: string[] | null;
   /**

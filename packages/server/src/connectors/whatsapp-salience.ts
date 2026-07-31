@@ -645,11 +645,11 @@ async function syncedItemForKeptSlice(
       },
       /**
        * Every group is private-equivalent, so the membership record is always
-       * written. Participants whose identity is unknown contribute no email;
-       * the slice then stays restricted to its scope rather than becoming
-       * org-readable.
+       * written — explicitly empty when no participant maps to an identity,
+       * which clears stale rows and leaves the slice restricted to its scope.
+       * Unknown numbers never contribute an email.
        */
-      ...(rendered.participantEmails.length > 0 ? { accessEmails: rendered.participantEmails } : {}),
+      accessEmails: rendered.participantEmails,
     },
   };
 }

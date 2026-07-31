@@ -39,6 +39,13 @@ async function seedCorpus(db: Kysely<DB>): Promise<void> {
 }
 
 async function seedSliceFile(db: Kysely<DB>, id: string, platform: "slack" | "whatsapp" = "slack"): Promise<void> {
+  await seedFile(db, id, {
+    source: platform,
+    fileType: platform === "slack" ? SLACK_CONVERSATION_SLICE_FILE_TYPE : WHATSAPP_CONVERSATION_SLICE_FILE_TYPE,
+  });
+}
+
+async function seedFile(db: Kysely<DB>, id: string, opts: { source: string; fileType: string }): Promise<void> {
   await db
     .insertInto("indexed_files")
     .values({
@@ -46,9 +53,9 @@ async function seedSliceFile(db: Kysely<DB>, id: string, platform: "slack" | "wh
       connector_config_id: CONNECTOR_ID,
       provider_file_id: id,
       file_name: id,
-      file_type: platform === "slack" ? SLACK_CONVERSATION_SLICE_FILE_TYPE : WHATSAPP_CONVERSATION_SLICE_FILE_TYPE,
+      file_type: opts.fileType,
       content_category: "document",
-      source: platform,
+      source: opts.source,
       content_hash: `hash-${id}`,
       is_archived: 0,
       synced_at: "2026-07-30T12:00:00.000Z",
@@ -241,6 +248,94 @@ describe("chat-slice llm mentions", () => {
       expect((await factState(db, "slice-open")).materialized_at).not.toBeNull();
     },
   );
+
+  it("keeps the terminal stamp for a gated team fact with non-chat evidence", async () => {
+    await seedFile(db, "file-gmail-team", { source: "gmail", fileType: "email" });
+    await seedMention(db, "file-gmail-team", "Growth Pod", "team");
+
+    await sweep(db);
+
+    const teams = await db.selectFrom("entities").select("id").where("source_type", "=", "team").execute();
+    expect(teams).toEqual([]);
+    expect((await factState(db, "file-gmail-team")).materialized_at).not.toBeNull();
+  });
+
+  async function seedTeamRelation(db2: Kysely<DB>, fileId: string): Promise<void> {
+    await createIndexedFileFactRepository(db2).upsertFact({
+      indexedFileId: fileId,
+      connectorConfigId: CONNECTOR_ID,
+      createdByUserId: USER_ID,
+      contentHash: `hash-${fileId}`,
+      source: "llm_extraction",
+      factType: "llm_relation",
+      relation: "member_of",
+      subjectName: "Priya Patel",
+      subjectSource: "llm_extraction",
+      subjectSourceId: `${fileId}:relation:Priya Patel:Growth Pod`,
+      raw: {
+        contentHash: `hash-${fileId}`,
+        promptVersion: "llm-extraction-v8",
+        model: "gemini",
+        relationType: "member_of",
+        confidence: 0.99,
+        sourceConfidence: 0.99,
+        targetConfidence: 0.99,
+        source: { name: "Priya Patel", type: "person", variations: [] },
+        target: { name: "Growth Pod", type: "team", variations: [] },
+      },
+    });
+  }
+
+  it("keeps a chat team relation open until both endpoints exist, then writes the relationship", async () => {
+    await seedSliceFile(db, "slice-rel");
+    await seedTeamRelation(db, "slice-rel");
+
+    await sweep(db);
+
+    const relationFact = () =>
+      db
+        .selectFrom("indexed_file_facts")
+        .select("materialized_at")
+        .where("fact_type", "=", "llm_relation")
+        .executeTakeFirstOrThrow();
+    expect((await relationFact()).materialized_at).toBeNull();
+    await expect(db.selectFrom("entity_relationships").select("id").execute()).resolves.toEqual([]);
+
+    const entityRepo = createEntityRepository(db);
+    await entityRepo.upsertPersonEntity({
+      name: "Priya Patel",
+      email: "priya@example.com",
+      subtype: "external",
+      source: "team",
+      sourceId: "priya",
+    });
+    await entityRepo.upsertEntity({
+      name: "Growth Pod",
+      sourceType: "team",
+      subtype: "internal",
+      status: "confirmed",
+    });
+    await sweep(db);
+
+    const relationships = await db.selectFrom("entity_relationships").select(["relationship_type"]).execute();
+    expect(relationships.map((row) => row.relationship_type)).toEqual(["member_of"]);
+    expect((await relationFact()).materialized_at).not.toBeNull();
+  });
+
+  it("keeps the terminal stamp for a gated team relation with non-chat evidence", async () => {
+    await seedFile(db, "file-gmail-rel", { source: "gmail", fileType: "email" });
+    await seedTeamRelation(db, "file-gmail-rel");
+
+    await sweep(db);
+
+    await expect(db.selectFrom("entity_relationships").select("id").execute()).resolves.toEqual([]);
+    const fact = await db
+      .selectFrom("indexed_file_facts")
+      .select("materialized_at")
+      .where("fact_type", "=", "llm_relation")
+      .executeTakeFirstOrThrow();
+    expect(fact.materialized_at).not.toBeNull();
+  });
 
   it("releases a queued chat product fact when its review is confirmed", async () => {
     /**

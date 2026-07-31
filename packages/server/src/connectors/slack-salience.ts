@@ -465,22 +465,30 @@ async function resolveSlackAttendees(options: {
 }
 
 /**
- * Per-emission channel privacy lookup. `conversations.list` is paged once per
- * sync and cached; when it fails or omits a channel, privacy stays unknown and
- * the slice keeps scope-only access — writing membership rows for a channel
- * that might be public would widen visibility on a guess.
+ * Per-emission channel privacy lookup, deliberately tri-state.
+ * `conversations.list` is paged once per sync and cached. "private" writes the
+ * membership record; "public" writes an EXPLICIT empty record so a channel
+ * that flips private→public clears the external grants written while it was
+ * private; "unknown" (API failure or channel missing from the listing) leaves
+ * existing rows untouched — never writing on a guess, but also never wiping a
+ * legitimate frozen membership record because of one transient API failure.
  */
+type SlackChannelPrivacy = "private" | "public" | "unknown";
+
 function createChannelPrivacyLookup(facade: SlackIndexingFacade, logger: Logger) {
-  let privacyByChannelId: Promise<Map<string, boolean>> | null = null;
-  return async (channelId: string): Promise<boolean> => {
+  let privacyByChannelId: Promise<Map<string, boolean> | null> | null = null;
+  return async (channelId: string): Promise<SlackChannelPrivacy> => {
     privacyByChannelId ??= facade
       .listMemberChannels()
       .then((channels) => new Map(channels.map((channel) => [channel.id, channel.isPrivate])))
-      .catch((err) => {
-        logger.warn({ err }, "Slack channel privacy lookup failed; emitting slices without membership rows");
-        return new Map<string, boolean>();
+      .catch((err): null => {
+        logger.warn({ err }, "Slack channel privacy lookup failed; leaving membership records untouched");
+        return null;
       });
-    return (await privacyByChannelId).get(channelId) === true;
+    const byId = await privacyByChannelId;
+    const isPrivate = byId?.get(channelId);
+    if (isPrivate === undefined) return "unknown";
+    return isPrivate ? "private" : "public";
   };
 }
 
@@ -502,7 +510,7 @@ export async function* emitSlackSyncedItems(options: {
   const refreshedAfter = new Date(now.getTime() - refreshDays * 24 * 60 * 60_000).toISOString();
   const kept = await listSliceContexts(options.db, "kept", null, refreshedAfter);
   const rosterCache = new Map<string, SlackRosterSnapshot>();
-  const isPrivateChannel = createChannelPrivacyLookup(options.facade, options.logger);
+  const channelPrivacy = createChannelPrivacyLookup(options.facade, options.logger);
 
   for (const context of kept) {
     let roster = rosterCache.get(context.channelId);
@@ -559,13 +567,14 @@ export async function* emitSlackSyncedItems(options: {
       channelId: context.channelId,
     });
     /**
-     * Only private channels carry a membership record. A public channel is
-     * org-readable by design, so per-file rows would add nothing and would
-     * grant external roster members access they do not have today.
+     * Only private channels carry a membership record. Public channels emit
+     * an explicit empty record so a channel that flips private→public sheds
+     * the per-file grants written while it was private; unknown privacy emits
+     * nothing and leaves existing rows as they are.
      */
-    const membershipEmails = (await isPrivateChannel(context.channelId))
-      ? participantEmailsFromRoster(roster)
-      : undefined;
+    const privacy = await channelPrivacy(context.channelId);
+    const membershipEmails =
+      privacy === "private" ? participantEmailsFromRoster(roster) : privacy === "public" ? [] : undefined;
 
     yield {
       providerFileId: context.slice.id,
@@ -586,7 +595,7 @@ export async function* emitSlackSyncedItems(options: {
         label: `#${context.channelName}`,
         memberEmails: teammateEmails,
       },
-      ...(membershipEmails && membershipEmails.length > 0 ? { accessEmails: membershipEmails } : {}),
+      ...(membershipEmails !== undefined ? { accessEmails: membershipEmails } : {}),
     };
   }
 }
