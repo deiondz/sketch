@@ -1,5 +1,6 @@
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createEntityRepository } from "../db/repositories/entities";
 import { createIndexedFileFactRepository, upsertLlmTaskFact } from "../db/repositories/indexed-file-facts";
 import type { DB } from "../db/schema";
 import { createTestDb } from "../test-utils";
@@ -220,6 +221,97 @@ describe("emitFactsForSyncedItem", () => {
       .where("fact_type", "=", "llm_task")
       .executeTakeFirstOrThrow();
     expect(fact).toEqual({ last_seen_sync_run_id: "run-1", deleted_at: null });
+  });
+
+  it("retires chat attendee facts and rebuilds mentions when a sender identity changes", async () => {
+    const factRepo = createIndexedFileFactRepository(db);
+    const emit = (attendees: Array<{ name: string; email: string }>) =>
+      emitFactsForSyncedItem({
+        db,
+        factRepo,
+        connector: testConnector,
+        connectorType: "slack",
+        factContext: {
+          connectorConfigId: "connector-1",
+          createdByUserId: "user-1",
+          lastSeenSyncRunId: "run-1",
+        },
+        item: { ...baseItem, attendees },
+        indexedFileId: "file-1",
+        contentChanged: false,
+      });
+
+    await emit([{ name: "Old Identity", email: "old@example.com" }]);
+    await db
+      .updateTable("indexed_file_facts")
+      .set({ materialized_at: new Date().toISOString() })
+      .where("fact_type", "=", "attendee")
+      .execute();
+    const oldEntity = await createEntityRepository(db).upsertPersonEntity({
+      name: "Old Identity",
+      email: "old@example.com",
+      subtype: "external",
+      source: "slack",
+      sourceId: "old-identity",
+    });
+    await db
+      .insertInto("entity_mentions")
+      .values({
+        id: "mention-old",
+        entity_id: oldEntity.id,
+        indexed_file_id: "file-1",
+        confidence: "EXTRACTED",
+        source: "slack_attendee",
+        relation: "attended",
+        mentioned_at: new Date().toISOString(),
+      })
+      .execute();
+
+    await emit([{ name: "New Identity", email: "new@example.com" }]);
+
+    const facts = await db
+      .selectFrom("indexed_file_facts")
+      .select(["subject_email", "deleted_at", "materialized_at"])
+      .where("fact_type", "=", "attendee")
+      .orderBy("subject_email", "asc")
+      .execute();
+    expect(facts.map((f) => [f.subject_email, f.deleted_at !== null, f.materialized_at])).toEqual([
+      ["new@example.com", false, null],
+      ["old@example.com", true, null],
+    ]);
+    await expect(
+      db.selectFrom("entity_mentions").select("id").where("source", "=", "slack_attendee").execute(),
+    ).resolves.toEqual([]);
+  });
+
+  it("leaves attendee facts of snapshot connectors alone when identities shift", async () => {
+    const factRepo = createIndexedFileFactRepository(db);
+    const emit = (attendees: Array<{ name: string; email: string }>) =>
+      emitFactsForSyncedItem({
+        db,
+        factRepo,
+        connector: testConnector,
+        connectorType: "fireflies",
+        factContext: {
+          connectorConfigId: "connector-1",
+          createdByUserId: "user-1",
+          lastSeenSyncRunId: "run-1",
+        },
+        item: { ...baseItem, attendees },
+        indexedFileId: "file-1",
+        contentChanged: false,
+      });
+
+    await emit([{ name: "Old Identity", email: "old@example.com" }]);
+    await emit([{ name: "New Identity", email: "new@example.com" }]);
+
+    const facts = await db
+      .selectFrom("indexed_file_facts")
+      .select(["subject_email", "deleted_at"])
+      .where("fact_type", "=", "attendee")
+      .execute();
+    expect(facts.every((f) => f.deleted_at === null)).toBe(true);
+    expect(facts).toHaveLength(2);
   });
 });
 

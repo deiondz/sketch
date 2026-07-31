@@ -1,7 +1,11 @@
 import type { Kysely } from "kysely";
 import { upsertCommitmentFact } from "../db/repositories/commitments";
 import { upsertDecisionFactsForFile } from "../db/repositories/decisions";
-import type { createIndexedFileFactRepository } from "../db/repositories/indexed-file-facts";
+import {
+  type UpsertIndexedFileFactInput,
+  buildIndexedFileFactKey,
+  type createIndexedFileFactRepository,
+} from "../db/repositories/indexed-file-facts";
 import type { DB } from "../db/schema";
 import { normalizeRelationType } from "../entities/graph";
 import { emitDocumentDerivedFacts, sortDocumentParentRefs } from "./document-facts";
@@ -162,6 +166,7 @@ export async function emitFactsForSyncedItem({
   }
 
   if (item.attendees) {
+    const emittedAttendeeKeys = new Set<string>();
     for (const attendee of item.attendees) {
       if (emitCorrespondentFacts) {
         await seedCorrespondentPerson({
@@ -174,7 +179,7 @@ export async function emitFactsForSyncedItem({
           contentHash: item.contentHash,
         });
       } else {
-        await seedAttendeePerson({
+        const factKey = await seedAttendeePerson({
           factRepo,
           factContext,
           connectorType,
@@ -183,7 +188,11 @@ export async function emitFactsForSyncedItem({
           indexedFileId,
           contentHash: item.contentHash,
         });
+        if (factKey) emittedAttendeeKeys.add(factKey);
       }
+    }
+    if ((connectorType === "slack" || connectorType === "whatsapp") && !emitCorrespondentFacts && db) {
+      await reconcileChatAttendeeFacts(db, factRepo, connectorType, indexedFileId, emittedAttendeeKeys);
     }
   }
 
@@ -300,6 +309,46 @@ export async function emitFactsForSyncedItem({
   }
 }
 
+/**
+ * Chat sender identities can change between re-emissions of the SAME
+ * transcript (a WhatsApp number gets mapped to a different person, a Slack
+ * profile email changes), and chat is not a complete-snapshot connector, so
+ * connector-level reconciliation never retires the obsolete attendee fact.
+ * Tombstone facts outside the just-emitted set, and when anything was
+ * tombstoned rebuild the file's attendee mentions from scratch: delete the
+ * `<connector>_attendee` mentions and reopen the surviving facts so the next
+ * materialization sweep re-mints only current identities. Both steps run only
+ * when the identity set actually changed, so steady-state re-emissions do no
+ * extra work. Meeting/email connectors are excluded — their participant lists
+ * are immutable snapshots of the source document.
+ */
+async function reconcileChatAttendeeFacts(
+  db: Kysely<DB>,
+  factRepo: IndexedFileFactRepository,
+  connectorType: ConnectorType,
+  indexedFileId: string,
+  emittedFactKeys: Set<string>,
+): Promise<void> {
+  const reconcile = await factRepo.reconcileStaleFacts(
+    { kind: "file", indexedFileId, source: connectorType, factType: "attendee" },
+    emittedFactKeys,
+  );
+  if (reconcile.tombstoned === 0) return;
+  await db
+    .deleteFrom("entity_mentions")
+    .where("indexed_file_id", "=", indexedFileId)
+    .where("source", "=", `${connectorType}_attendee`)
+    .execute();
+  await db
+    .updateTable("indexed_file_facts")
+    .set({ materialized_at: null, materialization_attempts: 0 })
+    .where("indexed_file_id", "=", indexedFileId)
+    .where("source", "=", connectorType)
+    .where("fact_type", "=", "attendee")
+    .where("deleted_at", "is", null)
+    .execute();
+}
+
 interface SeedAttendeePersonParams {
   factRepo: IndexedFileFactRepository;
   factContext: SyncFactContext;
@@ -318,10 +367,10 @@ async function seedAttendeePerson({
   providerFileId,
   indexedFileId,
   contentHash,
-}: SeedAttendeePersonParams): Promise<void> {
+}: SeedAttendeePersonParams): Promise<string | null> {
   const subjectName = attendee.name ?? displayNameFromEmail(attendee.email);
-  if (!subjectName) return;
-  await factRepo.upsertFact({
+  if (!subjectName) return null;
+  const factInput: UpsertIndexedFileFactInput = {
     ...factContext,
     indexedFileId,
     contentHash,
@@ -334,7 +383,9 @@ async function seedAttendeePerson({
     subjectSourceId: `${providerFileId}:${attendee.email ?? subjectName}`,
     contextSnippet: `Attended ${providerFileId}`,
     raw: { providerFileId, attendee },
-  });
+  };
+  await factRepo.upsertFact(factInput);
+  return buildIndexedFileFactKey(factInput);
 }
 
 interface SeedCorrespondentPersonParams {
