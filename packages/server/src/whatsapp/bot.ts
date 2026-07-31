@@ -62,6 +62,8 @@ const RECONNECT_MAX_MS = 300_000;
 const QUARANTINE_PAUSE_MS = 60 * 60_000;
 const RECONNECT_FACTOR = 1.8;
 const RECONNECT_JITTER = 0.25;
+/** Matches the gateway's fast path so a protocol restart costs the same in either mode. */
+const FAST_RECONNECT_MS = 1_000;
 const GROUP_META_TTL_MS = 5 * 60_000;
 const GROUP_SYNC_THROTTLE_MS = 5 * 60_000;
 
@@ -200,6 +202,14 @@ export interface WhatsAppBotConfig {
   reconnectGuard?: WhatsAppReconnectGuard;
   /** Overridable so tests can drive quarantine timing without wall-clock waits. */
   quarantinePauseMs?: number;
+  /**
+   * Overridable so tests never reach the network.
+   *
+   * The forced refresh on the boot and resume probes calls `fetchLatestBaileysVersion`, which is a
+   * real HTTP request to GitHub. Left un-stubbed it made the probe tests fail intermittently under
+   * full-suite load — a timing flake with nothing to do with what they assert.
+   */
+  fetchWaVersion?: (options?: { forceRefresh?: boolean }) => Promise<WAVersion | undefined>;
 }
 
 export class WhatsAppBot {
@@ -216,6 +226,7 @@ export class WhatsAppBot {
   private beforeSocketOpen?: () => Promise<void>;
   private reconnectGuard?: WhatsAppReconnectGuard;
   private quarantinePauseMs: number;
+  private fetchWaVersion: (options?: { forceRefresh?: boolean }) => Promise<WAVersion | undefined>;
   /** Socket generation whose next close we caused ourselves, so it is not counted as a failure. */
   private intentionalCloseGeneration: number | null = null;
   /** Bumped by every teardown so an in-flight createSocket can tell it has been superseded. */
@@ -261,6 +272,7 @@ export class WhatsAppBot {
     this.beforeSocketOpen = config.beforeSocketOpen;
     this.reconnectGuard = config.reconnectGuard;
     this.quarantinePauseMs = config.quarantinePauseMs ?? QUARANTINE_PAUSE_MS;
+    this.fetchWaVersion = config.fetchWaVersion ?? getWaVersion;
   }
 
   onMessage(handler: WhatsAppMessageHandler): void {
@@ -287,7 +299,12 @@ export class WhatsAppBot {
 
     if (await this.blockedByQuarantine("start", { allowBootProbe: true })) return true;
 
-    await this.createSocket();
+    /**
+     * A socket that cannot be built must not take boot down with it. Lease contention or a failing
+     * auth-state factory is a WhatsApp-shaped problem, and the tenant's Slack, HTTP and scheduler
+     * surfaces have no reason to die with it — `safeCreateSocket` logs and arms a retry instead.
+     */
+    await this.safeCreateSocket();
     return true;
   }
 
@@ -335,7 +352,7 @@ export class WhatsAppBot {
 
     const authState = await this.authStateFactory();
     this.authState = authState;
-    const version = await getWaVersion();
+    const version = await this.fetchWaVersion();
 
     const socket = makeWASocket({
       version: version as WAVersion,
@@ -502,10 +519,15 @@ export class WhatsAppBot {
   /**
    * Gate for every path that opens a socket. Returns true when the caller must not proceed.
    *
-   * A restart stays a cure, but keyed to a persisted `last_probe_at` rather than to process start:
-   * in gateway mode every respawned child calls `start()`, so keying on that would let a
-   * crash-looping child fire an "immediate" probe on every restart, each with a forced version
-   * fetch. `allowBootProbe` is therefore only passed by boot.
+   * A restart stays a cure, but rate-limited by a persisted `last_probe_at` rather than keyed to
+   * process start: in gateway mode every respawned child calls `start()`, so keying on that would
+   * let a crash-looping child fire an "immediate" probe on every restart, each with a forced
+   * version fetch. `allowBootProbe` is therefore only passed by boot.
+   *
+   * The bound is elapsed time, not the presence of a value. Keying it on `last_probe_at === null`
+   * was self-defeating: a failed probe re-enters quarantine, and clearing the column on every
+   * pause re-armed the probe that had just failed, so a restart loop still got one probe and one
+   * version fetch per restart — the exact behaviour this is meant to prevent.
    */
   private async blockedByQuarantine(reason: string, options: { allowBootProbe?: boolean } = {}): Promise<boolean> {
     const now = Date.now();
@@ -514,17 +536,25 @@ export class WhatsAppBot {
 
     if (options.allowBootProbe && this.reconnectGuard) {
       const state = await this.reconnectGuard.read();
+      const lastProbeMs = state.lastProbeAt ? Date.parse(state.lastProbeAt) : Number.NaN;
       /**
-       * Entering quarantine clears `last_probe_at`, so a non-null value means a probe has already
-       * run against *this* pause. Comparing against `paused_until` instead would compare a probe
-       * time to a future deadline and always read as "not yet probed".
+       * Unparseable or absent means no probe is on record, which is a genuine first boot into this
+       * quarantine. Otherwise one probe per pause window, however often the process restarts.
        */
-      if (state.lastProbeAt === null) {
-        this.logger.info({ reason }, "WhatsApp quarantined — running one boot probe with a forced version refresh");
+      const sinceLastProbeMs = Number.isFinite(lastProbeMs) ? now - lastProbeMs : Number.POSITIVE_INFINITY;
+      if (sinceLastProbeMs >= this.quarantinePauseMs) {
+        this.logger.info(
+          { reason, sinceLastProbeMs: Number.isFinite(sinceLastProbeMs) ? sinceLastProbeMs : null },
+          "WhatsApp quarantined — running one boot probe with a forced version refresh",
+        );
         await this.reconnectGuard.recordProbe(new Date(now).toISOString());
-        await getWaVersion({ forceRefresh: true });
+        await this.fetchWaVersion({ forceRefresh: true });
         return false;
       }
+      this.logger.info(
+        { reason, sinceLastProbeMs },
+        "WhatsApp quarantined — skipping the boot probe, one already ran in this pause window",
+      );
     }
 
     this.logger.info(
@@ -568,7 +598,7 @@ export class WhatsAppBot {
       }
       if (await this.blockedByQuarantine("resume-probe")) return;
       if (this.reconnectGuard) await this.reconnectGuard.recordProbe(new Date().toISOString());
-      await getWaVersion({ forceRefresh: true });
+      await this.fetchWaVersion({ forceRefresh: true });
       await this.safeCreateSocket();
     } catch (err) {
       if (this.stopping) return;
@@ -605,6 +635,16 @@ export class WhatsAppBot {
     if (!countsAsFailure(disconnectClass)) {
       /** Watchdog closes and protocol restarts are not failures, so a quiet tenant cannot drift into quarantine. */
       this.consecutiveFailures = 0;
+      /**
+       * A protocol-mandated restart is routine — it is how pairing completes — so it keeps a short
+       * fixed delay and drops the attempt counter rather than inheriting the failure backoff. The
+       * gateway path already did this; without it the in-process path made first pairing look hung
+       * for minutes once a few earlier attempts had grown the curve.
+       */
+      if (disconnectClass === "fast") {
+        this.reconnectAttempt = 0;
+        return this.reconnectDelayMs?.(statusCode, 1) ?? FAST_RECONNECT_MS;
+      }
       return this.reconnectDelayMs?.(statusCode, this.reconnectAttempt + 1) ?? this.backoffDelay();
     }
 
@@ -957,7 +997,7 @@ export class WhatsAppBot {
       return;
     }
     this.authState = authState;
-    const version = await getWaVersion();
+    const version = await this.fetchWaVersion();
     if (superseded()) {
       this.logger.info("Abandoning WhatsApp socket creation — superseded during version lookup");
       return;

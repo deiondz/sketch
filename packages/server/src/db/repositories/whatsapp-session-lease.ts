@@ -319,6 +319,11 @@ export function createWhatsAppSessionLeaseRepository(
    * Records a quarantine pause. Written before the caller releases or loses the lease so a pause
    * that races lease loss cannot silently no-op and leave a respawned owner hammering; the fence
    * check is deliberately omitted for that reason, and the singleton row makes it safe.
+   *
+   * `last_probe_at` is deliberately left alone. Clearing it here re-armed the boot probe on every
+   * pause, and since a failed probe immediately re-enters quarantine, the probe kept re-arming
+   * itself — a restart loop got one immediate probe and one forced version fetch per restart.
+   * Only a genuine fresh start (`clearQuarantine`, logout, history reset) resets the probe clock.
    */
   async function pauseReconnects(params: {
     pausedUntil: string;
@@ -334,8 +339,6 @@ export function createWhatsAppSessionLeaseRepository(
             paused_until: params.pausedUntil,
             last_error: params.lastError,
             consecutive_failures: params.consecutiveFailures,
-            /** Arms the one-shot boot probe for this pause. */
-            last_probe_at: null,
           })
           .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
           .execute();
