@@ -1145,12 +1145,14 @@ describe("resolveSelfCompanyEntityIds", () => {
     };
     await seedCompany("company-meta", "Meta");
     await seedCompany("company-meta-platforms", "Meta Platforms");
+    await seedCompany("company-meta-inc", "Meta, Inc.");
     await seedCompany("company-metadata", "Metadata Inc");
 
     const selfCompanyIds = await resolveSelfCompanyEntityIds(db, "Meta");
 
     expect(selfCompanyIds.has("company-meta")).toBe(true);
     expect(selfCompanyIds.has("company-meta-platforms")).toBe(true);
+    expect(selfCompanyIds.has("company-meta-inc")).toBe(true);
     expect(selfCompanyIds.has("company-metadata")).toBe(false);
   });
 });
@@ -1266,6 +1268,36 @@ describe("buildDailyBriefSkeleton", () => {
 
     expect(first).toEqual(second);
     expect(first.todos.length).toBeGreaterThan(0);
+  });
+
+  /**
+   * A connector write that lands after windowEnd (the run instant) but
+   * before the evidence query executes must not count: recency would then
+   * depend on when the query ran, not on the window, breaking same-anchor
+   * determinism. A structural task whose only evidence is post-window has no
+   * usable visible evidence and drops from the pool entirely.
+   */
+  it("ignores task evidence dated after windowEnd", async () => {
+    await seedAssignedTask("task-late", "2026-06-24T18:00:00.000Z");
+    await db
+      .updateTable("indexed_files")
+      .set({ source_updated_at: "2026-06-25T09:00:00.000Z" })
+      .where("id", "=", "task-late-evidence-file")
+      .execute();
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    expect(skeleton.todos.filter((item) => item.structuredPayload?.taskId === "task-late")).toEqual([]);
   });
 
   /** dueAt is 15 days before NOW_FOR_SKELETON, well past the 14-day overdue threshold. */

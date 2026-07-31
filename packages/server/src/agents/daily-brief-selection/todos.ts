@@ -214,43 +214,57 @@ export interface TodoEvidenceEntry {
   activityAt: string | null;
 }
 
+const QUERY_CHUNK = 500;
+
 /**
- * Loads task_evidence for every candidate task in one query, then filters the
- * files through the reader's visibility - this is the only source of truth
- * for both "moved" (evidence-based movement) and "latest evidence" recency,
- * so neither can leak activity on a file the reader cannot see. Rows come
- * back ordered by activity desc so each task's list is already recency-order
- * (its head is the latest visible evidence) without a second query later for
- * display.
+ * Loads task_evidence for every candidate task (chunked - a large Jira or
+ * Linear import can put thousands of tasks in the pool, past SQLite's bound
+ * variable limit), then filters the files through the reader's visibility -
+ * this is the only source of truth for both "moved" (evidence-based
+ * movement) and "latest evidence" recency, so neither can leak activity on a
+ * file the reader cannot see. Entries after `windowEnd` (a connector write
+ * that landed between the run instant and this query) are dropped entirely:
+ * counting them would make recency depend on when the query executed rather
+ * than on the window, breaking same-anchor determinism.
  */
 async function loadVisibleTaskEvidence(
   db: Kysely<DB>,
   taskIds: string[],
   contentUserEmails: string[] | undefined,
+  windowEnd: string,
 ): Promise<Map<string, TodoEvidenceEntry[]>> {
   const byTask = new Map<string, TodoEvidenceEntry[]>();
-  if (taskIds.length === 0) return byTask;
-  const rows = await db
-    .selectFrom("task_evidence as te")
-    .innerJoin("indexed_files as f", "f.id", "te.ref_id")
-    .select([
-      "te.task_id",
-      "f.id as file_id",
-      sql<string | null>`coalesce(f.source_updated_at, f.source_created_at)`.as("activity_at"),
-    ])
-    .where("te.kind", "=", "file")
-    .where("te.task_id", "in", taskIds)
-    .orderBy(sql`coalesce(f.source_updated_at, f.source_created_at)`, "desc")
-    .orderBy("f.id", "asc")
-    .execute();
+  const uniqueTaskIds = [...new Set(taskIds)];
+  if (uniqueTaskIds.length === 0) return byTask;
+  const rows: Array<{ task_id: string; file_id: string; activity_at: string | null }> = [];
+  for (let i = 0; i < uniqueTaskIds.length; i += QUERY_CHUNK) {
+    const chunk = uniqueTaskIds.slice(i, i + QUERY_CHUNK);
+    rows.push(
+      ...(await db
+        .selectFrom("task_evidence as te")
+        .innerJoin("indexed_files as f", "f.id", "te.ref_id")
+        .select([
+          "te.task_id",
+          "f.id as file_id",
+          sql<string | null>`coalesce(f.source_updated_at, f.source_created_at)`.as("activity_at"),
+        ])
+        .where("te.kind", "=", "file")
+        .where("te.task_id", "in", chunk)
+        .execute()),
+    );
+  }
   if (rows.length === 0) return byTask;
-  const visibleFileIds = await filterDirectlyAccessibleFileIds(
-    db,
-    [...new Set(rows.map((row) => row.file_id))],
-    contentUserEmails,
-  );
+  const uniqueFileIds = [...new Set(rows.map((row) => row.file_id))];
+  const visibleFileIds = new Set<string>();
+  for (let i = 0; i < uniqueFileIds.length; i += QUERY_CHUNK) {
+    const chunk = uniqueFileIds.slice(i, i + QUERY_CHUNK);
+    for (const fileId of await filterDirectlyAccessibleFileIds(db, chunk, contentUserEmails)) {
+      visibleFileIds.add(fileId);
+    }
+  }
   for (const row of rows) {
     if (!visibleFileIds.has(row.file_id)) continue;
+    if (row.activity_at !== null && row.activity_at > windowEnd) continue;
     const list = byTask.get(row.task_id) ?? [];
     list.push({ fileId: row.file_id, activityAt: row.activity_at });
     byTask.set(row.task_id, list);
@@ -325,6 +339,7 @@ async function loadTodoTaskRows(input: {
     db,
     rows.map((row) => row.id),
     input.contentUserEmails,
+    input.windowEnd,
   );
 
   /**

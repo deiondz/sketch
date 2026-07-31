@@ -439,8 +439,10 @@ export async function resolveSelfCompanyEntityIds(db: Kysely<DB>, orgName: strin
      * Word-boundary matching in TypeScript, not SQL LIKE: `LIKE 'meta%'`
      * would also swallow an unrelated customer named "Metadata Inc", and a
      * `%`/`_` inside the configured org name would act as a wildcard. A
-     * company is the org itself only when its name IS the org name or
-     * starts with it at a word boundary ("CanvasX" matches "CanvasX AI").
+     * company is the org itself only when its name IS the org name or the
+     * character after the org prefix is a non-alphanumeric boundary
+     * ("CanvasX" matches "CanvasX AI" and "CanvasX, Inc.", never
+     * "CanvasXpress").
      */
     const rows = await db
       .selectFrom("entities")
@@ -450,7 +452,9 @@ export async function resolveSelfCompanyEntityIds(db: Kysely<DB>, orgName: strin
       .execute();
     for (const row of rows) {
       const name = row.name.trim().toLowerCase();
-      if (name === normalizedOrgName || name.startsWith(`${normalizedOrgName} `)) out.add(row.id);
+      if (!name.startsWith(normalizedOrgName)) continue;
+      const boundary = name.charAt(normalizedOrgName.length);
+      if (boundary === "" || !/[a-z0-9]/.test(boundary)) out.add(row.id);
     }
   }
   return out;
