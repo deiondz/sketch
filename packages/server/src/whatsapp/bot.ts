@@ -115,6 +115,17 @@ export type WhatsAppHistoryMessagesHandler = (
   metadata: WhatsAppHistoryBatchMetadata,
 ) => Promise<WhatsAppHistoryBatchResult>;
 
+/**
+ * Live socket lifecycle, tracked locally rather than inferred from Baileys.
+ *
+ * `sock.user` is a getter over persisted credentials, so it reports a paired account as present
+ * throughout a total outage — the sensor that kept the 2026-07-29 canvas-ai incident silent for
+ * eight hours. Several lifecycle points (`stop`, `disconnect`, `cancelPairing`) also change
+ * reality without producing a useful Baileys event, so state is assigned synchronously at each
+ * one. Mirrors `setSocketState` in gateway/main.ts, whose liveness has always been honest.
+ */
+export type WhatsAppSocketLifecycleState = "connecting" | "open" | "closed";
+
 export interface PairingCallbacks {
   onQr: (qr: string) => Promise<void>;
   onConnected: (phoneNumber: string) => Promise<void>;
@@ -163,6 +174,10 @@ export class WhatsAppBot {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private activeSocketGeneration = 0;
+  private socketState: WhatsAppSocketLifecycleState = "closed";
+  private socketStateGeneration = 0;
+  private lastCloseStatusCode: number | undefined;
+  private lastCloseAt: string | null = null;
   private stopping = false;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private lastMessageAt = 0;
@@ -198,9 +213,12 @@ export class WhatsAppBot {
   }
 
   /**
-   * Check if WhatsApp creds exist in DB.
-   * If yes, connect automatically. If no, skip — wait for /whatsapp/pair.
-   * Returns true if connected, false if waiting for pairing.
+   * Launches a socket when a session is on file, otherwise waits for /whatsapp/pair.
+   *
+   * Returns whether the tenant is *paired*, not whether the socket opened — it returns as soon as
+   * the socket is launched, and opening happens asynchronously. Callers wanting liveness must read
+   * `isConnected`; treating this return value as "connected" is what produced a startup log
+   * claiming success while nothing had connected.
    */
   async start(): Promise<boolean> {
     if (!(await this.isPaired())) {
@@ -264,6 +282,7 @@ export class WhatsAppBot {
     this.sock = socket;
     this.activeSocketGeneration += 1;
     const socketGeneration = this.activeSocketGeneration;
+    this.setSocketState("connecting", socketGeneration);
 
     socket.ev.on("creds.update", authState.saveCreds);
     this.registerGroupEventHandlers(socket, socketGeneration);
@@ -299,6 +318,7 @@ export class WhatsAppBot {
         }
 
         if (connection === "open") {
+          this.setSocketState("open", socketGeneration);
           this.logger.info({ socketGeneration }, "WhatsApp connected after pairing");
           this.reconnectAttempt = 0;
           this.registerMessageHandler(socket, socketGeneration);
@@ -313,6 +333,7 @@ export class WhatsAppBot {
         if (connection === "close") {
           const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
           const errorMsg = lastDisconnect?.error?.message ?? "";
+          this.setSocketState("closed", socketGeneration, { statusCode });
           if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
 
           if (statusCode === DisconnectReason.restartRequired) {
@@ -378,6 +399,7 @@ export class WhatsAppBot {
   }
 
   cancelPairing(): void {
+    this.setSocketState("closed", this.activeSocketGeneration);
     try {
       this.sock?.ws?.close();
     } catch {
@@ -385,10 +407,32 @@ export class WhatsAppBot {
     }
   }
 
+  /**
+   * Records live socket state, ignoring writes from a socket the bot no longer owns so a late
+   * event from a superseded generation cannot resurrect stale liveness.
+   */
+  private setSocketState(
+    next: WhatsAppSocketLifecycleState,
+    socketGeneration: number,
+    details: { statusCode?: number } = {},
+  ): void {
+    if (socketGeneration < this.socketStateGeneration) {
+      this.logger.debug({ socketGeneration, next }, "Ignoring WhatsApp socket state from stale generation");
+      return;
+    }
+    this.socketStateGeneration = socketGeneration;
+    this.socketState = next;
+    if (next === "closed") {
+      this.lastCloseStatusCode = details.statusCode;
+      this.lastCloseAt = new Date().toISOString();
+    }
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     this.clearReconnectTimer();
     this.stopWatchdog();
+    this.setSocketState("closed", this.activeSocketGeneration);
     if (this.sock) {
       this.sock.end(undefined);
       this.sock = null;
@@ -404,6 +448,7 @@ export class WhatsAppBot {
     this.stopping = true;
     this.clearReconnectTimer();
     this.stopWatchdog();
+    this.setSocketState("closed", this.activeSocketGeneration);
     if (this.sock) {
       this.sock.end(undefined);
       this.sock = null;
@@ -421,8 +466,22 @@ export class WhatsAppBot {
     return this.sock !== null;
   }
 
+  /**
+   * True only while the socket is actually open. Previously read `sock.user`, which is a getter
+   * over persisted credentials and therefore reported a paired account as connected throughout an
+   * outage. For "is a session on file?" use `isPaired`.
+   */
   get isConnected(): boolean {
-    return this.sock?.user !== undefined;
+    return this.socketState === "open";
+  }
+
+  get liveSocketState(): WhatsAppSocketLifecycleState {
+    return this.socketState;
+  }
+
+  /** Status code and time of the most recent close, for classifying failures and for diagnosis. */
+  get lastClose(): { statusCode: number | undefined; at: string | null } {
+    return { statusCode: this.lastCloseStatusCode, at: this.lastCloseAt };
   }
 
   get phoneNumber(): string | null {
@@ -639,6 +698,7 @@ export class WhatsAppBot {
 
     this.activeSocketGeneration = socketGeneration;
     this.sock = socket;
+    this.setSocketState("connecting", socketGeneration);
     socket.ev.on("creds.update", authState.saveCreds);
     this.registerConnectionHandler(socket, authState, socketGeneration);
     this.registerMessageHandler(socket, socketGeneration);
@@ -662,6 +722,7 @@ export class WhatsAppBot {
 
       if (connection === "open") {
         this.clearReconnectTimer();
+        this.setSocketState("open", socketGeneration);
         this.logger.info({ socketGeneration }, "WhatsApp connected");
         this.reconnectAttempt = 0;
         await this.onConnectionOpen?.(socketGeneration);
@@ -670,6 +731,7 @@ export class WhatsAppBot {
 
       if (connection === "close") {
         const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+        this.setSocketState("closed", socketGeneration, { statusCode });
         if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
 
         if (statusCode === DisconnectReason.loggedOut) {
