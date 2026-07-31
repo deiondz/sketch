@@ -299,6 +299,37 @@ describe("emitFactsForSyncedItem", () => {
         mentioned_at: new Date().toISOString(),
       })
       .execute();
+    await db
+      .insertInto("indexed_files")
+      .values({
+        id: "file-2",
+        connector_config_id: "connector-1",
+        provider_file_id: "file-2",
+        file_name: "file-2",
+        file_type: "meeting_transcript",
+        content_category: "document",
+        source: "fireflies",
+        synced_at: new Date().toISOString(),
+      })
+      .execute();
+    await domainsRepo.upsertDomainObservation({
+      domain: "onlyhere.com",
+      proposedCompanyName: "Onlyhere",
+      observedPersonEntityId: oldEntity.id,
+      evidenceFileId: "file-1",
+    });
+    await domainsRepo.upsertDomainObservation({
+      domain: "shared.com",
+      proposedCompanyName: "Shared",
+      observedPersonEntityId: oldEntity.id,
+      evidenceFileId: "file-1",
+    });
+    await domainsRepo.upsertDomainObservation({
+      domain: "shared.com",
+      proposedCompanyName: "Shared",
+      observedPersonEntityId: oldEntity.id,
+      evidenceFileId: "file-2",
+    });
 
     await emit([{ name: "New Identity", email: "new@example.com" }]);
 
@@ -321,6 +352,14 @@ describe("emitFactsForSyncedItem", () => {
     await expect(db.selectFrom("entity_relationship_evidence").select("id").execute()).resolves.toEqual([]);
     const relationships = await db.selectFrom("entity_relationships").select("relationship_type").execute();
     expect(relationships.map((row) => row.relationship_type)).toEqual(["works_at"]);
+    const observations = await db
+      .selectFrom("entity_candidates")
+      .select(["domain", "evidence_file_ids"])
+      .where("type", "=", "domain_observation")
+      .execute();
+    expect(observations.map((row) => [row.domain, row.evidence_file_ids])).toEqual([
+      ["shared.com", JSON.stringify(["file-2"])],
+    ]);
   });
 
   it("leaves attendee facts of snapshot connectors alone when identities shift", async () => {

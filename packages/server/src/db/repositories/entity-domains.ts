@@ -626,6 +626,44 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
           .execute();
       });
     },
+
+    /**
+     * Withdraw one file's contribution from every pending domain observation,
+     * used when a chat slice's attendee identities are corrected and the
+     * file's evidence must be rebuilt. A row whose evidence came only from
+     * this file is deleted outright — re-materialization of the corrected
+     * attendees re-creates it with current identities. A row with evidence
+     * from other files keeps its observed-person list: the flattened
+     * (people[], files[]) schema cannot attribute a person to a specific
+     * file, so cross-file rows shed only the file reference. Runs on the
+     * caller's connection so it can participate in an enclosing transaction.
+     */
+    async removeDomainObservationEvidenceFile(indexedFileId: string): Promise<void> {
+      const rows = await db
+        .selectFrom("entity_candidates")
+        .selectAll()
+        .where("type", "=", "domain_observation")
+        .where("evidence_file_ids", "like", `%"${indexedFileId}"%`)
+        .execute();
+      const now = new Date().toISOString();
+      for (const row of rows) {
+        const files = parseJsonArray(row.evidence_file_ids).filter((id) => id !== indexedFileId);
+        const seenFiles = parseJsonArray(row.seen_file_ids).filter((id) => id !== indexedFileId);
+        if (files.length === 0) {
+          await db.deleteFrom("entity_candidates").where("id", "=", row.id).execute();
+          continue;
+        }
+        await db
+          .updateTable("entity_candidates")
+          .set({
+            evidence_file_ids: JSON.stringify(files),
+            seen_file_ids: JSON.stringify(seenFiles),
+            updated_at: now,
+          })
+          .where("id", "=", row.id)
+          .execute();
+      }
+    },
   };
 }
 

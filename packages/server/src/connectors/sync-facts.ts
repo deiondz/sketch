@@ -1,10 +1,11 @@
 import type { Kysely } from "kysely";
 import { upsertCommitmentFact } from "../db/repositories/commitments";
 import { upsertDecisionFactsForFile } from "../db/repositories/decisions";
+import { createEntityDomainsRepository } from "../db/repositories/entity-domains";
 import {
   type UpsertIndexedFileFactInput,
   buildIndexedFileFactKey,
-  type createIndexedFileFactRepository,
+  createIndexedFileFactRepository,
 } from "../db/repositories/indexed-file-facts";
 import type { DB } from "../db/schema";
 import { normalizeRelationType } from "../entities/graph";
@@ -192,7 +193,7 @@ export async function emitFactsForSyncedItem({
       }
     }
     if ((connectorType === "slack" || connectorType === "whatsapp") && !emitCorrespondentFacts && db) {
-      await reconcileChatAttendeeFacts(db, factRepo, connectorType, indexedFileId, emittedAttendeeKeys);
+      await reconcileChatAttendeeFacts(db, connectorType, indexedFileId, emittedAttendeeKeys);
     }
   }
 
@@ -318,49 +319,58 @@ export async function emitFactsForSyncedItem({
  * tombstoned rebuild the file's attendee-derived graph data from scratch:
  * delete the `<connector>_attendee` mentions, the `email_domain` company
  * mentions and works_at relationship evidence that attendee materialization
- * inferred for this file, and reopen the surviving facts so the next
- * materialization sweep re-mints only current identities (including their
- * affiliations). On a chat slice, attendee facts are the only source of
- * email-bearing person materialization, so the `email_domain` artifacts on
- * the file belong to attendees exclusively. The bare works_at relationship
- * row is intentionally left alone: it is person-to-company (not file-scoped),
- * may hold evidence from other files, and the platform's cleanup rule
- * (`cleanupEmptyRelationships`) deliberately retains email_domain works_at
- * rows even when evidence-less. All steps run only when the identity set
- * actually changed, so steady-state re-emissions do no extra work.
- * Meeting/email connectors are excluded — their participant lists are
- * immutable snapshots of the source document.
+ * inferred for this file, withdraw the file's contribution from pending
+ * domain observations (otherwise domain promotion later replays the obsolete
+ * identity's works_at edge from the stored candidate arrays), and reopen the
+ * surviving facts so the next materialization sweep re-mints only current
+ * identities (including their affiliations). On a chat slice, attendee facts
+ * are the only source of email-bearing person materialization, so the
+ * `email_domain` artifacts on the file belong to attendees exclusively. The
+ * bare works_at relationship row is intentionally left alone: it is
+ * person-to-company (not file-scoped), may hold evidence from other files,
+ * and the platform's cleanup rule (`cleanupEmptyRelationships`) deliberately
+ * retains email_domain works_at rows even when evidence-less.
+ *
+ * The whole rebuild runs in one transaction: a crash between the tombstone
+ * and the reopen would otherwise leave the retry's `tombstoned === 0` early
+ * return with deleted mentions and still-stamped facts — permanently missing
+ * participation. All steps run only when the identity set actually changed,
+ * so steady-state re-emissions do no extra work. Meeting/email connectors
+ * are excluded — their participant lists are immutable snapshots of the
+ * source document.
  */
 async function reconcileChatAttendeeFacts(
   db: Kysely<DB>,
-  factRepo: IndexedFileFactRepository,
   connectorType: ConnectorType,
   indexedFileId: string,
   emittedFactKeys: Set<string>,
 ): Promise<void> {
-  const reconcile = await factRepo.reconcileStaleFacts(
-    { kind: "file", indexedFileId, source: connectorType, factType: "attendee" },
-    emittedFactKeys,
-  );
-  if (reconcile.tombstoned === 0) return;
-  await db
-    .deleteFrom("entity_mentions")
-    .where("indexed_file_id", "=", indexedFileId)
-    .where("source", "in", [`${connectorType}_attendee`, "email_domain"])
-    .execute();
-  await db
-    .deleteFrom("entity_relationship_evidence")
-    .where("indexed_file_id", "=", indexedFileId)
-    .where("note", "like", "email_domain:%")
-    .execute();
-  await db
-    .updateTable("indexed_file_facts")
-    .set({ materialized_at: null, materialization_attempts: 0 })
-    .where("indexed_file_id", "=", indexedFileId)
-    .where("source", "=", connectorType)
-    .where("fact_type", "=", "attendee")
-    .where("deleted_at", "is", null)
-    .execute();
+  await db.transaction().execute(async (trx) => {
+    const reconcile = await createIndexedFileFactRepository(trx).reconcileStaleFacts(
+      { kind: "file", indexedFileId, source: connectorType, factType: "attendee" },
+      emittedFactKeys,
+    );
+    if (reconcile.tombstoned === 0) return;
+    await trx
+      .deleteFrom("entity_mentions")
+      .where("indexed_file_id", "=", indexedFileId)
+      .where("source", "in", [`${connectorType}_attendee`, "email_domain"])
+      .execute();
+    await trx
+      .deleteFrom("entity_relationship_evidence")
+      .where("indexed_file_id", "=", indexedFileId)
+      .where("note", "like", "email_domain:%")
+      .execute();
+    await createEntityDomainsRepository(trx).removeDomainObservationEvidenceFile(indexedFileId);
+    await trx
+      .updateTable("indexed_file_facts")
+      .set({ materialized_at: null, materialization_attempts: 0 })
+      .where("indexed_file_id", "=", indexedFileId)
+      .where("source", "=", connectorType)
+      .where("fact_type", "=", "attendee")
+      .where("deleted_at", "is", null)
+      .execute();
+  });
 }
 
 interface SeedAttendeePersonParams {
