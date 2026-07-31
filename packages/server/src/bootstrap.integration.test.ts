@@ -197,9 +197,35 @@ describe("bootstrap", () => {
 
     const h = await boot({ WHATSAPP_RUNTIME_MODE: "gateway" }, true);
 
-    await expect(h.whatsapp.pairing.status()).resolves.toEqual({ connected: false, phoneNumber: null });
+    await expect(h.whatsapp.pairing.status()).resolves.toEqual({
+      connected: false,
+      phoneNumber: null,
+      lid: null,
+      paired: false,
+    });
     const res = await request("/api/health");
     expect(res.status).toBe(200);
+  });
+
+  it("reports a gateway tenant as paired while its child is down", { timeout: 15_000 }, async () => {
+    const { WhatsAppGatewaySupervisor } = await import("./whatsapp/gateway/supervisor");
+    vi.spyOn(WhatsAppGatewaySupervisor.prototype, "start").mockResolvedValue(null);
+
+    const h = await boot({ WHATSAPP_RUNTIME_MODE: "gateway" }, true);
+    await h.db
+      .insertInto("whatsapp_creds")
+      .values({
+        id: "default",
+        creds: JSON.stringify({ me: { id: "919876543210:12@s.whatsapp.net", lid: "8670277@lid" } }),
+      })
+      .execute();
+
+    await expect(h.whatsapp.pairing.status()).resolves.toEqual({
+      connected: false,
+      phoneNumber: "+919876543210",
+      lid: "8670277@lid",
+      paired: true,
+    });
   });
 
   it("starts operational alerts for the default in-process WhatsApp runtime", { timeout: 15_000 }, async () => {

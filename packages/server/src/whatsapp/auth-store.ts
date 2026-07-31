@@ -22,6 +22,44 @@ export type WhatsAppCredentialClearReason =
   | "admin-disconnect-no-active-auth-state";
 
 /**
+ * Whether a WhatsApp session exists on file, and who it belongs to.
+ *
+ * Distinct from liveness: this survives an outage, a socket close, and a process restart,
+ * because it is read from persisted credentials rather than from `sock.user`. Pairing gates and
+ * the disconnect route need an answer that does not vanish the moment the socket drops.
+ */
+export interface WhatsAppStoredPairing {
+  paired: boolean;
+  phoneNumber: string | null;
+  lid: string | null;
+}
+
+const UNPAIRED: WhatsAppStoredPairing = { paired: false, phoneNumber: null, lid: null };
+
+/**
+ * Shared by the in-process bot and by the gateway-mode parent, which cannot reach the child's
+ * socket during an outage and would otherwise report a paired tenant as never-paired.
+ */
+export async function readStoredPairing(db: Kysely<DB>, logger?: Logger): Promise<WhatsAppStoredPairing> {
+  const row = await db.selectFrom("whatsapp_creds").select("creds").where("id", "=", "default").executeTakeFirst();
+  if (!row) return UNPAIRED;
+
+  try {
+    const creds = JSON.parse(row.creds, BufferJSON.reviver) as AuthenticationCreds;
+    const id = creds.me?.id ?? null;
+    return {
+      paired: true,
+      phoneNumber: id ? `+${id.split(":")[0].split("@")[0]}` : null,
+      lid: creds.me?.lid ?? null,
+    };
+  } catch (err) {
+    /** A credential row that will not parse is still a session on file — report paired, not absent. */
+    logger?.warn({ err }, "Could not parse stored WhatsApp credentials");
+    return { paired: true, phoneNumber: null, lid: null };
+  }
+}
+
+/**
  * DB-backed Baileys credential and Signal key storage.
  * Replaces useMultiFileAuthState with Kysely/SQLite storage.
  * Auth keys update on every sent/received message -- DB is cleaner

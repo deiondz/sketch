@@ -118,10 +118,16 @@ export const whatsAppHistorySyncRequestSchema = z.object({
 });
 export const whatsAppHistorySyncResponseSchema = z.object({ requestSessionId: z.string().min(1) });
 
+/**
+ * `connected` is liveness; `paired` is whether a session exists on file. Different questions —
+ * only `paired` survives an outage. Optional so a gateway predating this field still parses;
+ * read it through `isWhatsAppPaired`, never directly, so the fallback is applied everywhere.
+ */
 export const whatsAppPairingStatusSchema = z.object({
   connected: z.boolean(),
   phoneNumber: z.string().nullable(),
   lid: z.string().nullable().optional(),
+  paired: z.boolean().optional(),
 });
 
 export const whatsAppPairingEventSchema = z.discriminatedUnion("type", [
@@ -226,6 +232,16 @@ export type NormalizedGroupParticipant = z.infer<typeof normalizedGroupParticipa
 export type NormalizedGroupMetadata = z.infer<typeof normalizedGroupMetadataSchema>;
 export type WhatsAppGroupSyncSummary = z.infer<typeof whatsAppGroupSyncSummarySchema>;
 export type WhatsAppPairingStatus = z.infer<typeof whatsAppPairingStatusSchema>;
+
+/**
+ * Whether a session is on file. Falls back to `connected` when the field is absent, which is the
+ * old-gateway case: before `paired` existed, `connected` was itself derived from stored
+ * credentials, so it is the correct legacy answer for this question.
+ */
+export function isWhatsAppPaired(status: Pick<WhatsAppPairingStatus, "connected" | "paired"> | undefined): boolean {
+  if (!status) return false;
+  return status.paired ?? status.connected;
+}
 export type WhatsAppPairingEvent = z.infer<typeof whatsAppPairingEventSchema>;
 export type WhatsAppFacadeHealth = z.infer<typeof whatsAppFacadeHealthSchema>;
 export type WhatsAppHistorySyncRequest = z.infer<typeof whatsAppHistorySyncRequestSchema>;

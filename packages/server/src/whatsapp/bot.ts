@@ -31,7 +31,7 @@ import type {
 } from "../db/repositories/whatsapp-groups";
 import type { DB } from "../db/schema";
 import type { Logger } from "../logger";
-import { createDbAuthState } from "./auth-store";
+import { type WhatsAppStoredPairing, createDbAuthState, readStoredPairing } from "./auth-store";
 import { WHATSAPP_TEXT_LIMIT, chunkText } from "./chunking";
 import { collectWhatsAppGroupParticipants, toParticipantInputs } from "./group-participants";
 import type { WhatsAppGroupMetadata as ProviderWhatsAppGroupMetadata } from "./provider";
@@ -203,15 +203,29 @@ export class WhatsAppBot {
    * Returns true if connected, false if waiting for pairing.
    */
   async start(): Promise<boolean> {
-    const row = await this.db.selectFrom("whatsapp_creds").select("id").where("id", "=", "default").executeTakeFirst();
-
-    if (!row) {
+    if (!(await this.isPaired())) {
       this.logger.info("No WhatsApp creds in DB — waiting for pairing");
       return false;
     }
 
     await this.createSocket();
     return true;
+  }
+
+  /**
+   * Whether a session is on file, independent of whether the socket is up. Unlike `isConnected`
+   * this stays true through an outage, which is what pairing gates and the disconnect route need.
+   */
+  async isPaired(): Promise<boolean> {
+    return (await readStoredPairing(this.db, this.logger)).paired;
+  }
+
+  /**
+   * Pairing identity that outlives the socket. `phoneNumber` reads `sock.user` and goes null the
+   * moment the connection drops, so a paired-but-not-live tenant needs the persisted answer.
+   */
+  async storedPairing(): Promise<WhatsAppStoredPairing> {
+    return readStoredPairing(this.db, this.logger);
   }
 
   /**

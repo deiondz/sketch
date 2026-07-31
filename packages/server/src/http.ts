@@ -93,6 +93,7 @@ import type { SlackBot } from "./slack/bot";
 import {
   type WhatsAppSocketFacade,
   type WhatsAppSocketStateChange,
+  isWhatsAppPaired,
   whatsAppSocketStateChangeSchema,
 } from "./whatsapp/facade-contract";
 import { phoneE164ToWhatsAppJid } from "./whatsapp/provider";
@@ -435,7 +436,7 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
       onLlmSettingsUpdated: deps?.onLlmSettingsUpdated,
       userRepo: users,
       whatsappConnected: async () =>
-        Boolean(deps?.whatsappRuntime?.isConnected || (await deps?.whatsapp?.pairing.status())?.connected),
+        Boolean(deps?.whatsappRuntime?.isConnected || isWhatsAppPaired(await deps?.whatsapp?.pairing.status())),
     }),
   );
   app.route("/api/settings", settingsRoutes(settings, db, deps?.logger, config));
@@ -658,7 +659,7 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
           : undefined,
         startWhatsAppPairing: whatsapp
           ? async (c: Context) => {
-              if ((await whatsapp.pairing.status()).connected) {
+              if (isWhatsAppPaired(await whatsapp.pairing.status())) {
                 return c.json({ error: { code: "ALREADY_CONNECTED", message: "WhatsApp is already connected" } }, 400);
               }
               if (pairingInProgress) {

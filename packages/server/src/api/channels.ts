@@ -7,7 +7,7 @@ import type { createWhatsAppGroupRepository } from "../db/repositories/whatsapp-
 import type { createWhatsAppTemplateMappingRepository } from "../db/repositories/whatsapp-template-mappings";
 import { createEmailTransport, verifyEmailTransport } from "../email";
 import type { SlackBot } from "../slack/bot";
-import type { WhatsAppSocketFacade } from "../whatsapp/facade-contract";
+import { type WhatsAppSocketFacade, isWhatsAppPaired } from "../whatsapp/facade-contract";
 import type { WatiWhatsAppProvider } from "../whatsapp/providers/wati";
 import { denyIfNotAdmin } from "./auth-helpers";
 
@@ -101,7 +101,7 @@ export function channelRoutes(deps: ChannelDeps) {
       },
       {
         platform: "whatsapp" as const,
-        configured: whatsappStatus?.connected ?? false,
+        configured: isWhatsAppPaired(whatsappStatus),
         connected: whatsappStatus?.connected ? true : null,
         phoneNumber: whatsappStatus?.phoneNumber ?? null,
         fromAddress: null,
