@@ -29,11 +29,19 @@ import type {
   WhatsAppGroupParticipantInput,
   WhatsAppGroupParticipantRefreshLogger,
 } from "../db/repositories/whatsapp-groups";
+import type { WhatsAppReconnectQuarantine } from "../db/repositories/whatsapp-session-lease";
 import type { DB } from "../db/schema";
 import type { Logger } from "../logger";
 import { type WhatsAppStoredPairing, createDbAuthState, readStoredPairing } from "./auth-store";
 import { WHATSAPP_TEXT_LIMIT, chunkText } from "./chunking";
+import {
+  type WhatsAppDisconnectClass,
+  classifyWhatsAppDisconnect,
+  countsAsFailure,
+  shouldQuarantine,
+} from "./disconnect-classifier";
 import { collectWhatsAppGroupParticipants, toParticipantInputs } from "./group-participants";
+import { whatsAppPairingFailure } from "./pairing-messages";
 import type { WhatsAppGroupMetadata as ProviderWhatsAppGroupMetadata } from "./provider";
 
 const ECHO_TTL_MS = 60_000;
@@ -43,7 +51,14 @@ const COMPOSING_TTL_MS = 3 * 60_000;
 const WATCHDOG_INTERVAL_MS = 60_000;
 const WATCHDOG_STALE_MS = 30 * 60_000;
 const RECONNECT_BASE_MS = 2000;
-const RECONNECT_MAX_MS = 30_000;
+/**
+ * Raised from 30s. The old ceiling settled at ~2 attempts/minute forever against a service that
+ * rate-limits: 8.5 hours of outage produced ~770 attempts. At 5 minutes the same outage produces
+ * ~100, and quarantine cuts it further.
+ */
+const RECONNECT_MAX_MS = 300_000;
+/** Slow self-resume probe. Nothing here ever requires a human to clear it. */
+const QUARANTINE_PAUSE_MS = 60 * 60_000;
 const RECONNECT_FACTOR = 1.8;
 const RECONNECT_JITTER = 0.25;
 const GROUP_META_TTL_MS = 5 * 60_000;
@@ -52,11 +67,28 @@ const GROUP_SYNC_THROTTLE_MS = 5 * 60_000;
 /** Cached WA version — fetched once from GitHub, reused for all subsequent connections. */
 let cachedVersion: WAVersion | null = null;
 
-async function getWaVersion(): Promise<WAVersion | undefined> {
-  if (cachedVersion) return cachedVersion;
-  const { version } = await fetchLatestBaileysVersion();
-  cachedVersion = version as WAVersion;
-  return version;
+/**
+ * Refreshes only when the fetch succeeds.
+ *
+ * `fetchLatestBaileysVersion` resolves to a baked-in default rather than throwing when it cannot
+ * reach the network, so assigning its result unconditionally on a forced refresh can replace a
+ * good cached version with an older constant — the opposite of the intended repair. A stale
+ * version is one of the two live theories for WhatsApp refusing us, so the refresh matters, but
+ * only when it is genuinely fresher.
+ */
+async function getWaVersion(options: { forceRefresh?: boolean } = {}): Promise<WAVersion | undefined> {
+  if (cachedVersion && !options.forceRefresh) return cachedVersion;
+  try {
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    if (!cachedVersion || isLatest) cachedVersion = version as WAVersion;
+  } catch {
+    // Keep whatever is cached; a failed refresh must never downgrade a working version.
+  }
+  return cachedVersion ?? undefined;
+}
+
+export function resetWaVersionCacheForTests(): void {
+  cachedVersion = null;
 }
 
 interface WhatsAppBaseMessage {
@@ -126,6 +158,18 @@ export type WhatsAppHistoryMessagesHandler = (
  */
 export type WhatsAppSocketLifecycleState = "connecting" | "open" | "closed";
 
+/**
+ * Persistence port for reconnect quarantine. Injected rather than reached for directly so the bot
+ * stays testable and so the gateway child and the in-process bot share one implementation.
+ */
+export interface WhatsAppReconnectGuard {
+  read(): Promise<WhatsAppReconnectQuarantine>;
+  pause(params: { pausedUntil: string; lastError: string | null; consecutiveFailures: number }): Promise<void>;
+  recordFailure(params: { consecutiveFailures: number; lastError: string | null }): Promise<void>;
+  clear(): Promise<void>;
+  recordProbe(at: string): Promise<void>;
+}
+
 export interface PairingCallbacks {
   onQr: (qr: string) => Promise<void>;
   onConnected: (phoneNumber: string) => Promise<void>;
@@ -146,12 +190,15 @@ export interface WhatsAppBotConfig {
   };
   authStateFactory?: () => ReturnType<typeof createDbAuthState>;
   getMessage?: (key: proto.IMessageKey) => Promise<proto.IMessage | undefined>;
-  reconnectDelayMs?: (statusCode: number | undefined) => number;
+  reconnectDelayMs?: (statusCode: number | undefined, attempt: number) => number;
   onConnectionOpen?: (socketGeneration: number) => Promise<void> | void;
   onConnectionClose?: (statusCode: number | undefined, socketGeneration: number) => Promise<void> | void;
   onLoggedOut?: (socketGeneration: number) => Promise<void> | void;
   watchdogEnabled?: boolean;
   beforeSocketOpen?: () => Promise<void>;
+  reconnectGuard?: WhatsAppReconnectGuard;
+  /** Overridable so tests can drive quarantine timing without wall-clock waits. */
+  quarantinePauseMs?: number;
 }
 
 export class WhatsAppBot {
@@ -166,6 +213,13 @@ export class WhatsAppBot {
   private onLoggedOut?: WhatsAppBotConfig["onLoggedOut"];
   private watchdogEnabled: boolean;
   private beforeSocketOpen?: () => Promise<void>;
+  private reconnectGuard?: WhatsAppReconnectGuard;
+  private quarantinePauseMs: number;
+  /** Socket generation whose next close we caused ourselves, so it is not counted as a failure. */
+  private intentionalCloseGeneration: number | null = null;
+  /** Bumped by every teardown so an in-flight createSocket can tell it has been superseded. */
+  private socketEpoch = 0;
+  private consecutiveFailures = 0;
   private sock: WASocket | null = null;
   private handler: WhatsAppMessageHandler | null = null;
   private historyHandler: WhatsAppHistoryMessagesHandler | null = null;
@@ -202,6 +256,8 @@ export class WhatsAppBot {
     this.onLoggedOut = config.onLoggedOut;
     this.watchdogEnabled = config.watchdogEnabled ?? true;
     this.beforeSocketOpen = config.beforeSocketOpen;
+    this.reconnectGuard = config.reconnectGuard;
+    this.quarantinePauseMs = config.quarantinePauseMs ?? QUARANTINE_PAUSE_MS;
   }
 
   onMessage(handler: WhatsAppMessageHandler): void {
@@ -225,6 +281,8 @@ export class WhatsAppBot {
       this.logger.info("No WhatsApp creds in DB — waiting for pairing");
       return false;
     }
+
+    if (await this.blockedByQuarantine("start", { allowBootProbe: true })) return true;
 
     await this.createSocket();
     return true;
@@ -253,9 +311,19 @@ export class WhatsAppBot {
    * completes (connected or failed) — keeps the SSE stream alive until then.
    */
   async startPairing(callbacks: PairingCallbacks): Promise<void> {
+    /**
+     * A quarantined tenant must not be able to bypass the pause by repeatedly attempting to pair —
+     * scanning while WhatsApp is refusing us is what may extend a block. Pairing still *clears* a
+     * pause when it succeeds; only the attempt is gated.
+     */
+    if (await this.blockedByQuarantine("pairing")) {
+      await callbacks.onError("WhatsApp is temporarily unavailable. Sketch will retry automatically.");
+      return;
+    }
     await this.beforeSocketOpen?.();
     this.clearReconnectTimer();
     this.stopping = false;
+    this.socketEpoch += 1;
     if (this.sock) {
       this.sock.end(undefined);
       this.sock = null;
@@ -321,6 +389,8 @@ export class WhatsAppBot {
           this.setSocketState("open", socketGeneration);
           this.logger.info({ socketGeneration }, "WhatsApp connected after pairing");
           this.reconnectAttempt = 0;
+          this.consecutiveFailures = 0;
+          await this.reconnectGuard?.clear();
           this.registerMessageHandler(socket, socketGeneration);
           this.registerHistoryHandler(socket, socketGeneration);
           this.startWatchdog();
@@ -341,7 +411,7 @@ export class WhatsAppBot {
             handedOff = true;
             const reconnectDelayMs = this.reconnectDelayMs;
             if (reconnectDelayMs) {
-              await new Promise((resolve) => setTimeout(resolve, reconnectDelayMs(statusCode)));
+              await new Promise((resolve) => setTimeout(resolve, reconnectDelayMs(statusCode, 1)));
             }
             await this.createSocket();
             // Wait for the reconnected socket to open before sending the connected event.
@@ -372,14 +442,14 @@ export class WhatsAppBot {
           if (errorMsg.includes("QR refs")) {
             this.logger.info({ socketGeneration }, "WhatsApp QR expired");
             this.endPairingSocket(socket);
-            await callbacks.onError("QR code expired");
+            await callbacks.onError(whatsAppPairingFailure(statusCode, errorMsg).message);
             settle();
             return;
           }
 
           this.logger.info({ statusCode, error: errorMsg, socketGeneration }, "WhatsApp disconnected during pairing");
           this.endPairingSocket(socket);
-          await callbacks.onError(errorMsg || "Connection closed");
+          await callbacks.onError(whatsAppPairingFailure(statusCode, errorMsg).message);
           settle();
         }
       });
@@ -399,12 +469,169 @@ export class WhatsAppBot {
   }
 
   cancelPairing(): void {
+    this.socketEpoch += 1;
     this.setSocketState("closed", this.activeSocketGeneration);
     try {
       this.sock?.ws?.close();
     } catch {
       // Socket may already be closed
     }
+  }
+
+  /**
+   * Whether reconnects are currently paused, and for how long.
+   *
+   * Read from the lease row rather than memory because in-memory-only enforcement is bypassed by
+   * any restart — a crash-looping gateway child respawns with fresh counters and would resume
+   * hammering immediately.
+   */
+  private async readPause(now: number): Promise<{ paused: boolean; remainingMs: number; pausedUntil: string | null }> {
+    if (!this.reconnectGuard) return { paused: false, remainingMs: 0, pausedUntil: null };
+    const state = await this.reconnectGuard.read();
+    if (!state.pausedUntil) return { paused: false, remainingMs: 0, pausedUntil: null };
+    const remainingMs = Date.parse(state.pausedUntil) - now;
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+      return { paused: false, remainingMs: 0, pausedUntil: state.pausedUntil };
+    }
+    return { paused: true, remainingMs, pausedUntil: state.pausedUntil };
+  }
+
+  /**
+   * Gate for every path that opens a socket. Returns true when the caller must not proceed.
+   *
+   * A restart stays a cure, but keyed to a persisted `last_probe_at` rather than to process start:
+   * in gateway mode every respawned child calls `start()`, so keying on that would let a
+   * crash-looping child fire an "immediate" probe on every restart, each with a forced version
+   * fetch. `allowBootProbe` is therefore only passed by boot.
+   */
+  private async blockedByQuarantine(reason: string, options: { allowBootProbe?: boolean } = {}): Promise<boolean> {
+    const now = Date.now();
+    const pause = await this.readPause(now);
+    if (!pause.paused) return false;
+
+    if (options.allowBootProbe && this.reconnectGuard) {
+      const state = await this.reconnectGuard.read();
+      /**
+       * Entering quarantine clears `last_probe_at`, so a non-null value means a probe has already
+       * run against *this* pause. Comparing against `paused_until` instead would compare a probe
+       * time to a future deadline and always read as "not yet probed".
+       */
+      if (state.lastProbeAt === null) {
+        this.logger.info({ reason }, "WhatsApp quarantined — running one boot probe with a forced version refresh");
+        await this.reconnectGuard.recordProbe(new Date(now).toISOString());
+        await getWaVersion({ forceRefresh: true });
+        return false;
+      }
+    }
+
+    this.logger.info(
+      { reason, pausedUntil: pause.pausedUntil, remainingMs: pause.remainingMs },
+      "WhatsApp reconnect paused — quarantined",
+    );
+    this.scheduleResumeProbe(pause.remainingMs);
+    return true;
+  }
+
+  /**
+   * Quarantine always self-resumes. Nothing in this design requires human action to leave, because
+   * a fleet-wide refusal would otherwise turn one WhatsApp outage into per-tenant manual recovery.
+   */
+  private scheduleResumeProbe(delayMs: number): void {
+    if (this.reconnectTimer) return;
+    const roundedDelay = Math.max(0, Math.round(delayMs));
+    this.logger.info({ delayMs: roundedDelay }, "WhatsApp resume probe scheduled");
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.runResumeProbe();
+    }, roundedDelay);
+    this.reconnectTimer.unref?.();
+  }
+
+  /**
+   * Shares the scheduled-reconnect path's hygiene: cleared by disconnect/stop, and re-checks
+   * credentials first so a probe firing after a credential clear cannot register a fresh device.
+   */
+  private async runResumeProbe(): Promise<void> {
+    /**
+     * Fired from a timer, so nothing is awaiting it and any throw would surface as an unhandled
+     * rejection — fatal under Node's default behaviour. A probe that cannot even read its own
+     * state is logged and retried, never propagated.
+     */
+    try {
+      if (this.stopping) return;
+      if (!(await this.isPaired())) {
+        this.logger.info("WhatsApp resume probe aborted — no credentials on file");
+        return;
+      }
+      if (await this.blockedByQuarantine("resume-probe")) return;
+      if (this.reconnectGuard) await this.reconnectGuard.recordProbe(new Date().toISOString());
+      await getWaVersion({ forceRefresh: true });
+      await this.safeCreateSocket();
+    } catch (err) {
+      if (this.stopping) return;
+      this.logger.error({ err }, "WhatsApp resume probe failed");
+    }
+  }
+
+  /**
+   * `createSocket` is fired from timers, where an unhandled rejection would terminate the process
+   * under Node's default behaviour: the main app installs no `unhandledRejection` handler, so a
+   * throw from `beforeSocketOpen` or the auth-state factory could take down the whole server.
+   */
+  private async safeCreateSocket(): Promise<void> {
+    try {
+      await this.createSocket();
+    } catch (err) {
+      this.logger.error({ err }, "WhatsApp socket creation failed");
+      if (this.stopping) return;
+      this.scheduleResumeProbe(Math.min(RECONNECT_MAX_MS, this.quarantinePauseMs));
+    }
+  }
+
+  /**
+   * Decides what a close means and how hard to back off. Returns the delay to use, or null when
+   * the socket must not be reopened.
+   */
+  private async handleDisconnectClass(
+    disconnectClass: WhatsAppDisconnectClass,
+    statusCode: number | undefined,
+    socketGeneration: number,
+  ): Promise<number | null> {
+    if (!countsAsFailure(disconnectClass)) {
+      /** Watchdog closes and protocol restarts are not failures, so a quiet tenant cannot drift into quarantine. */
+      this.consecutiveFailures = 0;
+      return this.reconnectDelayMs?.(statusCode, this.reconnectAttempt + 1) ?? this.backoffDelay();
+    }
+
+    this.consecutiveFailures += 1;
+    const lastError = statusCode === undefined ? "close-without-status" : `status-${statusCode}`;
+
+    if (shouldQuarantine(disconnectClass, this.consecutiveFailures)) {
+      const pausedUntil = new Date(Date.now() + this.quarantinePauseMs).toISOString();
+      this.logger.warn(
+        { socketGeneration, statusCode, consecutiveFailures: this.consecutiveFailures, pausedUntil },
+        "WhatsApp quarantined after sustained reconnect failures — credentials preserved",
+      );
+      /** Written before the lease can be lost, so a racing release cannot leave the pause unrecorded. */
+      await this.reconnectGuard?.pause({
+        pausedUntil,
+        lastError,
+        consecutiveFailures: this.consecutiveFailures,
+      });
+      /** Otherwise it keeps logging "forcing reconnect" every 30 minutes while reconnect is deliberately paused. */
+      this.stopWatchdog();
+      this.scheduleResumeProbe(this.quarantinePauseMs);
+      return null;
+    }
+
+    await this.reconnectGuard?.recordFailure({ consecutiveFailures: this.consecutiveFailures, lastError });
+    return this.reconnectDelayMs?.(statusCode, this.reconnectAttempt + 1) ?? this.backoffDelay();
+  }
+
+  private backoffDelay(): number {
+    const nextAttempt = this.reconnectAttempt + 1;
+    const base = Math.min(RECONNECT_BASE_MS * RECONNECT_FACTOR ** (nextAttempt - 1), RECONNECT_MAX_MS);
+    return base + base * RECONNECT_JITTER * Math.random();
   }
 
   /**
@@ -430,6 +657,7 @@ export class WhatsAppBot {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.socketEpoch += 1;
     this.clearReconnectTimer();
     this.stopWatchdog();
     this.setSocketState("closed", this.activeSocketGeneration);
@@ -446,6 +674,7 @@ export class WhatsAppBot {
   async disconnect(): Promise<void> {
     this.logger.info({ socketGeneration: this.activeSocketGeneration }, "Disconnecting WhatsApp");
     this.stopping = true;
+    this.socketEpoch += 1;
     this.clearReconnectTimer();
     this.stopWatchdog();
     this.setSocketState("closed", this.activeSocketGeneration);
@@ -460,6 +689,9 @@ export class WhatsAppBot {
       const authState = await this.authStateFactory();
       await authState.clearCreds("admin-disconnect-no-active-auth-state");
     }
+    /** Re-pairing after a disconnect must not inherit the old session's pause. */
+    this.consecutiveFailures = 0;
+    await this.reconnectGuard?.clear();
   }
 
   get isConfigured(): boolean {
@@ -668,13 +900,36 @@ export class WhatsAppBot {
 
   // --- Internal ---
 
+  /**
+   * Opens a socket, abandoning the attempt if a shutdown or disconnect lands mid-flight.
+   *
+   * `stopping` used to be cleared on entry and never re-checked, so an in-flight `createSocket`
+   * could reinstall a socket after a completed `disconnect()` and silently undo it. Each await
+   * here can take arbitrarily long — the lease acquisition in particular waits on another owner —
+   * so every one of them is a point where the caller's intent may have changed.
+   */
   private async createSocket(): Promise<void> {
+    const startGeneration = this.socketEpoch;
+    const superseded = () => this.stopping || this.socketEpoch !== startGeneration;
+
     await this.beforeSocketOpen?.();
+    if (superseded()) {
+      this.logger.info("Abandoning WhatsApp socket creation — superseded during lease acquisition");
+      return;
+    }
     this.clearReconnectTimer();
-    this.stopping = false;
     const authState = await this.authStateFactory();
+    if (superseded()) {
+      this.logger.info("Abandoning WhatsApp socket creation — superseded during auth state load");
+      return;
+    }
     this.authState = authState;
     const version = await getWaVersion();
+    if (superseded()) {
+      this.logger.info("Abandoning WhatsApp socket creation — superseded during version lookup");
+      return;
+    }
+    this.stopping = false;
     const socketGeneration = this.activeSocketGeneration + 1;
 
     const socket = makeWASocket({
@@ -725,16 +980,24 @@ export class WhatsAppBot {
         this.setSocketState("open", socketGeneration);
         this.logger.info({ socketGeneration }, "WhatsApp connected");
         this.reconnectAttempt = 0;
+        /** A working connection is the proof that whatever caused the pause is over. */
+        this.consecutiveFailures = 0;
+        await this.reconnectGuard?.clear();
         await this.onConnectionOpen?.(socketGeneration);
         void this.syncAllGroups();
       }
 
       if (connection === "close") {
         const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+        const intentional = this.intentionalCloseGeneration === socketGeneration;
+        this.intentionalCloseGeneration = null;
         this.setSocketState("closed", socketGeneration, { statusCode });
         if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
 
-        if (statusCode === DisconnectReason.loggedOut) {
+        const disconnectClass = classifyWhatsAppDisconnect({ statusCode, intentional });
+        this.logger.info({ socketGeneration, statusCode, disconnectClass, intentional }, "WhatsApp socket closed");
+
+        if (disconnectClass === "terminal") {
           this.clearReconnectTimer();
           this.logger.warn({ socketGeneration }, "WhatsApp logged out — clearing credentials");
           await authState.clearCreds("logged-out");
@@ -742,6 +1005,9 @@ export class WhatsAppBot {
           if (socket === this.sock) {
             this.sock = null;
           }
+          /** A cleared session must not inherit the previous one's pause when it is re-paired. */
+          await this.reconnectGuard?.clear();
+          this.consecutiveFailures = 0;
           await this.onLoggedOut?.(socketGeneration);
           return;
         }
@@ -751,10 +1017,10 @@ export class WhatsAppBot {
           return;
         }
 
+        const delay = await this.handleDisconnectClass(disconnectClass, statusCode, socketGeneration);
+        if (delay === null) return;
+
         const nextAttempt = this.reconnectAttempt + 1;
-        const defaultDelay = Math.min(RECONNECT_BASE_MS * RECONNECT_FACTOR ** (nextAttempt - 1), RECONNECT_MAX_MS);
-        const delay =
-          this.reconnectDelayMs?.(statusCode) ?? defaultDelay + defaultDelay * RECONNECT_JITTER * Math.random();
         if (this.scheduleReconnect(delay, socketGeneration, nextAttempt)) {
           this.reconnectAttempt = nextAttempt;
         }
@@ -1159,6 +1425,8 @@ export class WhatsAppBot {
       if (Date.now() - this.lastMessageAt > WATCHDOG_STALE_MS) {
         this.logger.warn("WhatsApp watchdog — no messages in 30 minutes, forcing reconnect");
         if (this.sock) {
+          /** Self-inflicted, so the resulting close must not advance the failure counter. */
+          this.intentionalCloseGeneration = this.activeSocketGeneration;
           this.sock.end(undefined);
         }
       }
@@ -1182,13 +1450,42 @@ export class WhatsAppBot {
     this.logger.info({ attempt, delayMs: roundedDelay, socketGeneration }, "WhatsApp reconnecting");
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.stopping || socketGeneration !== this.activeSocketGeneration) {
-        this.logger.debug({ socketGeneration }, "Skipping WhatsApp reconnect from stale socket");
-        return;
-      }
-      void this.createSocket();
+      /**
+       * Nothing awaits this, so an escaping rejection is fatal under Node's default behaviour —
+       * the main app installs no `unhandledRejection` handler, so a throw from the credential
+       * re-check or the quarantine read could take down the tenant's whole server.
+       */
+      void (async () => {
+        try {
+          await this.attemptScheduledReconnect(socketGeneration);
+        } catch (err) {
+          if (this.stopping) return;
+          this.logger.error({ err, socketGeneration }, "WhatsApp scheduled reconnect failed");
+        }
+      })();
     }, delayMs);
+    this.reconnectTimer.unref?.();
     return true;
+  }
+
+  private async attemptScheduledReconnect(socketGeneration: number): Promise<void> {
+    if (this.stopping || socketGeneration !== this.activeSocketGeneration) {
+      this.logger.debug({ socketGeneration }, "Skipping WhatsApp reconnect from stale socket");
+      return;
+    }
+    /**
+     * Scoped to this path and the resume probe only. An unconditional check inside
+     * `createSocket` would abort pairing at the moment it succeeds, because no credential row
+     * exists until `saveCreds` runs and pairing calls `createSocket` on `restartRequired`.
+     * Without it, a reconnect after a credential clear opens a fresh unregistered session and
+     * registers a brand-new device on every attempt.
+     */
+    if (!(await this.isPaired())) {
+      this.logger.info({ socketGeneration }, "Skipping WhatsApp reconnect — no credentials on file");
+      return;
+    }
+    if (await this.blockedByQuarantine("scheduled-reconnect")) return;
+    await this.safeCreateSocket();
   }
 
   private clearReconnectTimer(): void {

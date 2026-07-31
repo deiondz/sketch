@@ -43,16 +43,23 @@ describe("WhatsAppBot liveness", () => {
   });
 
   afterEach(async () => {
+    /** Failed closes arm a reconnect timer; leaving it running would fire against a destroyed DB. */
+    for (const bot of bots) await bot.stop();
+    bots.length = 0;
     await db.destroy();
   });
 
+  const bots: WhatsAppBot[] = [];
+
   function createBot() {
-    return new WhatsAppBot({
+    const bot = new WhatsAppBot({
       db,
       logger: createTestLogger(),
       watchdogEnabled: false,
       authStateFactory: async () => createAuthState() as never,
     });
+    bots.push(bot);
+    return bot;
   }
 
   /** Installs a socket the way createSocket would, so the connection handler's guard passes. */

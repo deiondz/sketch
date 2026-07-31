@@ -7,6 +7,21 @@ import { type SqliteRetryOptions, withBoundedSqliteRetry } from "./whatsapp-inbo
 export const WHATSAPP_SESSION_LEASE_ID = "default";
 export const WHATSAPP_SESSION_LEASE_STALE_SECONDS = 45;
 
+/** Quarantine state cleared as one unit wherever a session legitimately starts over. */
+const CLEARED_QUARANTINE = {
+  paused_until: null,
+  last_error: null,
+  consecutive_failures: 0,
+  last_probe_at: null,
+} as const;
+
+export interface WhatsAppReconnectQuarantine {
+  pausedUntil: string | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  lastProbeAt: string | null;
+}
+
 export interface WhatsAppSessionLeaseOwner {
   ownerKind: "gateway" | "inprocess";
   ownerToken: string;
@@ -243,7 +258,7 @@ export function createWhatsAppSessionLeaseRepository(
           .set({
             owner_token: `released:${fence.ownerToken}`,
             heartbeat_at: "1970-01-01T00:00:00.000Z",
-            ...(resetHistoryGeneration ? { last_live_at: null, disconnected_at: null } : {}),
+            ...(resetHistoryGeneration ? { last_live_at: null, disconnected_at: null, ...CLEARED_QUARANTINE } : {}),
           })
           .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
           .where("owner_token", "=", fence.ownerToken)
@@ -278,7 +293,7 @@ export function createWhatsAppSessionLeaseRepository(
       async () => {
         const result = await db
           .updateTable("whatsapp_session_lease")
-          .set({ last_live_at: null, disconnected_at: null })
+          .set({ last_live_at: null, disconnected_at: null, ...CLEARED_QUARANTINE })
           .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
           .where("owner_token", "=", fence.ownerToken)
           .where("generation", "=", fence.generation)
@@ -298,6 +313,96 @@ export function createWhatsAppSessionLeaseRepository(
     if (lease?.owner_token !== fence.ownerToken || lease.generation !== fence.generation) {
       throw new WhatsAppLeaseFenceError();
     }
+  }
+
+  /**
+   * Records a quarantine pause. Written before the caller releases or loses the lease so a pause
+   * that races lease loss cannot silently no-op and leave a respawned owner hammering; the fence
+   * check is deliberately omitted for that reason, and the singleton row makes it safe.
+   */
+  async function pauseReconnects(params: {
+    pausedUntil: string;
+    lastError: string | null;
+    consecutiveFailures: number;
+  }): Promise<void> {
+    await withBoundedSqliteRetry(
+      db,
+      async () => {
+        await db
+          .updateTable("whatsapp_session_lease")
+          .set({
+            paused_until: params.pausedUntil,
+            last_error: params.lastError,
+            consecutive_failures: params.consecutiveFailures,
+            /** Arms the one-shot boot probe for this pause. */
+            last_probe_at: null,
+          })
+          .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
+          .execute();
+      },
+      options.sqliteRetry,
+    );
+  }
+
+  async function recordFailure(params: { consecutiveFailures: number; lastError: string | null }): Promise<void> {
+    await withBoundedSqliteRetry(
+      db,
+      async () => {
+        await db
+          .updateTable("whatsapp_session_lease")
+          .set({ consecutive_failures: params.consecutiveFailures, last_error: params.lastError })
+          .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
+          .execute();
+      },
+      options.sqliteRetry,
+    );
+  }
+
+  /**
+   * The quarantine exit. Called on successful open, on pairing success, and on credential clear.
+   * Without it nothing would ever clear `paused_until`: a freshly re-paired healthy tenant would
+   * go dark again at the next watchdog close, for as long as the stale pause had left to run.
+   */
+  async function clearQuarantine(): Promise<void> {
+    await withBoundedSqliteRetry(
+      db,
+      async () => {
+        await db
+          .updateTable("whatsapp_session_lease")
+          .set(CLEARED_QUARANTINE)
+          .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
+          .execute();
+      },
+      options.sqliteRetry,
+    );
+  }
+
+  async function recordProbe(at: string): Promise<void> {
+    await withBoundedSqliteRetry(
+      db,
+      async () => {
+        await db
+          .updateTable("whatsapp_session_lease")
+          .set({ last_probe_at: at })
+          .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
+          .execute();
+      },
+      options.sqliteRetry,
+    );
+  }
+
+  async function readQuarantine(): Promise<WhatsAppReconnectQuarantine> {
+    const row = await db
+      .selectFrom("whatsapp_session_lease")
+      .select(["paused_until", "last_error", "consecutive_failures", "last_probe_at"])
+      .where("id", "=", WHATSAPP_SESSION_LEASE_ID)
+      .executeTakeFirst();
+    return {
+      pausedUntil: row?.paused_until ?? null,
+      lastError: row?.last_error ?? null,
+      consecutiveFailures: row?.consecutive_failures ?? 0,
+      lastProbeAt: row?.last_probe_at ?? null,
+    };
   }
 
   async function withLeaseFence<T>(
@@ -361,6 +466,11 @@ export function createWhatsAppSessionLeaseRepository(
     release,
     releaseAfterLogout,
     resetHistoryGeneration,
+    pauseReconnects,
+    recordFailure,
+    clearQuarantine,
+    recordProbe,
+    readQuarantine,
     withLeaseFence,
   };
 }

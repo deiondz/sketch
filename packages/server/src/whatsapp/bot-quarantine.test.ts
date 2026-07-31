@@ -1,0 +1,268 @@
+import { DisconnectReason } from "@whiskeysockets/baileys";
+import type { Kysely } from "kysely";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { WhatsAppReconnectQuarantine } from "../db/repositories/whatsapp-session-lease";
+import type { DB } from "../db/schema";
+import { createTestDb, createTestLogger } from "../test-utils";
+import { WhatsAppBot, type WhatsAppReconnectGuard } from "./bot";
+
+const PAUSE_MS = 60_000;
+
+function createConnectionSocket() {
+  const handlers = new Map<string, (payload: unknown) => Promise<void>>();
+  return {
+    socket: {
+      ev: {
+        on: (event: string, handler: (payload: unknown) => Promise<void>) => {
+          handlers.set(event, handler);
+        },
+      },
+      end: vi.fn(),
+      user: { id: "919876543210:12@s.whatsapp.net" },
+    },
+    emit: async (payload: unknown) => handlers.get("connection.update")?.(payload),
+  };
+}
+
+/** In-memory stand-in for the lease-backed guard, so quarantine can be driven without wall-clock waits. */
+function createGuard(): WhatsAppReconnectGuard & { state: WhatsAppReconnectQuarantine } {
+  const state: WhatsAppReconnectQuarantine = {
+    pausedUntil: null,
+    lastError: null,
+    consecutiveFailures: 0,
+    lastProbeAt: null,
+  };
+  return {
+    state,
+    read: async () => ({ ...state }),
+    pause: async (params) => {
+      state.pausedUntil = params.pausedUntil;
+      state.lastError = params.lastError;
+      state.consecutiveFailures = params.consecutiveFailures;
+      state.lastProbeAt = null;
+    },
+    recordFailure: async (params) => {
+      state.consecutiveFailures = params.consecutiveFailures;
+      state.lastError = params.lastError;
+    },
+    clear: async () => {
+      state.pausedUntil = null;
+      state.lastError = null;
+      state.consecutiveFailures = 0;
+      state.lastProbeAt = null;
+    },
+    recordProbe: async (at) => {
+      state.lastProbeAt = at;
+    },
+  };
+}
+
+describe("WhatsAppBot reconnect quarantine", () => {
+  let db: Kysely<DB>;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+    await db
+      .insertInto("whatsapp_creds")
+      .values({ id: "default", creds: JSON.stringify({ me: { id: "919876543210:12@s.whatsapp.net" } }) })
+      .execute();
+  });
+
+  afterEach(async () => {
+    /** Quarantine schedules a resume probe; leaving it armed would fire against a destroyed DB. */
+    for (const bot of bots) await bot.stop();
+    bots.length = 0;
+    await db.destroy();
+  });
+
+  const bots: WhatsAppBot[] = [];
+
+  function createBot(guard: WhatsAppReconnectGuard) {
+    const bot = new WhatsAppBot({
+      db,
+      logger: createTestLogger(),
+      watchdogEnabled: false,
+      reconnectGuard: guard,
+      quarantinePauseMs: PAUSE_MS,
+      authStateFactory: async () =>
+        ({
+          state: { creds: {}, keys: {} },
+          saveCreds: vi.fn().mockResolvedValue(undefined),
+          clearCreds: vi.fn().mockResolvedValue(undefined),
+        }) as never,
+    });
+    bots.push(bot);
+    return bot;
+  }
+
+  function attach(bot: WhatsAppBot, connection: ReturnType<typeof createConnectionSocket>, generation: number) {
+    const internals = bot as unknown as {
+      sock: unknown;
+      activeSocketGeneration: number;
+      setSocketState: (state: string, generation: number) => void;
+      registerConnectionHandler: (socket: unknown, authState: unknown, generation: number) => void;
+    };
+    internals.sock = connection.socket;
+    internals.activeSocketGeneration = generation;
+    internals.setSocketState("connecting", generation);
+    internals.registerConnectionHandler(
+      connection.socket,
+      { clearCreds: vi.fn().mockResolvedValue(undefined) },
+      generation,
+    );
+  }
+
+  async function driveCloses(bot: WhatsAppBot, statusCode: number | undefined, times: number) {
+    for (let generation = 1; generation <= times; generation += 1) {
+      const connection = createConnectionSocket();
+      attach(bot, connection, generation);
+      await connection.emit({
+        connection: "close",
+        lastDisconnect: { error: { output: { statusCode }, message: "refused" } },
+      });
+    }
+  }
+
+  /**
+   * The plan's central guarantee: sustained failure must pause, never delete. Deleting credentials
+   * on a transient fleet-wide refusal would force every tenant to re-scan a QR by hand.
+   */
+  it("quarantines after sustained refusals without deleting credentials", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+
+    await driveCloses(bot, 405, 3);
+
+    expect(guard.state.pausedUntil).not.toBeNull();
+    expect(guard.state.lastError).toBe("status-405");
+    const creds = await db.selectFrom("whatsapp_creds").selectAll().execute();
+    expect(creds).toHaveLength(1);
+    expect(await bot.isPaired()).toBe(true);
+  });
+
+  it("does not quarantine on a single connectionReplaced", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+
+    await driveCloses(bot, DisconnectReason.connectionReplaced, 1);
+
+    expect(guard.state.pausedUntil).toBeNull();
+    expect(guard.state.consecutiveFailures).toBe(1);
+  });
+
+  it("does not count a watchdog close against a quiet but healthy tenant", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    const connection = createConnectionSocket();
+    attach(bot, connection, 1);
+    (bot as unknown as { intentionalCloseGeneration: number | null }).intentionalCloseGeneration = 1;
+
+    await connection.emit({ connection: "close", lastDisconnect: undefined });
+
+    expect(guard.state.consecutiveFailures).toBe(0);
+    expect(guard.state.pausedUntil).toBeNull();
+  });
+
+  it("blocks a scheduled reconnect while the pause is live", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+
+    const blocked = await (
+      bot as unknown as { blockedByQuarantine: (reason: string) => Promise<boolean> }
+    ).blockedByQuarantine("test");
+
+    expect(blocked).toBe(true);
+  });
+
+  it("stops blocking once the pause has expired", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    guard.state.pausedUntil = new Date(Date.now() - 1_000).toISOString();
+
+    const blocked = await (
+      bot as unknown as { blockedByQuarantine: (reason: string) => Promise<boolean> }
+    ).blockedByQuarantine("test");
+
+    expect(blocked).toBe(false);
+  });
+
+  /** A restart must remain a cure — it is what actually rescued canvas-ai. */
+  it("runs exactly one boot probe per pause, not one per restart", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+    const gate = (
+      bot as unknown as {
+        blockedByQuarantine: (reason: string, options?: { allowBootProbe?: boolean }) => Promise<boolean>;
+      }
+    ).blockedByQuarantine.bind(bot);
+
+    const first = await gate("start", { allowBootProbe: true });
+    const second = await gate("start", { allowBootProbe: true });
+
+    expect(first).toBe(false);
+    expect(second).toBe(true);
+    expect(guard.state.lastProbeAt).not.toBeNull();
+  });
+
+  it("clears the pause when the socket opens again", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    await driveCloses(bot, 405, 3);
+    expect(guard.state.pausedUntil).not.toBeNull();
+
+    const connection = createConnectionSocket();
+    attach(bot, connection, 10);
+    await connection.emit({ connection: "open" });
+
+    expect(guard.state.pausedUntil).toBeNull();
+    expect(guard.state.consecutiveFailures).toBe(0);
+  });
+
+  /**
+   * Without this a freshly re-paired, healthy tenant goes dark again at the next watchdog close,
+   * for however long the stale pause had left to run.
+   */
+  it("clears the pause on disconnect so a re-paired tenant stays back", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    await driveCloses(bot, 405, 3);
+    expect(guard.state.pausedUntil).not.toBeNull();
+
+    await bot.disconnect();
+
+    expect(guard.state.pausedUntil).toBeNull();
+    expect(guard.state.consecutiveFailures).toBe(0);
+  });
+
+  it("clears the pause on a real logout", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    await driveCloses(bot, 405, 3);
+
+    const connection = createConnectionSocket();
+    attach(bot, connection, 20);
+    await connection.emit({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
+    });
+
+    expect(guard.state.pausedUntil).toBeNull();
+  });
+
+  it("refuses to start pairing while quarantined and says so in plain language", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    await bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("temporarily unavailable"));
+  });
+});

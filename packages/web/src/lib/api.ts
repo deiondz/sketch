@@ -217,6 +217,12 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/**
+ * `configured` is whether a session is on file; `connected` is whether it is live right now.
+ * They are different questions — a paired number stays configured throughout an outage.
+ */
+export type WhatsAppChannelState = "needs-pairing" | "connected" | "reconnecting" | "paused";
+
 export interface ChannelStatus {
   platform: "slack" | "whatsapp" | "email";
   configured: boolean;
@@ -224,6 +230,10 @@ export interface ChannelStatus {
   phoneNumber?: string | null;
   fromAddress?: string | null;
   outboundOnly?: boolean;
+  state?: WhatsAppChannelState;
+  pausedUntil?: string | null;
+  /** Which roles the Baileys socket serves, so a managed-DM tenant is not told DMs are down. */
+  affects?: { dm: boolean; group: boolean } | null;
 }
 
 export interface SlackChannelInfo {

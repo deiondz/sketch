@@ -152,14 +152,29 @@ export function WhatsAppQR({ onConnected, onError, autoStart = true }: WhatsAppQ
     );
   }
 
+  /**
+   * Retrying is hidden when WhatsApp is actively refusing this number. Scanning while refused
+   * cannot succeed and may extend the refusal, and Sketch is already retrying on its own — so
+   * offering the button is worse than offering nothing.
+   */
+  const retryable = !isUnretryablePairingError(errorMessage);
+
   return (
     <div className="flex flex-col items-center gap-3 py-4">
       <WarningIcon className="size-8 text-destructive" />
-      <p className="text-sm text-destructive">{errorMessage ?? "Something went wrong"}</p>
-      <Button variant="ghost" size="sm" className="gap-1.5 hover:bg-brand-accent/8" onClick={startPairing}>
-        <ArrowClockwiseIcon className="size-3.5" />
-        Try Again
-      </Button>
+      <p className="max-w-xs text-center text-sm text-destructive">{errorMessage ?? "Something went wrong"}</p>
+      {retryable && (
+        <Button variant="ghost" size="sm" className="gap-1.5 hover:bg-brand-accent/8" onClick={startPairing}>
+          <ArrowClockwiseIcon className="size-3.5" />
+          Try Again
+        </Button>
+      )}
     </div>
   );
+}
+
+/** Matches the server-side wording for a refusal or an active quarantine. */
+export function isUnretryablePairingError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return message.includes("refusing new connections") || message.includes("temporarily unavailable");
 }
