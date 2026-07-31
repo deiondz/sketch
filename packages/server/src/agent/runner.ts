@@ -87,6 +87,7 @@ import {
   createSketchMcpServer,
 } from "./sketch-tools";
 import { type AgentOutputWriter, recordRejectedWriteAgentOutputCall } from "./tools/agent-output";
+import type { SendTargetMessage } from "./tools/types";
 
 /**
  * A single tool invocation with timing. `startedAt`/`endedAt` are epoch ms:
@@ -348,6 +349,7 @@ export interface RunAgentParams {
     messageRef: string;
     inboxMessageId?: string;
   }>;
+  sendTargetMessage?: SendTargetMessage;
   channelContext?: {
     channelName: string;
   };
@@ -1228,6 +1230,7 @@ async function runAgentWithClaudeSdk(params: RunAgentParams): Promise<RunAgentRe
     workspaceKey: params.workspaceKey,
     originThreadTs: params.threadTs,
     sendDm: params.sendDm,
+    sendTargetMessage: params.sendTargetMessage,
     enqueueMessage: params.enqueueMessage,
     loadTranscriptionSettings: params.loadTranscriptionSettings,
     transcriptionEnabled: Boolean(transcriptionConfig),

@@ -71,6 +71,7 @@ interface WorkflowRouteDeps {
   listAgentEnvForRuntime?: (context: AgentEnvironmentRuntimeContext) => Promise<Record<string, string>>;
   inboxMessagesRepo?: ReturnType<typeof createInboxMessagesRepository>;
   sendDm?: RunAgentParams["sendDm"];
+  sendTargetMessage?: RunAgentParams["sendTargetMessage"];
   queueManager?: { getQueue: (key: string) => { enqueue: (fn: () => Promise<void>) => void } };
   limitAgentExecution?: <T>(work: () => Promise<T>) => Promise<T>;
 }
@@ -318,6 +319,7 @@ async function executeWorkflowRun(params: ExecuteWorkflowRunParams) {
     getSlack: deps.getSlack,
     inboxMessagesRepo: deps.inboxMessagesRepo,
     sendDm: deps.sendDm,
+    sendTargetMessage: deps.sendTargetMessage,
     sendMessage: delivery.sendMessage,
     onEvent,
     limitAgentExecution: deps.limitAgentExecution,

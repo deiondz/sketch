@@ -25,7 +25,7 @@ import { createSendFileToChatTool } from "./tools/upload";
 import { createVisualAnalysisTool } from "./tools/visual-analysis";
 
 export { handleResolveInboxWorkflow, handleUpdateInboxWorkflow } from "./tools/inbox-workflows";
-export { handleSearchUsers, handleSendMessageToUser, handleSendMessageToUsers } from "./tools/messaging";
+export { handleSearchUsers, handleSendMessage, handleSendMessageToUsers } from "./tools/messaging";
 export { handleManageScheduledTasks } from "./tools/scheduled-tasks";
 export { handleGetTeamDirectory, handleSetUserTimezone } from "./tools/team";
 export { UploadCollector };
