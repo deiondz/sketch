@@ -41,6 +41,13 @@ export class OperationalAlertWorker {
   private active: Promise<void> | null = null;
   private requested = false;
   private started = false;
+  /**
+   * Alert/channel pairs already reported as undeliverable.
+   *
+   * The cycle re-runs on every wake, so an alert nobody can receive would otherwise repeat its
+   * warning forever. Reporting it once per process keeps the signal without the noise.
+   */
+  private reportedUndeliverable = new Set<string>();
 
   constructor(
     private readonly params: {
@@ -137,6 +144,20 @@ export class OperationalAlertWorker {
             now: nowIso,
           });
         }
+
+        /**
+         * An open alert that reaches nobody is otherwise indistinguishable from one that was
+         * delivered: no delivery row is written, so neither the sent nor the failed path logs.
+         * That silence is the same shape as the sensor bug this alerting exists to report.
+         */
+        const undeliverableKey = `${alert.id}:${channel}`;
+        if (seenDestinations.size === 0 && !this.reportedUndeliverable.has(undeliverableKey)) {
+          this.reportedUndeliverable.add(undeliverableKey);
+          this.params.logger.warn(
+            { alertId: alert.id, alertType: alert.type, channel, adminCount: admins.length },
+            "Operational alert has no reachable recipients — nothing will be delivered",
+          );
+        }
       }
     }
 
@@ -170,6 +191,22 @@ export class OperationalAlertWorker {
           "delivery_unavailable",
           "Alert definition, transport, or recipient is unavailable",
           nowIso,
+        );
+        /** Skipping was the only outcome here that left no trace; sent and failed both log. */
+        this.params.logger.warn(
+          {
+            alertId: alert.id,
+            alertType: alert.type,
+            deliveryId: delivery.id,
+            channel: delivery.channel,
+            hasDefinition: Boolean(definition),
+            hasTransport: Boolean(transport),
+            hasRecipient: Boolean(recipient),
+            recipientIsAdmin: recipient?.auth_role === "admin",
+            hasDestination: Boolean(destination),
+            destinationMatches,
+          },
+          "Operational alert delivery skipped — nothing was sent",
         );
         continue;
       }

@@ -35,11 +35,11 @@ function createGuard(): WhatsAppReconnectGuard & { state: WhatsAppReconnectQuara
   return {
     state,
     read: async () => ({ ...state }),
+    /** Mirrors the repository: a pause leaves `last_probe_at` alone, so the probe clock survives it. */
     pause: async (params) => {
       state.pausedUntil = params.pausedUntil;
       state.lastError = params.lastError;
       state.consecutiveFailures = params.consecutiveFailures;
-      state.lastProbeAt = null;
     },
     recordFailure: async (params) => {
       state.consecutiveFailures = params.consecutiveFailures;
@@ -84,6 +84,8 @@ describe("WhatsAppBot reconnect quarantine", () => {
       watchdogEnabled: false,
       reconnectGuard: guard,
       quarantinePauseMs: PAUSE_MS,
+      /** The probes force a version refresh, which is a real HTTP call — stubbed so nothing here is timing-dependent. */
+      fetchWaVersion: async () => undefined,
       authStateFactory: async () =>
         ({
           state: { creds: {}, keys: {} },
@@ -204,6 +206,52 @@ describe("WhatsAppBot reconnect quarantine", () => {
     expect(first).toBe(false);
     expect(second).toBe(true);
     expect(guard.state.lastProbeAt).not.toBeNull();
+  });
+
+  /**
+   * The failure this guard exists for. A boot probe that fails re-enters quarantine, so if the
+   * pause cleared `last_probe_at` the probe re-armed itself and a restart loop got one probe — and
+   * one forced version fetch — per restart, which is precisely what Decision 9 forbids.
+   */
+  it("does not re-arm the boot probe when a failed probe re-enters quarantine", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+    const gate = (
+      bot as unknown as {
+        blockedByQuarantine: (reason: string, options?: { allowBootProbe?: boolean }) => Promise<boolean>;
+      }
+    ).blockedByQuarantine.bind(bot);
+
+    expect(await gate("start", { allowBootProbe: true })).toBe(false);
+    const firstProbeAt = guard.state.lastProbeAt;
+    expect(firstProbeAt).not.toBeNull();
+
+    /** The probe fails and quarantine is entered again with a fresh deadline. */
+    await guard.pause({
+      pausedUntil: new Date(Date.now() + PAUSE_MS).toISOString(),
+      lastError: "status-408",
+      consecutiveFailures: 9,
+    });
+
+    expect(await gate("start", { allowBootProbe: true })).toBe(true);
+    expect(guard.state.lastProbeAt).toBe(firstProbeAt);
+  });
+
+  /** Rate-limited, not disabled — a restart still has to be a cure once the window has passed. */
+  it("allows another boot probe once a full pause window has elapsed", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+    guard.state.lastProbeAt = new Date(Date.now() - PAUSE_MS - 1_000).toISOString();
+    const gate = (
+      bot as unknown as {
+        blockedByQuarantine: (reason: string, options?: { allowBootProbe?: boolean }) => Promise<boolean>;
+      }
+    ).blockedByQuarantine.bind(bot);
+
+    expect(await gate("start", { allowBootProbe: true })).toBe(false);
+    expect(Date.parse(guard.state.lastProbeAt as string)).toBeGreaterThan(Date.now() - PAUSE_MS);
   });
 
   it("clears the pause when the socket opens again", async () => {
