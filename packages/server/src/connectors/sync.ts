@@ -384,10 +384,6 @@ export async function runConnectorSync(
           continue;
         }
 
-        if (connectorType === "whatsapp" || connectorType === "slack") {
-          await linkConversationSliceIndexedFile(db, item.providerFileId, itemResult.indexedFileId, syncLogger);
-        }
-
         affectedIndexedFileIds.add(itemResult.indexedFileId);
         for (const groupId of itemResult.rollupGroupIds) dirtyCrmRollupGroupIds.add(groupId);
 
@@ -407,6 +403,19 @@ export async function runConnectorSync(
           contentChanged: itemResult.kind !== "unchanged",
           generator: llmTaskGenerator,
         });
+
+        /**
+         * The slice link is the emission pipeline's "done" marker: selection
+         * is unlinked-or-recent, so a slice older than the refresh window
+         * that gets linked before its facts land can never retry them.
+         * Linking after fact emission keeps a crashed or failed item
+         * retryable — the slice stays unlinked and re-emits next sync, and
+         * everything before this point (file upsert, fact upserts) is
+         * idempotent under that replay.
+         */
+        if (connectorType === "whatsapp" || connectorType === "slack") {
+          await linkConversationSliceIndexedFile(db, item.providerFileId, itemResult.indexedFileId, syncLogger);
+        }
 
         if (itemResult.kind === "unchanged") {
           result.itemsProcessed++;

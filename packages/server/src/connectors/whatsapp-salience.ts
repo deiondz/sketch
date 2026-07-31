@@ -425,6 +425,12 @@ async function loadUserEmailsById(db: Kysely<DB>, userIds: string[]): Promise<Ma
   return userEmails;
 }
 
+/**
+ * One email per CRM entity for membership grants and attendee facts: the
+ * contact point marked primary wins, with value order only as a
+ * deterministic tiebreak between non-primary rows — a lexicographically
+ * first secondary address must not shadow the primary identity.
+ */
 async function loadEntityEmailsById(db: Kysely<DB>, entityIds: string[]): Promise<Map<string, string>> {
   const entityEmails = new Map<string, string>();
   if (entityIds.length === 0) return entityEmails;
@@ -433,6 +439,7 @@ async function loadEntityEmailsById(db: Kysely<DB>, entityIds: string[]): Promis
     .select(["entity_id", "value"])
     .where("entity_id", "in", entityIds)
     .where("kind", "=", "email")
+    .orderBy("is_primary", "desc")
     .orderBy("value", "asc")
     .execute();
   for (const row of rows) {
