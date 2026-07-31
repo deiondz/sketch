@@ -123,11 +123,15 @@ export async function loadReaderAffinity(input: {
 
   const taskLinkedEntityIds = new Set<string>();
   if (input.entityIds.length > 0) {
+    // Live task definition mirrors loadCorroboratedPriorEntityIds: a
+    // done/dropped task must not keep marking the entity personally touched
+    // forever, which would promote org-tier activity with AFFINITY_MULTIPLIER.
     const rows = await inChunks(input.entityIds, (chunk) =>
       input.db
         .selectFrom("tasks")
         .select("parent_entity_id")
         .where("valid_to", "is", null)
+        .where("status", "in", ["open", "in_progress"])
         .where("created_at", "<=", input.windowEnd)
         .where("parent_entity_id", "in", chunk)
         .where((eb) =>

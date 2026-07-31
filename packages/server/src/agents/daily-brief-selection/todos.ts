@@ -163,44 +163,74 @@ interface TodoTaskDbRow {
   parent_name: string | null;
   assignee_entity_id: string | null;
   updated_at: string;
-  latest_evidence_at: string | null;
-  moved: number;
+  moved_by_activity_event: number;
+}
+
+export interface TodoEvidenceEntry {
+  fileId: string;
+  activityAt: string | null;
 }
 
 /**
- * Structural tasks (source of truth: the connector, not the reader or Sketch
- * itself) carry no inherent visibility check the way brief/summary tasks do
- * via creator/assignee scoping - a structural task can be minted from a file
- * the reader cannot open. Requires at least one evidence file the reader can
- * actually see; a structural task with no evidence, or only invisible
- * evidence, is excluded from the pool entirely (mirrors the visibility gate
- * the deleted loadOpenDurableTasksForBrief applied).
+ * Loads task_evidence for every candidate task in one query, then filters the
+ * files through the reader's visibility - this is the only source of truth
+ * for both "moved" (evidence-based movement) and "latest evidence" recency,
+ * so neither can leak activity on a file the reader cannot see. Rows come
+ * back ordered by activity desc so each task's list is already recency-order
+ * (its head is the latest visible evidence) without a second query later for
+ * display.
  */
-async function filterStructuralTasksByVisibleEvidence(
+async function loadVisibleTaskEvidence(
   db: Kysely<DB>,
   taskIds: string[],
   contentUserEmails: string[] | undefined,
-): Promise<Set<string>> {
-  if (taskIds.length === 0) return new Set();
-  const evidenceRows = await db
-    .selectFrom("task_evidence")
-    .select(["task_id", "ref_id as file_id"])
-    .where("kind", "=", "file")
-    .where("task_id", "in", taskIds)
+): Promise<Map<string, TodoEvidenceEntry[]>> {
+  const byTask = new Map<string, TodoEvidenceEntry[]>();
+  if (taskIds.length === 0) return byTask;
+  const rows = await db
+    .selectFrom("task_evidence as te")
+    .innerJoin("indexed_files as f", "f.id", "te.ref_id")
+    .select([
+      "te.task_id",
+      "f.id as file_id",
+      sql<string | null>`coalesce(f.source_updated_at, f.source_created_at)`.as("activity_at"),
+    ])
+    .where("te.kind", "=", "file")
+    .where("te.task_id", "in", taskIds)
+    .orderBy(sql`coalesce(f.source_updated_at, f.source_created_at)`, "desc")
+    .orderBy("f.id", "asc")
     .execute();
-  if (evidenceRows.length === 0) return new Set();
+  if (rows.length === 0) return byTask;
   const visibleFileIds = await filterDirectlyAccessibleFileIds(
     db,
-    [...new Set(evidenceRows.map((row) => row.file_id))],
+    [...new Set(rows.map((row) => row.file_id))],
     contentUserEmails,
   );
-  const visibleTaskIds = new Set<string>();
-  for (const row of evidenceRows) {
-    if (visibleFileIds.has(row.file_id)) visibleTaskIds.add(row.task_id);
+  for (const row of rows) {
+    if (!visibleFileIds.has(row.file_id)) continue;
+    const list = byTask.get(row.task_id) ?? [];
+    list.push({ fileId: row.file_id, activityAt: row.activity_at });
+    byTask.set(row.task_id, list);
   }
-  return visibleTaskIds;
+  /**
+   * Recency order enforced in TypeScript because NULL ordering under DESC
+   * differs by dialect (Postgres sorts NULLs first, SQLite last): an undated
+   * evidence file must never displace dated evidence as a task's "latest".
+   */
+  for (const list of byTask.values()) {
+    list.sort((a, b) => (b.activityAt ?? "").localeCompare(a.activityAt ?? "") || a.fileId.localeCompare(b.fileId));
+  }
+  return byTask;
 }
 
+/**
+ * No assigneeEntityIds/nameAliases short-circuit: the brief/summary +
+ * created_by_user_id clause below stands on its own regardless of whether
+ * either array is empty (an empty array just contributes no eb.or clause),
+ * so a reader with no resolved person entity or name alias - a new user, or
+ * a failed person-entity lookup - must still see their own brief-created
+ * todos rather than an empty pool.
+ */
 async function loadTodoTaskRows(input: {
   db: Kysely<DB>;
   userId: string;
@@ -209,10 +239,8 @@ async function loadTodoTaskRows(input: {
   windowStart: string;
   windowEnd: string;
   contentUserEmails: string[] | undefined;
-}): Promise<TodoTaskRow[]> {
+}): Promise<{ rows: TodoTaskRow[]; evidenceByTask: Map<string, TodoEvidenceEntry[]> }> {
   const { db } = input;
-  if (input.assigneeEntityIds.length === 0 && input.nameAliases.length === 0) return [];
-
   const rows = (await db
     .selectFrom("tasks as t")
     .leftJoin("entities as pe", "pe.id", "t.parent_entity_id")
@@ -227,21 +255,12 @@ async function loadTodoTaskRows(input: {
       "pe.name as parent_name",
       "t.assignee_entity_id",
       "t.updated_at",
-      sql<string | null>`(
-        select max(coalesce(f.source_updated_at, f.source_created_at))
-        from task_evidence te join indexed_files f on f.id = te.ref_id and te.kind = 'file'
-        where te.task_id = t.id
-      )`.as("latest_evidence_at"),
-      sql<number>`case when (
-        exists(select 1 from task_activity_events tae
-               where tae.task_id = t.id
-                 and tae.occurred_at > ${input.windowStart}
-                 and tae.occurred_at <= ${input.windowEnd})
-        or exists(select 1 from task_evidence te join indexed_files f on f.id = te.ref_id and te.kind = 'file'
-                  where te.task_id = t.id
-                    and coalesce(f.source_updated_at, f.source_created_at) > ${input.windowStart}
-                    and coalesce(f.source_updated_at, f.source_created_at) <= ${input.windowEnd})
-      ) then 1 else 0 end`.as("moved"),
+      sql<number>`case when exists(
+        select 1 from task_activity_events tae
+        where tae.task_id = t.id
+          and tae.occurred_at > ${input.windowStart}
+          and tae.occurred_at <= ${input.windowEnd}
+      ) then 1 else 0 end`.as("moved_by_activity_event"),
     ])
     .where("t.valid_to", "is", null)
     .where("t.status", "in", ["open", "in_progress"])
@@ -259,29 +278,46 @@ async function loadTodoTaskRows(input: {
     .orderBy("t.id", "asc")
     .execute()) as TodoTaskDbRow[];
 
-  const structuralTaskIds = rows.filter((row) => row.provenance === "structural").map((row) => row.id);
-  const visibleStructuralTaskIds = await filterStructuralTasksByVisibleEvidence(
+  const evidenceByTask = await loadVisibleTaskEvidence(
     db,
-    structuralTaskIds,
+    rows.map((row) => row.id),
     input.contentUserEmails,
   );
 
-  return rows
-    .filter((row) => row.provenance !== "structural" || visibleStructuralTaskIds.has(row.id))
-    .map((row) => ({
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      priority: row.priority,
-      dueAt: row.due_at,
-      provenance: row.provenance,
-      parentEntityId: row.parent_entity_id,
-      parentName: row.parent_name,
-      assigneeEntityId: row.assignee_entity_id,
-      updatedAt: row.updated_at,
-      latestEvidenceAt: row.latest_evidence_at,
-      moved: row.moved === 1,
-    }));
+  /**
+   * Structural tasks (source of truth: the connector, not the reader or
+   * Sketch itself) carry no inherent visibility check the way brief/summary
+   * tasks do via creator/assignee scoping - a structural task can be minted
+   * from a file the reader cannot open. Requires at least one visible
+   * evidence file; one with no evidence, or only invisible evidence, is
+   * excluded from the pool entirely (mirrors the visibility gate the deleted
+   * loadOpenDurableTasksForBrief applied).
+   */
+  const taskRows: TodoTaskRow[] = rows
+    .filter((row) => row.provenance !== "structural" || (evidenceByTask.get(row.id)?.length ?? 0) > 0)
+    .map((row) => {
+      const evidence = evidenceByTask.get(row.id) ?? [];
+      const movedByEvidence = evidence.some(
+        (entry) =>
+          entry.activityAt !== null && entry.activityAt > input.windowStart && entry.activityAt <= input.windowEnd,
+      );
+      return {
+        id: row.id,
+        title: row.title,
+        status: row.status,
+        priority: row.priority,
+        dueAt: row.due_at,
+        provenance: row.provenance,
+        parentEntityId: row.parent_entity_id,
+        parentName: row.parent_name,
+        assigneeEntityId: row.assignee_entity_id,
+        updatedAt: row.updated_at,
+        latestEvidenceAt: evidence[0]?.activityAt ?? null,
+        moved: row.moved_by_activity_event === 1 || movedByEvidence,
+      };
+    });
+
+  return { rows: taskRows, evidenceByTask };
 }
 
 export interface ComposedTodos {
@@ -299,47 +335,15 @@ export async function composeTodos(input: {
   windowEnd: string;
   contentUserEmails: string[] | undefined;
 }): Promise<ComposedTodos> {
-  const rows = await loadTodoTaskRows(input);
+  const { rows, evidenceByTask } = await loadTodoTaskRows(input);
   const { selected, staleCounts } = bucketTodoTasks({ rows, cap: input.cap, windowEnd: input.windowEnd });
 
-  const evidenceRows =
-    selected.length === 0
-      ? []
-      : await input.db
-          .selectFrom("task_evidence as te")
-          .innerJoin("indexed_files as f", "f.id", "te.ref_id")
-          .select([
-            "te.task_id",
-            "f.id as file_id",
-            sql<string | null>`coalesce(f.source_updated_at, f.source_created_at)`.as("activity_at"),
-          ])
-          .where("te.kind", "=", "file")
-          .where(
-            "te.task_id",
-            "in",
-            selected.map((entry) => entry.row.id),
-          )
-          .orderBy(sql`coalesce(f.source_updated_at, f.source_created_at)`, "desc")
-          .orderBy("f.id", "asc")
-          .execute();
-  // Every task in the pool (not just structural) gets its display evidence
-  // filtered through the reader's visibility, so a brief/summary task never
-  // renders the name or URL of a file the reader cannot open.
-  const visibleEvidenceFileIds = await filterDirectlyAccessibleFileIds(
-    input.db,
-    [...new Set(evidenceRows.map((row) => row.file_id))],
-    input.contentUserEmails,
-  );
-  const evidenceByTask = new Map<string, Array<{ fileId: string; date: string }>>();
-  for (const row of evidenceRows) {
-    if (!visibleEvidenceFileIds.has(row.file_id)) continue;
-    const list = evidenceByTask.get(row.task_id) ?? [];
-    if (list.length < 3) list.push({ fileId: row.file_id, date: (row.activity_at ?? "").slice(0, 10) });
-    evidenceByTask.set(row.task_id, list);
-  }
+  // evidenceByTask already carries every visible evidence file for the whole
+  // pool, ordered by recency - reuse it for display instead of re-querying,
+  // just cap it to the top 3 per selected task.
   const fileMeta = await loadFileMeta(
     input.db,
-    [...evidenceByTask.values()].flat().map((entry) => entry.fileId),
+    selected.flatMap(({ row }) => (evidenceByTask.get(row.id) ?? []).slice(0, 3).map((entry) => entry.fileId)),
   );
 
   const overdueDaysById = new Map<string, number>();
@@ -351,7 +355,7 @@ export async function composeTodos(input: {
   }
 
   const items: BriefItem[] = selected.map(({ row, bucket }, index) => {
-    const evidence: EvidenceRef[] = (evidenceByTask.get(row.id) ?? []).flatMap((entry) => {
+    const evidence: EvidenceRef[] = (evidenceByTask.get(row.id) ?? []).slice(0, 3).flatMap((entry) => {
       const meta = fileMeta.get(entry.fileId);
       if (!meta) return [];
       return [
@@ -359,7 +363,7 @@ export async function composeTodos(input: {
           fileId: entry.fileId,
           fileName: meta.fileName,
           source: meta.source,
-          date: entry.date,
+          date: (entry.activityAt ?? "").slice(0, 10),
           providerUrl: meta.providerUrl,
         },
       ];

@@ -1988,6 +1988,20 @@ async function appendBriefTaskActivity(
   }
 }
 
+/**
+ * Item count for the fallback masthead line. Must match what
+ * reconcileFollowupReminderItems actually renders for this view: pending +
+ * looksResolved + untracked when the reminder read succeeded, or just the
+ * error-path fallback list when it didn't - otherwise the fallback masthead
+ * can claim "no activity" above a brief that still shows meetings or
+ * follow-up items.
+ */
+function countFollowupReminderItems(view: FollowupReminderView): number {
+  return view.status === "ok"
+    ? view.pending.length + view.looksResolved.length + view.untracked.length
+    : view.fallback.length;
+}
+
 export const dailyBriefDefinition: AgentDefinition = {
   key: DAILY_BRIEF_AGENT_KEY,
   version: DAILY_BRIEF_AGENT_VERSION,
@@ -2088,7 +2102,16 @@ export const dailyBriefDefinition: AgentDefinition = {
   onOutputSaved,
   buildFallbackOutput: (runtimeContext) => {
     const skeleton = parseBriefSkeleton(runtimeContext.briefSkeleton);
-    const total = skeleton.customerUpdates.length + skeleton.activeProjects.length + skeleton.todos.length;
+    const meetingsCount = parseTodaysMeetings(runtimeContext.todaysMeetings).length;
+    const reminder = runtimeContext.followupReminder;
+    const reminderCount =
+      reminder && typeof reminder === "object" ? countFollowupReminderItems(reminder as FollowupReminderView) : 0;
+    const total =
+      skeleton.customerUpdates.length +
+      skeleton.activeProjects.length +
+      skeleton.todos.length +
+      meetingsCount +
+      reminderCount;
     return {
       masthead: {
         title: "Today's Brief",

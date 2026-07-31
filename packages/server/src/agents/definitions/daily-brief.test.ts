@@ -154,6 +154,65 @@ describe("dailyBriefDefinition.buildInstructions", () => {
   });
 });
 
+describe("dailyBriefDefinition.buildFallbackOutput", () => {
+  function meeting(overrides: Partial<TodaysMeeting> = {}): TodaysMeeting {
+    return {
+      fileId: "file-meeting",
+      startTime: "2026-06-25T09:00:00.000Z",
+      title: "Standup",
+      via: null,
+      sourceUrl: null,
+      attendees: [],
+      ...overrides,
+    };
+  }
+
+  it("reports the empty masthead only when the skeleton, meetings, and reminder are all empty", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({});
+    expect(fallback?.masthead.summary).toBe("No new activity or open items found for this window.");
+  });
+
+  it("does not claim an empty window when the skeleton is empty but a meeting is scheduled", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({ todaysMeetings: [meeting()] });
+    expect(fallback?.masthead.summary).not.toContain("No new activity or open items found for this window.");
+    expect(fallback?.masthead.summary).toContain("1 item");
+  });
+
+  it("counts followupReminder pending/looksResolved/untracked items in the fallback total", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      followupReminder: {
+        status: "ok",
+        mode: "hybrid",
+        pending: [{ taskId: "t1", title: "Follow up", priority: null, parentEntityId: null, assigneeEntityId: null }],
+        looksResolved: [],
+        untracked: [],
+      },
+    });
+    expect(fallback?.masthead.summary).toContain("1 item");
+  });
+
+  it("falls back to the error-path count when the followup reminder read failed", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      followupReminder: {
+        status: "error",
+        code: "read_failed",
+        retryable: true,
+        fallback: [
+          {
+            candidateId: "c1",
+            title: "Untracked item",
+            summary: "",
+            reviewCode: null,
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+        ],
+      },
+    });
+    expect(fallback?.masthead.summary).toContain("1 item");
+  });
+});
+
 describe("dailyBriefDefinition.onOutputSaved task linking", () => {
   let db: Kysely<DB>;
 
@@ -1382,6 +1441,170 @@ describe("buildDailyBriefSkeleton", () => {
     const item = skeleton.customerUpdates.find((entry) => entry.structuredPayload?.identityId === "ent-acme");
     expect(item).toBeDefined();
     expect(item?.summary).toContain("You are on this");
+  });
+
+  it("keeps a creator-owned brief todo in the pool for a reader with no resolved person entity or name alias", async () => {
+    await seedUser(db, { id: "user-1" });
+    await db
+      .insertInto("tasks")
+      .values({
+        id: "task-creator-owned",
+        parent_entity_id: null,
+        parent_source_ref: null,
+        parent_name: null,
+        source: "brief",
+        external_ref: null,
+        title: "Follow up on the proposal",
+        normalized_title: "follow up on the proposal",
+        status: "open",
+        status_raw: null,
+        status_authority: "source",
+        assignee_entity_id: null,
+        assignee_name: null,
+        proposed_assignee_name: null,
+        priority: null,
+        due_at: null,
+        provenance: "brief",
+        source_task_id: "task-creator-owned",
+        created_by_user_id: "user-1",
+        updated_at: "2026-06-24T18:00:00.000Z",
+        status_changed_at: null,
+        valid_from: NOW_FOR_SKELETON.toISOString(),
+        valid_to: null,
+        created_at: WINDOW_START,
+      })
+      .execute();
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      // Empty on purpose: a new user, or a failed person-entity lookup, must
+      // still resolve their own brief-created todos via created_by_user_id
+      // alone - the bug this test guards against dropped the whole pool
+      // query whenever both assigneeEntityIds and nameAliases were empty.
+      personEntityIds: [],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    expect(skeleton.todos.some((item) => item.structuredPayload?.identityId === "task-creator-owned")).toBe(true);
+  });
+
+  it("does not mark a todo moved, or refresh its recency, from in-window evidence the reader cannot see", async () => {
+    await seedStructuralTask({
+      id: "task-hidden-movement",
+      title: "Renew the vendor contract",
+      updatedAt: "2026-06-05T00:00:00.000Z",
+    });
+    // Stale visible evidence (20 days before windowEnd): on its own this task
+    // would collapse into the stale-backlog digest, not appear as an item.
+    await seedIndexedFile("file-visible-old", "gmail", "2026-06-05T00:00:00.000Z");
+    await grantFileAccess("file-visible-old", "agent@example.com");
+    await seedTaskEvidence("task-hidden-movement", "file-visible-old");
+    // Fresh in-window evidence the reader cannot see: must not leak into
+    // "moved" or recency, which would wrongly make the task look freshly
+    // touched instead of stale.
+    await seedIndexedFile("file-hidden-new", "gmail", "2026-06-24T20:00:00.000Z");
+    await grantFileAccess("file-hidden-new", "someone-else@example.com");
+    await seedTaskEvidence("task-hidden-movement", "file-hidden-new");
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    expect(skeleton.todos.some((item) => item.structuredPayload?.identityId === "task-hidden-movement")).toBe(false);
+    const note = skeleton.todos.find((item) => item.structuredPayload?.identityKind === "note");
+    expect(note?.summary).toContain("untouched for 2+ weeks");
+  });
+
+  it("still marks a todo moved from in-window evidence the reader can see", async () => {
+    await seedStructuralTask({
+      id: "task-visible-movement",
+      title: "Prep the QBR deck",
+      updatedAt: "2026-06-05T00:00:00.000Z",
+    });
+    await seedIndexedFile("file-visible-new", "gmail", "2026-06-24T20:00:00.000Z");
+    await grantFileAccess("file-visible-new", "agent@example.com");
+    await seedTaskEvidence("task-visible-movement", "file-visible-new");
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    const item = skeleton.todos.find((entry) => entry.structuredPayload?.identityId === "task-visible-movement");
+    expect(item?.structuredPayload?.reason).toBe("moved");
+  });
+
+  it("does not treat a done task's parent entity as personally touched (task-link affinity requires a live task)", async () => {
+    await seedCompanyEntity("ent-acme", "Acme Co");
+    await seedIndexedFile("file-new", "fireflies", "2026-06-24T20:00:00.000Z");
+    await seedEntityMention("m-new", "ent-acme", "file-new", "2026-06-24T20:00:00.000Z");
+    await db
+      .insertInto("tasks")
+      .values({
+        id: "task-done",
+        parent_entity_id: "ent-acme",
+        parent_source_ref: null,
+        parent_name: null,
+        source: "linear",
+        external_ref: null,
+        title: "Old done task",
+        normalized_title: "old done task",
+        status: "done",
+        status_raw: null,
+        status_authority: "source",
+        assignee_entity_id: "person-reader",
+        assignee_name: null,
+        proposed_assignee_name: null,
+        priority: null,
+        due_at: null,
+        provenance: "structural",
+        source_task_id: "task-done",
+        created_by_user_id: null,
+        updated_at: WINDOW_START,
+        status_changed_at: null,
+        valid_from: NOW_FOR_SKELETON.toISOString(),
+        valid_to: null,
+        created_at: WINDOW_START,
+      })
+      .execute();
+
+    const skeleton = await buildDailyBriefSkeleton({
+      db,
+      userId: "user-1",
+      sourceKey: "",
+      userEmails: ["agent@example.com"],
+      personEntityIds: ["person-reader"],
+      contentUserEmails: ["agent@example.com"],
+      now: NOW_FOR_SKELETON,
+      cap: 5,
+      orgName: null,
+    });
+
+    // requirePersonalTier drops any entity that isn't personally touched and
+    // has no prior relationship - a done task must not keep the entity
+    // personal-tier-eligible forever.
+    expect(skeleton.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-acme")).toBe(false);
   });
 });
 
