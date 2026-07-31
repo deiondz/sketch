@@ -76,7 +76,7 @@ import { type ProviderContext, createWorkflowStepRecorder, instrumentAgentRun } 
 import { initTelemetry } from "./telemetry/setup";
 import { resolveVisionConfigFromAppConfig } from "./vision/service";
 import { wireWhatsAppHandlers } from "./whatsapp/adapter";
-import { createDbAuthState } from "./whatsapp/auth-store";
+import { createDbAuthState, readStoredPairing } from "./whatsapp/auth-store";
 import { WhatsAppBackfillWorker } from "./whatsapp/backfill-worker";
 import { WhatsAppBot } from "./whatsapp/bot";
 import type { WhatsAppSocketFacade } from "./whatsapp/facade-contract";
@@ -352,8 +352,18 @@ export async function createServer(config: Config, options?: CreateServerOptions
         token: lease?.gateway_http_token ?? "gateway-not-started",
         logger,
         beforePairingStart: () => whatsappSupervisor?.ensurePairingReady().then(() => undefined) ?? Promise.resolve(),
-        pairingStatus: async () =>
-          whatsappSupervisor?.facade?.pairing.status() ?? { connected: false, phoneNumber: null },
+        /**
+         * The supervisor facade is absent exactly while the gateway child is down — which in
+         * gateway mode is the outage itself. Reporting `paired: false` there would make the card
+         * read "never paired" and swing the pairing gate open on every child-crash window, so the
+         * parent answers pairedness from the credential rows it can still read.
+         */
+        pairingStatus: async () => {
+          const live = await whatsappSupervisor?.facade?.pairing.status();
+          if (live) return live;
+          const stored = await readStoredPairing(db, logger);
+          return { connected: false, phoneNumber: stored.phoneNumber, lid: stored.lid, paired: stored.paired };
+        },
       });
     };
     if (connect) await whatsappSupervisor.start();

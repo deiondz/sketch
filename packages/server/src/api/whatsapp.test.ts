@@ -5,6 +5,7 @@ import { whatsappRoutes } from "./whatsapp";
 
 function createApp(overrides: {
   connected: boolean;
+  paired?: boolean;
   logout?: () => Promise<void>;
   cancel?: () => Promise<void>;
 }) {
@@ -16,6 +17,7 @@ function createApp(overrides: {
         connected: overrides.connected,
         phoneNumber: overrides.connected ? "+10000000000" : null,
         lid: null,
+        ...(overrides.paired === undefined ? {} : { paired: overrides.paired }),
       }),
       startQr: vi.fn().mockResolvedValue(undefined),
       cancel,
@@ -31,6 +33,33 @@ function createApp(overrides: {
   app.route("/", whatsappRoutes(facade));
   return { app, logout, cancel };
 }
+
+describe("GET /api/channels/whatsapp/pair", () => {
+  it("stays closed for a paired tenant whose socket is down", async () => {
+    const { app } = createApp({ connected: false, paired: true });
+
+    const res = await app.request("/pair");
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.code).toBe("ALREADY_CONNECTED");
+  });
+
+  it("opens for a tenant that has never paired", async () => {
+    const { app } = createApp({ connected: false, paired: false });
+
+    const res = await app.request("/pair");
+
+    expect(res.status).toBe(200);
+  });
+
+  it("falls back to connected when the gateway predates the paired field", async () => {
+    const { app } = createApp({ connected: true });
+
+    const res = await app.request("/pair");
+
+    expect(res.status).toBe(400);
+  });
+});
 
 describe("DELETE /api/channels/whatsapp", () => {
   it("disconnects while the socket is down", async () => {

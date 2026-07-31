@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createTestLogger } from "../test-utils";
+import type { WhatsAppStoredPairing } from "./auth-store";
 import type { WhatsAppBot } from "./bot";
 import { InProcessSocketFacade } from "./in-process-socket-facade";
 
@@ -9,6 +10,13 @@ function createMockBot(onLogout?: () => Promise<void>) {
     phoneNumber: "+15550001111",
     accountLid: "86702773280883@lid",
     socket: null,
+    storedPairing: vi.fn(
+      async (): Promise<WhatsAppStoredPairing> => ({
+        paired: true,
+        phoneNumber: "+15550001111",
+        lid: "86702773280883@lid",
+      }),
+    ),
     startPairing: vi.fn(async (callbacks) => {
       await callbacks.onQr("qr-value");
       await callbacks.onConnected("+15550001111");
@@ -40,6 +48,43 @@ function createMockBot(onLogout?: () => Promise<void>) {
   };
   return { bot, facade: new InProcessSocketFacade(bot as unknown as WhatsAppBot, createTestLogger(), onLogout) };
 }
+
+describe("InProcessSocketFacade pairing status", () => {
+  it("reports paired with the persisted identity while the socket is down", async () => {
+    const { bot, facade } = createMockBot();
+    Object.assign(bot, { isConnected: false, phoneNumber: null, accountLid: null });
+
+    await expect(facade.pairing.status()).resolves.toEqual({
+      connected: false,
+      phoneNumber: "+15550001111",
+      lid: "86702773280883@lid",
+      paired: true,
+    });
+  });
+
+  it("reports unpaired once credentials are gone", async () => {
+    const { bot, facade } = createMockBot();
+    Object.assign(bot, { isConnected: false, phoneNumber: null, accountLid: null });
+    bot.storedPairing.mockResolvedValue({ paired: false, phoneNumber: null, lid: null });
+
+    await expect(facade.pairing.status()).resolves.toEqual({
+      connected: false,
+      phoneNumber: null,
+      lid: null,
+      paired: false,
+    });
+  });
+
+  it("prefers the live socket identity when the connection is up", async () => {
+    const { bot, facade } = createMockBot();
+    bot.storedPairing.mockResolvedValue({ paired: true, phoneNumber: "+19999999999", lid: null });
+
+    await expect(facade.pairing.status()).resolves.toMatchObject({
+      connected: true,
+      phoneNumber: "+15550001111",
+    });
+  });
+});
 
 describe("InProcessSocketFacade", () => {
   it("delegates text, file, composing, metadata, sync, LID, and lifecycle operations", async () => {
@@ -92,6 +137,7 @@ describe("InProcessSocketFacade", () => {
       connected: true,
       phoneNumber: "+15550001111",
       lid: "86702773280883@lid",
+      paired: true,
     });
     await facade.pairing.cancel();
     await facade.pairing.logout();

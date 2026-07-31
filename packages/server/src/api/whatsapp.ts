@@ -9,7 +9,7 @@
  */
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import type { WhatsAppSocketFacade } from "../whatsapp/facade-contract";
+import { type WhatsAppSocketFacade, isWhatsAppPaired } from "../whatsapp/facade-contract";
 import { denyIfNotAdmin } from "./auth-helpers";
 
 export function whatsappRoutes(whatsapp: WhatsAppSocketFacade) {
@@ -29,7 +29,7 @@ export function whatsappRoutes(whatsapp: WhatsAppSocketFacade) {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
 
-    if ((await whatsapp.pairing.status()).connected) {
+    if (isWhatsAppPaired(await whatsapp.pairing.status())) {
       return c.json({ error: { code: "ALREADY_CONNECTED", message: "WhatsApp is already connected" } }, 400);
     }
     if (pairingInProgress) {

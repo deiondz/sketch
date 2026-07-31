@@ -51,11 +51,19 @@ export class InProcessSocketFacade implements WhatsAppSocketFacade, InProcessMes
         onError: (message) => onEvent({ type: "error", message }),
       });
     },
-    status: async () => ({
-      connected: this.bot.isConnected,
-      phoneNumber: this.bot.phoneNumber,
-      lid: this.bot.accountLid,
-    }),
+    /**
+     * Falls back to the persisted identity for phone number and lid: both read `sock.user` and go
+     * null the moment the socket drops, which would blank the channels card during an outage.
+     */
+    status: async () => {
+      const stored = await this.bot.storedPairing();
+      return {
+        connected: this.bot.isConnected,
+        phoneNumber: this.bot.phoneNumber ?? stored.phoneNumber,
+        lid: this.bot.accountLid ?? stored.lid,
+        paired: stored.paired,
+      };
+    },
     cancel: async (): Promise<void> => {
       this.bot.cancelPairing();
     },
