@@ -325,11 +325,16 @@ export async function emitFactsForSyncedItem({
  * surviving facts so the next materialization sweep re-mints only current
  * identities (including their affiliations). On a chat slice, attendee facts
  * are the only source of email-bearing person materialization, so the
- * `email_domain` artifacts on the file belong to attendees exclusively. The
- * bare works_at relationship row is intentionally left alone: it is
- * person-to-company (not file-scoped), may hold evidence from other files,
- * and the platform's cleanup rule (`cleanupEmptyRelationships`) deliberately
- * retains email_domain works_at rows even when evidence-less.
+ * `email_domain` artifacts on the file belong to attendees exclusively.
+ * Evidence notes come in two spellings: `email_domain:<domain>` from direct
+ * attendee materialization and `domain_promotion:<domain>` from
+ * `finalizeDomainPromotion` (post-sync promotion can consume this file's
+ * observation in the same cycle), so both are removed. An `email_domain`
+ * works_at relationship whose LAST evidence was this file is retired with
+ * it: its only support was the obsolete identity. One with evidence from
+ * other files survives, and the platform's cleanup rule
+ * (`cleanupEmptyRelationships`) still deliberately retains email_domain
+ * works_at rows that were evidence-less to begin with.
  *
  * The whole rebuild runs in one transaction: a crash between the tombstone
  * and the reopen would otherwise leave the retry's `tombstoned === 0` early
@@ -356,11 +361,39 @@ async function reconcileChatAttendeeFacts(
       .where("indexed_file_id", "=", indexedFileId)
       .where("source", "in", [`${connectorType}_attendee`, "email_domain"])
       .execute();
+    const staleEvidence = await trx
+      .selectFrom("entity_relationship_evidence")
+      .select("relationship_id")
+      .distinct()
+      .where("indexed_file_id", "=", indexedFileId)
+      .where((eb) => eb.or([eb("note", "like", "email_domain:%"), eb("note", "like", "domain_promotion:%")]))
+      .execute();
     await trx
       .deleteFrom("entity_relationship_evidence")
       .where("indexed_file_id", "=", indexedFileId)
-      .where("note", "like", "email_domain:%")
+      .where((eb) => eb.or([eb("note", "like", "email_domain:%"), eb("note", "like", "domain_promotion:%")]))
       .execute();
+    if (staleEvidence.length > 0) {
+      await trx
+        .deleteFrom("entity_relationships")
+        .where(
+          "id",
+          "in",
+          staleEvidence.map((row) => row.relationship_id),
+        )
+        .where("source", "=", "email_domain")
+        .where((eb) =>
+          eb.not(
+            eb.exists(
+              eb
+                .selectFrom("entity_relationship_evidence")
+                .select("entity_relationship_evidence.id")
+                .whereRef("entity_relationship_evidence.relationship_id", "=", "entity_relationships.id"),
+            ),
+          ),
+        )
+        .execute();
+    }
     await createEntityDomainsRepository(trx).removeDomainObservationEvidenceFile(indexedFileId);
     await trx
       .updateTable("indexed_file_facts")

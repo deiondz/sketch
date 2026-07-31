@@ -287,6 +287,19 @@ describe("emitFactsForSyncedItem", () => {
       indexedFileId: "file-1",
       note: "email_domain:example.com",
     });
+    const sharedCompany = await entityRepo.upsertEntity({
+      name: "Shared Corp",
+      sourceType: "company",
+      subtype: "external",
+      status: "confirmed",
+    });
+    const sharedRelationshipId = await domainsRepo.upsertWorksAt({
+      personEntityId: oldEntity.id,
+      companyEntityId: sharedCompany.id,
+      confidence: "INFERRED",
+      confidenceScore: 0.9,
+      source: "email_domain",
+    });
     await db
       .insertInto("entity_mentions")
       .values({
@@ -312,6 +325,16 @@ describe("emitFactsForSyncedItem", () => {
         synced_at: new Date().toISOString(),
       })
       .execute();
+    await domainsRepo.addEvidence({
+      relationshipId: sharedRelationshipId,
+      indexedFileId: "file-1",
+      note: "domain_promotion:shared.com",
+    });
+    await domainsRepo.addEvidence({
+      relationshipId: sharedRelationshipId,
+      indexedFileId: "file-2",
+      note: "email_domain:shared.com",
+    });
     await domainsRepo.upsertDomainObservation({
       domain: "onlyhere.com",
       proposedCompanyName: "Onlyhere",
@@ -349,9 +372,13 @@ describe("emitFactsForSyncedItem", () => {
     await expect(
       db.selectFrom("entity_mentions").select("id").where("source", "=", "email_domain").execute(),
     ).resolves.toEqual([]);
-    await expect(db.selectFrom("entity_relationship_evidence").select("id").execute()).resolves.toEqual([]);
-    const relationships = await db.selectFrom("entity_relationships").select("relationship_type").execute();
-    expect(relationships.map((row) => row.relationship_type)).toEqual(["works_at"]);
+    const remainingEvidence = await db
+      .selectFrom("entity_relationship_evidence")
+      .select(["relationship_id", "indexed_file_id"])
+      .execute();
+    expect(remainingEvidence).toEqual([{ relationship_id: sharedRelationshipId, indexed_file_id: "file-2" }]);
+    const relationships = await db.selectFrom("entity_relationships").select("id").execute();
+    expect(relationships.map((row) => row.id)).toEqual([sharedRelationshipId]);
     const observations = await db
       .selectFrom("entity_candidates")
       .select(["domain", "evidence_file_ids"])
