@@ -594,6 +594,7 @@ export async function buildDailyBriefSkeleton(input: {
   now: Date;
   cap: number;
   orgName: string | null;
+  timezone: string;
 }): Promise<DailyBriefSkeleton> {
   const { db } = input;
   const [window, carried] = await Promise.all([
@@ -751,6 +752,7 @@ export async function buildDailyBriefSkeleton(input: {
     nameAliases: readerSignals.nameAliases,
     windowStart: window.start,
     windowEnd: window.end,
+    timezone: input.timezone,
     contentUserEmails: input.contentUserEmails,
   });
   const todosNote = todos.notes.length > 0 ? todos.notes.join(" ") : null;
@@ -1745,6 +1747,7 @@ async function augmentRuntimeContext(args: AgentRuntimeContextArgs): Promise<Rec
       now: briefNow,
       cap: maxItemsPerSection,
       orgName: settingsRow?.org_name ?? null,
+      timezone: readString(args.baseContext.timezone) ?? "UTC",
     }),
   ]);
   const scopedRecentSummaries = durabilityEnabled

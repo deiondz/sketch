@@ -28,6 +28,7 @@ import type { Kysely } from "kysely";
 import { sql } from "kysely";
 import { normalizeName } from "../../connectors/name-normalize";
 import type { DB } from "../../db/schema";
+import { parseOnceSchedule } from "../../scheduler/parse-once";
 import { loadFileMeta } from "./evidence";
 import type { BriefItem, EvidenceRef } from "./types";
 import { filterDirectlyAccessibleFileIds } from "./visibility";
@@ -74,14 +75,15 @@ export interface BucketingResult {
 
 /**
  * Days overdue at windowEnd, or null when not yet due. A date-only deadline
- * ("2026-07-31", Linear-style) stays actionable through its whole due day:
- * `Date.parse` puts it at midnight UTC, which would otherwise mark it "0d
- * overdue" the same morning it is due. Timestamped deadlines compare as-is.
+ * ("2026-07-31", Linear-style) stays actionable through its whole due day IN
+ * THE READER'S TIMEZONE - end-of-day UTC would flip a July 31 deadline to
+ * overdue while July 31 is still running for a reader east of UTC, and mark
+ * it a day early for one west. Timestamped deadlines compare as-is.
  */
-export function overdueDaysAt(dueAt: string | null, windowEndMs: number): number | null {
+export function overdueDaysAt(dueAt: string | null, windowEndMs: number, timezone: string): number | null {
   if (!dueAt) return null;
   const dateOnly = !dueAt.includes("T");
-  const dueMs = dateOnly ? Date.parse(dueAt) + DAY_MS : Date.parse(dueAt);
+  const dueMs = dateOnly ? parseOnceSchedule(`${dueAt}T23:59:59.999`, timezone).getTime() : Date.parse(dueAt);
   if (Number.isNaN(dueMs) || dueMs > windowEndMs) return null;
   return Math.floor((windowEndMs - dueMs) / DAY_MS);
 }
@@ -100,7 +102,12 @@ function rankOf(classification: Classification): number {
  * Pure bucketing + claims-expiry + normalized-title dedupe. No DB access, so
  * the ranking rules are unit-testable directly against synthetic rows.
  */
-export function bucketTodoTasks(input: { rows: TodoTaskRow[]; cap: number; windowEnd: string }): BucketingResult {
+export function bucketTodoTasks(input: {
+  rows: TodoTaskRow[];
+  cap: number;
+  windowEnd: string;
+  timezone: string;
+}): BucketingResult {
   const windowEndMs = Date.parse(input.windowEnd);
   const squeeze = (title: string) =>
     normalizeName(title)
@@ -109,16 +116,22 @@ export function bucketTodoTasks(input: { rows: TodoTaskRow[]; cap: number; windo
       .trim();
 
   /**
-   * Clamped to windowEnd: a task edited after the run instant but before
-   * this code runs would otherwise carry a negative signal age, admitting it
-   * as fresh and winning dedupe ties - a same-anchor retry must classify
-   * identically.
+   * A post-window `updated_at` (the task was edited after the run instant)
+   * is NOT a freshness signal: updated_at is destructive, so the in-window
+   * value is unrecoverable, and treating the edit as fresh would let a stale
+   * task jump into the backlog bucket on a same-anchor retry. It falls to
+   * the stale classes instead - claims must be earned inside the window.
+   * latestEvidenceAt is already bounded to windowEnd at load time.
    */
-  const signalAtMs = (row: TodoTaskRow) => Math.min(Date.parse(row.latestEvidenceAt ?? row.updatedAt), windowEndMs);
+  const signalAtMs = (row: TodoTaskRow) => {
+    if (row.latestEvidenceAt !== null) return Date.parse(row.latestEvidenceAt);
+    const updatedMs = Date.parse(row.updatedAt);
+    return updatedMs > windowEndMs ? Number.NEGATIVE_INFINITY : updatedMs;
+  };
   const signalAgeDays = (row: TodoTaskRow) => Math.floor((windowEndMs - signalAtMs(row)) / DAY_MS);
 
   const classify = (row: TodoTaskRow): Classification => {
-    const overdueDays = overdueDaysAt(row.dueAt, windowEndMs);
+    const overdueDays = overdueDaysAt(row.dueAt, windowEndMs, input.timezone);
     const highPri = ["high", "urgent"].includes((row.priority ?? "").toLowerCase());
     if (row.moved) return { bucket: "moved" };
     if (overdueDays !== null && overdueDays <= CLAIM_FRESHNESS_DAYS) return { bucket: "overdue_recent" };
@@ -408,10 +421,16 @@ export async function composeTodos(input: {
   nameAliases: string[];
   windowStart: string;
   windowEnd: string;
+  timezone: string;
   contentUserEmails: string[] | undefined;
 }): Promise<ComposedTodos> {
   const { rows, evidenceByTask } = await loadTodoTaskRows(input);
-  const { selected, staleCounts } = bucketTodoTasks({ rows, cap: input.cap, windowEnd: input.windowEnd });
+  const { selected, staleCounts } = bucketTodoTasks({
+    rows,
+    cap: input.cap,
+    windowEnd: input.windowEnd,
+    timezone: input.timezone,
+  });
 
   /**
    * evidenceByTask already carries every visible evidence file for the whole
@@ -426,7 +445,7 @@ export async function composeTodos(input: {
   const overdueDaysById = new Map<string, number>();
   const windowEndMs = Date.parse(input.windowEnd);
   for (const { row } of selected) {
-    const overdueDays = overdueDaysAt(row.dueAt, windowEndMs);
+    const overdueDays = overdueDaysAt(row.dueAt, windowEndMs, input.timezone);
     if (overdueDays !== null) overdueDaysById.set(row.id, overdueDays);
   }
 

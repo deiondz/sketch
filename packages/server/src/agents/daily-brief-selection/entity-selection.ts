@@ -21,6 +21,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  */
 export const EVIDENCE_TYPE_WEIGHT: Record<string, number> = {
   fireflies: 3,
+  otter: 3,
   google_calendar: 3,
   gmail: 2,
   slack: 2,

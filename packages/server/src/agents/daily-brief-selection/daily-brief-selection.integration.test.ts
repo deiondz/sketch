@@ -300,6 +300,7 @@ describe("daily-brief-selection loaders on Postgres", () => {
       nameAliases: [],
       windowStart: WINDOW_START,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
       contentUserEmails: undefined,
     });
 
@@ -328,6 +329,7 @@ describe("daily-brief-selection loaders on Postgres", () => {
       nameAliases: [],
       windowStart: WINDOW_START,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
       contentUserEmails: undefined,
     });
 

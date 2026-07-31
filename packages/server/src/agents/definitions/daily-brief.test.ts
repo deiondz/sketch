@@ -1261,6 +1261,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     };
 
     const first = await buildDailyBriefSkeleton(input);
@@ -1295,6 +1296,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     expect(skeleton.todos.filter((item) => item.structuredPayload?.taskId === "task-late")).toEqual([]);
@@ -1314,6 +1316,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     const noteItem = skeleton.todos.find((item) => item.structuredPayload?.identityKind === "note");
@@ -1458,6 +1461,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     const carried = skeleton.customerUpdates.find((item) => item.structuredPayload?.identityId === "ent-acme");
@@ -1488,6 +1492,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     expect(skeleton.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-acme")).toBe(false);
@@ -1515,6 +1520,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     const carried = skeleton.customerUpdates.find((item) => item.structuredPayload?.identityId === "ent-acme");
@@ -1588,6 +1594,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
     expect(forReader.todos.some((item) => item.structuredPayload?.identityId === "task-invisible")).toBe(false);
 
@@ -1601,6 +1608,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
     expect(forAdmin.todos.some((item) => item.structuredPayload?.identityId === "task-invisible")).toBe(true);
   });
@@ -1628,6 +1636,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     const item = skeleton.todos.find((entry) => entry.structuredPayload?.identityId === "task-mixed-evidence");
@@ -1674,6 +1683,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: CAP,
       orgName: null,
+      timezone: "UTC",
     });
 
     expect(skeleton.todos).toHaveLength(CAP);
@@ -1709,6 +1719,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
     expect(skeletonA.windowStart).toBe("2026-06-24T06:00:00.000Z");
     expect(skeletonA.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-route-a")).toBe(true);
@@ -1723,6 +1734,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
     expect(skeletonB.windowStart).toBe("2026-06-24T18:00:00.000Z");
     expect(skeletonB.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-route-a")).toBe(false);
@@ -1772,6 +1784,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     const item = skeleton.customerUpdates.find((entry) => entry.structuredPayload?.identityId === "ent-acme");
@@ -1828,6 +1841,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     expect(skeleton.todos.some((item) => item.structuredPayload?.identityId === "task-creator-owned")).toBe(true);
@@ -1863,6 +1877,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     expect(skeleton.todos.some((item) => item.structuredPayload?.identityId === "task-hidden-movement")).toBe(false);
@@ -1890,6 +1905,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     const item = skeleton.todos.find((entry) => entry.structuredPayload?.identityId === "task-visible-movement");
@@ -1945,6 +1961,7 @@ describe("buildDailyBriefSkeleton", () => {
       now: NOW_FOR_SKELETON,
       cap: 5,
       orgName: null,
+      timezone: "UTC",
     });
 
     expect(skeleton.customerUpdates.some((item) => item.structuredPayload?.identityId === "ent-acme")).toBe(false);

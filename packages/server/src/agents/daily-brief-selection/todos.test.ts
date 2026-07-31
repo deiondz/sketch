@@ -33,7 +33,12 @@ describe("bucketTodoTasks: bucket ordering", () => {
     const highPriority = task({ id: "high-pri", priority: "high", updatedAt: isoDaysAgo(3) });
     const backlog = task({ id: "backlog", updatedAt: isoDaysAgo(3) });
 
-    const result = bucketTodoTasks({ rows: [backlog, highPriority, overdue, moved], cap: 10, windowEnd: WINDOW_END });
+    const result = bucketTodoTasks({
+      rows: [backlog, highPriority, overdue, moved],
+      cap: 10,
+      windowEnd: WINDOW_END,
+      timezone: "UTC",
+    });
 
     expect(result.selected.map((entry) => entry.row.id)).toEqual(["moved", "overdue", "high-pri", "backlog"]);
     expect(result.selected.map((entry) => entry.bucket)).toEqual([
@@ -51,6 +56,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", dueAt: isoDaysAgo(14) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].bucket).toBe("overdue_recent");
@@ -62,6 +68,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", dueAt: isoDaysAgo(15) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(0);
     expect(result.staleCounts.overdue).toBe(1);
@@ -72,6 +79,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", priority: "urgent", updatedAt: isoDaysAgo(14) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].bucket).toBe("high_priority");
@@ -83,6 +91,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", priority: "urgent", updatedAt: isoDaysAgo(15) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(0);
     expect(result.staleCounts.highPriority).toBe(1);
@@ -93,6 +102,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", updatedAt: isoDaysAgo(14) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].bucket).toBe("backlog");
@@ -104,6 +114,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", updatedAt: isoDaysAgo(15) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(0);
     expect(result.staleCounts.backlog).toBe(1);
@@ -115,6 +126,7 @@ describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
       rows: [task({ id: "t", updatedAt: isoDaysAgo(0), latestEvidenceAt: isoDaysAgo(15) })],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(0);
     expect(result.staleCounts.backlog).toBe(1);
@@ -127,6 +139,7 @@ describe("bucketTodoTasks: cap and dedupe", () => {
       rows: [task({ id: "a", moved: true }), task({ id: "b", moved: true }), task({ id: "c", moved: true })],
       cap: 2,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(2);
   });
@@ -139,6 +152,7 @@ describe("bucketTodoTasks: cap and dedupe", () => {
       ],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].row.id).toBe("dup-a");
@@ -158,6 +172,7 @@ describe("bucketTodoTasks: cap and dedupe", () => {
       ],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected.map((entry) => entry.row.id)).toEqual(["moved-twin"]);
     expect(result.selected[0].bucket).toBe("moved");
@@ -172,6 +187,7 @@ describe("bucketTodoTasks: cap and dedupe", () => {
       ],
       cap: 10,
       windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].row.id).toBe("backlog-new");
@@ -179,45 +195,59 @@ describe("bucketTodoTasks: cap and dedupe", () => {
   });
 });
 
-describe("bucketTodoTasks: post-window signal clamp", () => {
+describe("bucketTodoTasks: post-window updated_at is not a signal", () => {
   /**
-   * A task edited after windowEnd (between the run instant and the query)
-   * must classify exactly like one edited at windowEnd - a same-anchor
-   * retry sees a later updatedAt and must not diverge.
+   * updated_at is destructive: an edit after windowEnd overwrites whatever
+   * the in-window value was, so it cannot prove in-window freshness. It
+   * falls to the stale digest instead of jumping into backlog - claims must
+   * be earned inside the window. In-window evidence still wins normally.
    */
-  it("clamps a post-window updatedAt to windowEnd instead of treating it as negative age", () => {
-    const late = bucketTodoTasks({
+  it("treats a post-window updatedAt as stale, never as fresh backlog", () => {
+    const result = bucketTodoTasks({
       rows: [task({ id: "edited-late", updatedAt: new Date(WINDOW_END_MS + 60 * 60 * 1000).toISOString() })],
       cap: 5,
       windowEnd: WINDOW_END,
-    });
-    const atEnd = bucketTodoTasks({
-      rows: [task({ id: "edited-late", updatedAt: WINDOW_END })],
-      cap: 5,
-      windowEnd: WINDOW_END,
+      timezone: "UTC",
     });
 
-    expect(late.selected.map((entry) => entry.bucket)).toEqual(atEnd.selected.map((entry) => entry.bucket));
-    expect(late.selected[0]?.bucket).toBe("backlog");
+    expect(result.selected).toHaveLength(0);
+    expect(result.staleCounts.backlog).toBe(1);
+  });
+
+  it("still admits the task when it has in-window evidence alongside a post-window edit", () => {
+    const result = bucketTodoTasks({
+      rows: [
+        task({
+          id: "edited-late",
+          updatedAt: new Date(WINDOW_END_MS + 60 * 60 * 1000).toISOString(),
+          latestEvidenceAt: isoDaysAgo(1),
+        }),
+      ],
+      cap: 5,
+      windowEnd: WINDOW_END,
+      timezone: "UTC",
+    });
+
+    expect(result.selected.map((entry) => entry.bucket)).toEqual(["backlog"]);
   });
 });
 
 describe("overdueDaysAt: date-only deadlines", () => {
   it("keeps a date-only deadline actionable through its due day", () => {
-    expect(overdueDaysAt("2026-07-29", Date.parse("2026-07-29T08:00:00.000Z"))).toBeNull();
+    expect(overdueDaysAt("2026-07-29", Date.parse("2026-07-29T08:00:00.000Z"), "UTC")).toBeNull();
   });
 
   it("marks a date-only deadline overdue the morning after its due day", () => {
-    expect(overdueDaysAt("2026-07-28", Date.parse("2026-07-29T08:00:00.000Z"))).toBe(0);
+    expect(overdueDaysAt("2026-07-28", Date.parse("2026-07-29T08:00:00.000Z"), "UTC")).toBe(0);
   });
 
   it("compares a timestamped deadline as-is", () => {
-    expect(overdueDaysAt("2026-07-29T06:00:00.000Z", Date.parse("2026-07-29T08:00:00.000Z"))).toBe(0);
+    expect(overdueDaysAt("2026-07-29T06:00:00.000Z", Date.parse("2026-07-29T08:00:00.000Z"), "UTC")).toBe(0);
   });
 
   it("returns null for a missing or unparseable due date", () => {
-    expect(overdueDaysAt(null, WINDOW_END_MS)).toBeNull();
-    expect(overdueDaysAt("not-a-date", WINDOW_END_MS)).toBeNull();
+    expect(overdueDaysAt(null, WINDOW_END_MS, "UTC")).toBeNull();
+    expect(overdueDaysAt("not-a-date", WINDOW_END_MS, "UTC")).toBeNull();
   });
 });
 
