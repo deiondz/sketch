@@ -1,0 +1,159 @@
+import { describe, expect, it } from "vitest";
+import { type TodoTaskRow, bucketTodoTasks, buildStaleDigestNotes } from "./todos";
+
+const WINDOW_END = "2026-07-29T00:00:00.000Z";
+const WINDOW_END_MS = Date.parse(WINDOW_END);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function isoDaysAgo(days: number): string {
+  return new Date(WINDOW_END_MS - days * DAY_MS).toISOString();
+}
+
+function task(overrides: Partial<TodoTaskRow> & { id: string }): TodoTaskRow {
+  return {
+    title: overrides.id,
+    status: "open",
+    priority: null,
+    dueAt: null,
+    provenance: "structural",
+    parentEntityId: null,
+    parentName: null,
+    assigneeEntityId: null,
+    updatedAt: isoDaysAgo(0),
+    latestEvidenceAt: null,
+    moved: false,
+    ...overrides,
+  };
+}
+
+describe("bucketTodoTasks: bucket ordering", () => {
+  it("orders moved > overdue<=14d > high-priority-recent > recent backlog", () => {
+    const moved = task({ id: "moved", moved: true, updatedAt: isoDaysAgo(0) });
+    const overdue = task({ id: "overdue", dueAt: isoDaysAgo(5), updatedAt: isoDaysAgo(5) });
+    const highPriority = task({ id: "high-pri", priority: "high", updatedAt: isoDaysAgo(3) });
+    const backlog = task({ id: "backlog", updatedAt: isoDaysAgo(3) });
+
+    const result = bucketTodoTasks({ rows: [backlog, highPriority, overdue, moved], cap: 10, windowEnd: WINDOW_END });
+
+    expect(result.selected.map((entry) => entry.row.id)).toEqual(["moved", "overdue", "high-pri", "backlog"]);
+    expect(result.selected.map((entry) => entry.bucket)).toEqual([
+      "moved",
+      "overdue_recent",
+      "high_priority",
+      "backlog",
+    ]);
+  });
+});
+
+describe("bucketTodoTasks: claims-expire at the 14-day boundary", () => {
+  it("keeps an overdue task exactly 14 days overdue in overdue_recent", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", dueAt: isoDaysAgo(14) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(1);
+    expect(result.selected[0].bucket).toBe("overdue_recent");
+    expect(result.staleCounts.overdue).toBe(0);
+  });
+
+  it("collapses an overdue task 15 days overdue into the stale digest", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", dueAt: isoDaysAgo(15) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(0);
+    expect(result.staleCounts.overdue).toBe(1);
+  });
+
+  it("keeps a high-priority task with a signal exactly 14 days old", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", priority: "urgent", updatedAt: isoDaysAgo(14) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(1);
+    expect(result.selected[0].bucket).toBe("high_priority");
+    expect(result.staleCounts.highPriority).toBe(0);
+  });
+
+  it("collapses a high-priority task with a signal 15 days old into the stale digest", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", priority: "urgent", updatedAt: isoDaysAgo(15) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(0);
+    expect(result.staleCounts.highPriority).toBe(1);
+  });
+
+  it("keeps a signal-less backlog task with activity exactly 14 days old", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", updatedAt: isoDaysAgo(14) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(1);
+    expect(result.selected[0].bucket).toBe("backlog");
+    expect(result.staleCounts.backlog).toBe(0);
+  });
+
+  it("collapses a backlog task with activity 15 days old into the stale digest", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", updatedAt: isoDaysAgo(15) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(0);
+    expect(result.staleCounts.backlog).toBe(1);
+  });
+
+  it("uses the latest task-evidence date over updated_at for signal age", () => {
+    // updated_at is fresh (bulk re-extraction stamp) but the real evidence is stale.
+    const result = bucketTodoTasks({
+      rows: [task({ id: "t", updatedAt: isoDaysAgo(0), latestEvidenceAt: isoDaysAgo(15) })],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(0);
+    expect(result.staleCounts.backlog).toBe(1);
+  });
+});
+
+describe("bucketTodoTasks: cap and dedupe", () => {
+  it("caps the selected list even when more tasks qualify", () => {
+    const result = bucketTodoTasks({
+      rows: [task({ id: "a", moved: true }), task({ id: "b", moved: true }), task({ id: "c", moved: true })],
+      cap: 2,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(2);
+  });
+
+  it("collapses near-duplicate titles by normalized title, keeping the higher-ranked row", () => {
+    const result = bucketTodoTasks({
+      rows: [
+        task({ id: "dup-a", title: "Follow up with the customer", dueAt: isoDaysAgo(1) }),
+        task({ id: "dup-b", title: "follow up with customer.", dueAt: isoDaysAgo(2) }),
+      ],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(1);
+    expect(result.selected[0].row.id).toBe("dup-a");
+  });
+});
+
+describe("buildStaleDigestNotes", () => {
+  it("emits no notes when every stale count is zero", () => {
+    expect(buildStaleDigestNotes({ overdue: 0, highPriority: 0, backlog: 0 })).toEqual([]);
+  });
+
+  it("emits one note per non-zero stale class", () => {
+    const notes = buildStaleDigestNotes({ overdue: 2, highPriority: 0, backlog: 3 });
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toContain("2 commitment(s)");
+    expect(notes[1]).toContain("3 open item(s)");
+  });
+});
