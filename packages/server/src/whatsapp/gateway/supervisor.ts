@@ -23,6 +23,8 @@ export const WHATSAPP_GATEWAY_HEALTH_INTERVAL_MS = 30_000;
 export const WHATSAPP_GATEWAY_SHUTDOWN_GRACE_MS = 10_000;
 export const WHATSAPP_GATEWAY_KILL_GRACE_MS = 5_000;
 export const WHATSAPP_GATEWAY_LOGGED_OUT_EXIT_CODE = 64;
+/** Clears the pause boundary so the resume does not wake a millisecond early and re-defer itself. */
+export const QUARANTINE_RESUME_MARGIN_MS = 1_000;
 
 type LeaseRow = import("kysely").Selectable<WhatsAppSessionLeaseTable>;
 
@@ -125,6 +127,7 @@ export class WhatsAppGatewaySupervisor {
   private loggedOut = false;
   private startedSuccessfully = false;
   private respawnScheduled = false;
+  private quarantineResumeScheduled = false;
   private lastHealth: WhatsAppFacadeHealth | null = null;
   private lastPublishedSocketState: WhatsAppSocketStatePublication | null = null;
   private lastSocketGeneration: number | null = null;
@@ -403,11 +406,17 @@ export class WhatsAppGatewaySupervisor {
     }
   }
 
-  private async reconnectPaused(): Promise<boolean> {
+  /** Milliseconds left on the reconnect pause, or null when reconnects are allowed. */
+  private async reconnectPauseRemainingMs(): Promise<number | null> {
     const state = await this.leases.readQuarantine();
-    if (!state.pausedUntil) return false;
+    if (!state.pausedUntil) return null;
     const remainingMs = Date.parse(state.pausedUntil) - this.now();
-    return Number.isFinite(remainingMs) && remainingMs > 0;
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) return null;
+    return remainingMs;
+  }
+
+  private async reconnectPaused(): Promise<boolean> {
+    return (await this.reconnectPauseRemainingMs()) !== null;
   }
 
   private async restart(reason: string): Promise<void> {
@@ -417,8 +426,9 @@ export class WhatsAppGatewaySupervisor {
      * shared lease row precisely so it survives a child crash — a respawned child starts with
      * fresh in-memory counters and would otherwise resume hammering immediately.
      */
-    if (await this.reconnectPaused()) {
-      this.options.logger.info({ reason }, "Skipping WhatsApp gateway restart — reconnects are quarantined");
+    const pausedForMs = await this.reconnectPauseRemainingMs();
+    if (pausedForMs !== null) {
+      this.scheduleQuarantineResume(reason, pausedForMs);
       return;
     }
     this.restarting = true;
@@ -525,6 +535,45 @@ export class WhatsAppGatewaySupervisor {
       () => undefined,
     );
     return publication;
+  }
+
+  /**
+   * Re-arms a restart for when the pause expires.
+   *
+   * Without this a quarantined restart is a permanent outage: `runScheduledRespawn` clears
+   * `respawnScheduled` before it calls `restart`, so a `restart` that returns early leaves nothing
+   * scheduled and the gateway stays down until a human restarts the process. The plan requires
+   * every pause to self-resume, so the skip has to hand off to a successor rather than just stop.
+   */
+  private scheduleQuarantineResume(reason: string, remainingMs: number): void {
+    if (this.quarantineResumeScheduled || this.stopping || this.loggedOut) return;
+    const waitMs = remainingMs + QUARANTINE_RESUME_MARGIN_MS;
+    this.quarantineResumeScheduled = true;
+    this.options.logger.info(
+      { reason, waitMs },
+      "Deferring WhatsApp gateway restart until the reconnect quarantine expires",
+    );
+    void this.runQuarantineResume(reason, waitMs);
+  }
+
+  private async runQuarantineResume(reason: string, waitMs: number): Promise<void> {
+    try {
+      await this.sleep(waitMs);
+    } catch (error) {
+      this.quarantineResumeScheduled = false;
+      this.options.logger.error({ error }, "WhatsApp gateway quarantine resume backoff failed");
+      this.scheduleRespawn("failed gateway quarantine resume backoff");
+      return;
+    }
+    this.quarantineResumeScheduled = false;
+    if (this.stopping || this.loggedOut) return;
+    try {
+      await this.restart(reason);
+    } catch (error) {
+      if (!this.stopping && !this.loggedOut) {
+        this.options.logger.error({ error }, "WhatsApp gateway quarantine resume failed");
+      }
+    }
   }
 
   private scheduleRespawn(reason: string, context: Record<string, unknown> = {}): void {
