@@ -20,7 +20,21 @@ export async function filterDirectlyAccessibleFileIds(
   userEmails: string[] | undefined,
 ): Promise<Set<string>> {
   if (fileIds.length === 0) return new Set();
-  if (userEmails === undefined) return new Set(fileIds);
+  if (userEmails === undefined) {
+    /**
+     * Admin read-all bypasses ACLs, never the archive flag: some callers
+     * (task evidence) query file ids without their own archive predicate, so
+     * skipping this check would let archived files count as evidence for
+     * bypass admins only.
+     */
+    const rows = await db
+      .selectFrom("indexed_files")
+      .select("id")
+      .where("id", "in", fileIds)
+      .where("is_archived", "=", 0)
+      .execute();
+    return new Set(rows.map((row) => row.id));
+  }
   if (userEmails.length === 0) return new Set();
 
   const files = await db

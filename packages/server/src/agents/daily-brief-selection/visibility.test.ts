@@ -118,6 +118,16 @@ describe("filterDirectlyAccessibleFileIds", () => {
     expect(visible.has("file-archived")).toBe(false);
   });
 
+  it("admin read-all bypass still excludes archived files", async () => {
+    await seedFile(db, { id: "file-live-admin" });
+    await seedFile(db, { id: "file-archived-admin", archived: 1 });
+
+    const visible = await filterDirectlyAccessibleFileIds(db, ["file-live-admin", "file-archived-admin"], undefined);
+
+    expect(visible.has("file-live-admin")).toBe(true);
+    expect(visible.has("file-archived-admin")).toBe(false);
+  });
+
   it("admits a file via scope membership", async () => {
     await db
       .insertInto("access_scopes")
