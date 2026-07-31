@@ -79,7 +79,7 @@ import { wireWhatsAppHandlers } from "./whatsapp/adapter";
 import { createDbAuthState, readStoredPairing } from "./whatsapp/auth-store";
 import { WhatsAppBackfillWorker } from "./whatsapp/backfill-worker";
 import { WhatsAppBot } from "./whatsapp/bot";
-import type { WhatsAppSocketFacade } from "./whatsapp/facade-contract";
+import { type WhatsAppSocketFacade, isWhatsAppPaired } from "./whatsapp/facade-contract";
 import { GatewayClientFacade } from "./whatsapp/gateway-client-facade";
 import { InProcessWhatsAppLease, WhatsAppGatewaySupervisor } from "./whatsapp/gateway/supervisor";
 import { InProcessSocketFacade } from "./whatsapp/in-process-socket-facade";
@@ -486,10 +486,19 @@ export async function createServer(config: Config, options?: CreateServerOptions
           users,
           settings: settingsRepo,
           definitions: createOperationalAlertDefinitions({
-            isBaileysGatewayDisconnected: () =>
-              whatsappSupervisor
-                ? whatsappSupervisor.requiresPairing || !whatsappSupervisor.isConnected
-                : Boolean(whatsappBot && !whatsappBot.isConnected),
+            /**
+             * Paired but not live. Bare `!isLive` would hold a permanently active disconnected
+             * alert for a tenant that is intentionally unpaired, and before liveness became
+             * honest this predicate read stored credentials — which is why ~770 consecutive
+             * failures each raised an alert that was immediately discarded as resolved.
+             */
+            isBaileysGatewayDisconnected: async () => {
+              if (whatsappSupervisor) {
+                return whatsappSupervisor.requiresPairing || !whatsappSupervisor.isConnected;
+              }
+              if (!whatsappBot) return false;
+              return (await whatsappBot.isPaired()) && !whatsappBot.isConnected;
+            },
             getConnectedWhatsAppNumber: async () => (await whatsapp.pairing.status()).phoneNumber ?? null,
             reconnectUrl: channelsReconnectUrl(config.BASE_URL),
           }),
@@ -968,14 +977,18 @@ export async function createServer(config: Config, options?: CreateServerOptions
   if (connect) {
     await startSlackBotIfConfigured().catch(() => {});
 
-    const whatsappConnected = whatsappBot ? await whatsappBot.start() : (await whatsapp.pairing.status()).connected;
-    if (whatsappConnected) {
-      logger.info("WhatsApp connected");
+    /**
+     * Pairedness, not liveness: `start()` launches a socket and returns before it opens, so the
+     * old wording claimed "WhatsApp connected" for a tenant whose socket never came up.
+     */
+    const whatsappPaired = whatsappBot ? await whatsappBot.start() : isWhatsAppPaired(await whatsapp.pairing.status());
+    if (whatsappPaired) {
+      logger.info("WhatsApp session found — connecting");
     } else {
       logger.info("WhatsApp not paired — use GET /api/channels/whatsapp/pair to connect");
     }
 
-    if (!slack && !whatsappConnected) {
+    if (!slack && !whatsappPaired) {
       logger.info("No channels active — pair WhatsApp via GET /api/channels/whatsapp/pair or configure Slack tokens");
     }
   }

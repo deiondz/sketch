@@ -102,7 +102,7 @@ export function channelRoutes(deps: ChannelDeps) {
       {
         platform: "whatsapp" as const,
         configured: isWhatsAppPaired(whatsappStatus),
-        connected: whatsappStatus?.connected ? true : null,
+        connected: isWhatsAppPaired(whatsappStatus) ? Boolean(whatsappStatus?.connected) : null,
         phoneNumber: whatsappStatus?.phoneNumber ?? null,
         fromAddress: null,
       },
