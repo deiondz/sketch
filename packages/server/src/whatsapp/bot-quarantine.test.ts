@@ -251,6 +251,54 @@ describe("WhatsAppBot reconnect quarantine", () => {
     expect(guard.state.pausedUntil).toBeNull();
   });
 
+  /**
+   * The failure counter must survive a process restart. A gateway child that crashes on every
+   * connection attempt respawns with fresh memory, and if the count restarted at zero it would
+   * never reach the threshold and never quarantine — retrying forever, which is the bypass
+   * Decision 8 warns about and the exact behaviour this whole change exists to stop.
+   */
+  it("resumes counting failures across a restart instead of starting over", async () => {
+    const guard = createGuard();
+    const crashed = createBot(guard);
+    await driveCloses(crashed, 405, 2);
+    expect(guard.state.pausedUntil).toBeNull();
+    expect(guard.state.consecutiveFailures).toBe(2);
+
+    /** A fresh instance stands in for the respawned child: same lease row, empty memory. */
+    const respawned = createBot(guard);
+    await driveCloses(respawned, 405, 1);
+
+    expect(guard.state.pausedUntil).not.toBeNull();
+  });
+
+  /**
+   * Quarantine → disconnect → re-pair → open → watchdog close. Without the pause being cleared,
+   * a freshly paired healthy tenant goes dark again at the first quiet period, for as long as the
+   * stale pause had left to run.
+   */
+  it("comes back and stays back after a quarantined tenant re-pairs", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    await driveCloses(bot, 405, 3);
+    expect(guard.state.pausedUntil).not.toBeNull();
+
+    await bot.disconnect();
+
+    const repaired = createConnectionSocket();
+    attach(bot, repaired, 50);
+    await repaired.emit({ connection: "open" });
+    expect(guard.state.pausedUntil).toBeNull();
+
+    (bot as unknown as { intentionalCloseGeneration: number | null }).intentionalCloseGeneration = 50;
+    await repaired.emit({ connection: "close", lastDisconnect: undefined });
+
+    expect(guard.state.pausedUntil).toBeNull();
+    expect(guard.state.consecutiveFailures).toBe(0);
+    await expect(
+      (bot as unknown as { blockedByQuarantine: (reason: string) => Promise<boolean> }).blockedByQuarantine("test"),
+    ).resolves.toBe(false);
+  });
+
   it("refuses to start pairing while quarantined and says so in plain language", async () => {
     const guard = createGuard();
     const bot = createBot(guard);

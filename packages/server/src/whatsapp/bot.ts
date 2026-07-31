@@ -220,6 +220,8 @@ export class WhatsAppBot {
   /** Bumped by every teardown so an in-flight createSocket can tell it has been superseded. */
   private socketEpoch = 0;
   private consecutiveFailures = 0;
+  /** False until the persisted failure count has been loaded, so a restart cannot reset progress. */
+  private failureCountLoaded = false;
   private sock: WASocket | null = null;
   private handler: WhatsAppMessageHandler | null = null;
   private historyHandler: WhatsAppHistoryMessagesHandler | null = null;
@@ -597,6 +599,8 @@ export class WhatsAppBot {
     statusCode: number | undefined,
     socketGeneration: number,
   ): Promise<number | null> {
+    await this.loadPersistedFailureCount();
+
     if (!countsAsFailure(disconnectClass)) {
       /** Watchdog closes and protocol restarts are not failures, so a quiet tenant cannot drift into quarantine. */
       this.consecutiveFailures = 0;
@@ -626,6 +630,34 @@ export class WhatsAppBot {
 
     await this.reconnectGuard?.recordFailure({ consecutiveFailures: this.consecutiveFailures, lastError });
     return this.reconnectDelayMs?.(statusCode, this.reconnectAttempt + 1) ?? this.backoffDelay();
+  }
+
+  /**
+   * Restores the consecutive-failure count from the lease row once per process.
+   *
+   * Without this the counter is memory-only, and a gateway child that crashes on every connection
+   * attempt respawns at zero, never reaches the quarantine threshold, and retries forever — the
+   * precise bypass Decision 8 warns about. Persisting the pause alone is not sufficient, because
+   * a tenant that never accumulates failures never gets a pause to persist.
+   */
+  private async loadPersistedFailureCount(): Promise<void> {
+    if (this.failureCountLoaded || !this.reconnectGuard) {
+      this.failureCountLoaded = true;
+      return;
+    }
+    this.failureCountLoaded = true;
+    try {
+      const state = await this.reconnectGuard.read();
+      if (state.consecutiveFailures > this.consecutiveFailures) {
+        this.consecutiveFailures = state.consecutiveFailures;
+        this.logger.info(
+          { consecutiveFailures: this.consecutiveFailures },
+          "Restored WhatsApp consecutive failure count from the session lease",
+        );
+      }
+    } catch (err) {
+      this.logger.warn({ err }, "Could not restore WhatsApp failure count — starting from zero");
+    }
   }
 
   private backoffDelay(): number {
@@ -953,6 +985,7 @@ export class WhatsAppBot {
 
     this.activeSocketGeneration = socketGeneration;
     this.sock = socket;
+    this.intentionalCloseGeneration = null;
     this.setSocketState("connecting", socketGeneration);
     socket.ev.on("creds.update", authState.saveCreds);
     this.registerConnectionHandler(socket, authState, socketGeneration);
@@ -982,6 +1015,7 @@ export class WhatsAppBot {
         this.reconnectAttempt = 0;
         /** A working connection is the proof that whatever caused the pause is over. */
         this.consecutiveFailures = 0;
+        this.failureCountLoaded = true;
         await this.reconnectGuard?.clear();
         await this.onConnectionOpen?.(socketGeneration);
         void this.syncAllGroups();
@@ -1425,7 +1459,11 @@ export class WhatsAppBot {
       if (Date.now() - this.lastMessageAt > WATCHDOG_STALE_MS) {
         this.logger.warn("WhatsApp watchdog — no messages in 30 minutes, forcing reconnect");
         if (this.sock) {
-          /** Self-inflicted, so the resulting close must not advance the failure counter. */
+          /**
+           * Self-inflicted, so the resulting close must not advance the failure counter. Scoped to
+           * the generation being closed: a socket that never emits its close would otherwise leave
+           * the flag armed and mask the next genuine failure on that same generation.
+           */
           this.intentionalCloseGeneration = this.activeSocketGeneration;
           this.sock.end(undefined);
         }

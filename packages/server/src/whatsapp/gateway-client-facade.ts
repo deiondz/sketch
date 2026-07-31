@@ -34,6 +34,14 @@ interface GatewayClientFacadeOptions {
   fetch?: typeof fetch;
   beforePairingStart?: () => Promise<void>;
   pairingStatus?: () => Promise<WhatsAppPairingStatus>;
+  /**
+   * Parent-side unpair used when the gateway child cannot be reached.
+   *
+   * Disconnect is the recovery path an admin reaches for precisely when the connection is
+   * unhealthy, so it must not depend on a live child. Quarantine deliberately suppresses child
+   * respawn, which would otherwise leave the button dead for exactly the tenants who need it.
+   */
+  logoutFallback?: () => Promise<void>;
   queryTimeoutMs?: number;
 }
 
@@ -104,7 +112,14 @@ export class GatewayClientFacade implements WhatsAppSocketFacade {
       await this.request("/pairing-sessions/current", { method: "DELETE" }, whatsAppOkResponseSchema);
     },
     logout: async (): Promise<void> => {
-      await this.request("/authentication", { method: "DELETE" }, whatsAppOkResponseSchema);
+      try {
+        await this.request("/authentication", { method: "DELETE" }, whatsAppOkResponseSchema);
+        return;
+      } catch (error) {
+        if (!this.options.logoutFallback) throw error;
+        this.options.logger.warn({ error }, "WhatsApp gateway unreachable for logout — unpairing from the parent");
+      }
+      await this.options.logoutFallback();
     },
   };
 

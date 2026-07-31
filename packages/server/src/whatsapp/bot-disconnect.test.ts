@@ -4,6 +4,14 @@ import type { DB } from "../db/schema";
 import { createTestDb, createTestLogger } from "../test-utils";
 import { WhatsAppBot } from "./bot";
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
 function createAuthState() {
   return {
     state: { creds: {}, keys: {} },
@@ -90,6 +98,40 @@ describe("WhatsAppBot.disconnect", () => {
 
     expect(internals.reconnectTimer).toBeNull();
     clearTimeout(pending);
+  });
+
+  /**
+   * Plan test 3. `createSocket` used to clear `stopping` on entry and never re-check it, so an
+   * attempt already past its first await could reinstall a socket after a completed disconnect and
+   * silently undo it — leaving a tenant the admin believed was unpaired still connected.
+   */
+  it("survives a disconnect landing mid-flight and reinstalls nothing", async () => {
+    const authState = createAuthState();
+    /** Stands in for the lease wait: createSocket is parked past its first await. */
+    const lease = deferred();
+    const enteredLeaseWait = deferred();
+
+    const bot = new WhatsAppBot({
+      db,
+      logger: createTestLogger(),
+      watchdogEnabled: false,
+      authStateFactory: async () => authState as never,
+      beforeSocketOpen: async () => {
+        enteredLeaseWait.resolve();
+        await lease.promise;
+      },
+    });
+
+    const creating = (bot as unknown as { createSocket: () => Promise<void> }).createSocket();
+    await enteredLeaseWait.promise;
+
+    await bot.disconnect();
+    lease.resolve();
+    await creating;
+
+    expect((bot as unknown as { sock: unknown }).sock).toBeNull();
+    expect(bot.isConnected).toBe(false);
+    expect(authState.clearCreds).toHaveBeenCalled();
   });
 
   it("ends and releases the live socket", async () => {
