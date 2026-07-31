@@ -44,7 +44,11 @@ import {
   restrictEvidenceSources,
   selectEntities,
 } from "../daily-brief-selection";
-import { type FollowupReminderView, reconcileFollowupReminderItems } from "../followup-reminder";
+import {
+  type FollowupReminderView,
+  countReminderSectionItemsForFallback,
+  reconcileFollowupReminderItems,
+} from "../followup-reminder";
 import type {
   AgentApiItem,
   AgentDefinition,
@@ -1997,25 +2001,6 @@ async function appendBriefTaskActivity(
   }
 }
 
-/**
- * Per-destination-section item counts for the fallback masthead line. Must
- * match where reconcileFollowupReminderItems actually renders each list:
- * pending merges into the todos section, looksResolved has its own section,
- * and untracked (or the error-path fallback list, which reconciles into the
- * same bucket) has its own section - each must be gated on that section
- * being enabled, or the masthead total can count items a disabled section
- * never shows.
- */
-function countFollowupReminderItems(view: FollowupReminderView): {
-  pending: number;
-  looksResolved: number;
-  untracked: number;
-} {
-  return view.status === "ok"
-    ? { pending: view.pending.length, looksResolved: view.looksResolved.length, untracked: view.untracked.length }
-    : { pending: 0, looksResolved: 0, untracked: view.fallback.length };
-}
-
 export const dailyBriefDefinition: AgentDefinition = {
   key: DAILY_BRIEF_AGENT_KEY,
   version: DAILY_BRIEF_AGENT_VERSION,
@@ -2123,9 +2108,13 @@ export const dailyBriefDefinition: AgentDefinition = {
       ? parseTodaysMeetings(runtimeContext.todaysMeetings).length
       : 0;
     const reminder = runtimeContext.followupReminder;
+    const maxItemsPerSection =
+      typeof runtimeContext.maxItemsPerSection === "number"
+        ? runtimeContext.maxItemsPerSection
+        : Number.POSITIVE_INFINITY;
     const reminderCounts =
       reminder && typeof reminder === "object"
-        ? countFollowupReminderItems(reminder as FollowupReminderView)
+        ? countReminderSectionItemsForFallback(reminder as FollowupReminderView, skeleton.todos, maxItemsPerSection)
         : { pending: 0, looksResolved: 0, untracked: 0 };
     const total =
       (enabled("customer_updates") ? skeleton.customerUpdates.length : 0) +

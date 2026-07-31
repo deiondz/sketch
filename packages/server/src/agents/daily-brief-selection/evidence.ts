@@ -332,11 +332,30 @@ export async function loadTwoWayGmailFileIds(db: Kysely<DB>, gmailFileIds: strin
   const unique = [...new Set(gmailFileIds)];
   if (unique.length === 0) return out;
 
-  const tenantEmails = (
-    await db.selectFrom("users").select("email").where("type", "=", "human").where("email", "is not", null).execute()
-  )
-    .map((row) => row.email?.trim().toLowerCase())
-    .filter((email): email is string => Boolean(email));
+  const humanUsers = await db.selectFrom("users").select(["id", "email"]).where("type", "=", "human").execute();
+  const humanUserIds = humanUsers.map((row) => row.id);
+  /**
+   * A human user's outbound address isn't always their primary users.email -
+   * a Gmail connection can carry a different provider_email
+   * (user_provider_identities), and mail sent from that address is still the
+   * tenant sending, not an inbound customer message.
+   */
+  const providerEmails =
+    humanUserIds.length === 0
+      ? []
+      : await db
+          .selectFrom("user_provider_identities")
+          .select("provider_email")
+          .where("user_id", "in", humanUserIds)
+          .where("provider_email", "is not", null)
+          .execute();
+  const tenantEmails = [
+    ...new Set(
+      [...humanUsers.map((row) => row.email), ...providerEmails.map((row) => row.provider_email)]
+        .filter((email): email is string => Boolean(email))
+        .map((email) => email.trim().toLowerCase()),
+    ),
+  ];
   if (tenantEmails.length === 0) return out;
 
   const fileThreads = new Map<string, string | null>();

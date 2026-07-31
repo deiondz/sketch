@@ -241,3 +241,57 @@ export function reconcileFollowupReminderItems(
     ...view.looksResolved.slice(0, sectionLimit).map(recommendationItem),
   ];
 }
+
+/**
+ * Mirrors reconcileFollowupReminderItems' todos-section math for masthead
+ * counts built without a full items array (the fallback path only has the
+ * server-built skeleton, never a model write attempt to reconcile against).
+ * A pending task already present in the skeleton renders exactly once
+ * either way - as the retained skeleton item there, or as the durable
+ * pending item here - so it must not be double-counted. Since the skeleton
+ * is itself built with `cap: maxItemsPerSection` (never over cap), dropping
+ * skeleton-matched pending entries and then clamping the remainder to
+ * `cap - skeletonTodos.length` is algebraically the same total as the
+ * reconciler's retained-then-remaining-slots computation above.
+ */
+export function countPendingReminderItemsForFallback(
+  view: FollowupReminderView,
+  skeletonTodos: AgentOutputItemInput[],
+  maxItemsPerSection: number,
+): number {
+  if (view.status !== "ok") return 0;
+  const skeletonTaskIds = new Set(
+    skeletonTodos.flatMap((item) => {
+      const taskId = payloadString(item, "taskId");
+      return taskId ? [taskId] : [];
+    }),
+  );
+  const unmatchedPending = view.pending.filter((task) => !skeletonTaskIds.has(task.taskId));
+  const sectionLimit = Math.max(0, Math.floor(maxItemsPerSection));
+  const remainingTodos = Math.max(0, sectionLimit - skeletonTodos.length);
+  return Math.min(unmatchedPending.length, remainingTodos);
+}
+
+/**
+ * Per-section counts of what reconcileFollowupReminderItems would actually
+ * render, for the fallback masthead. Each list goes through the exact same
+ * transformation as the real render above: pending dedupes against skeleton
+ * todos and shares the todos cap, untracked is deduplicated (uniqueUntracked)
+ * then capped, looksResolved is capped, and the error path counts only the
+ * deduplicated fallback list the error render emits.
+ */
+export function countReminderSectionItemsForFallback(
+  view: FollowupReminderView,
+  skeletonTodos: AgentOutputItemInput[],
+  maxItemsPerSection: number,
+): { pending: number; looksResolved: number; untracked: number } {
+  const sectionLimit = Math.max(0, Math.floor(maxItemsPerSection));
+  if (view.status !== "ok") {
+    return { pending: 0, looksResolved: 0, untracked: Math.min(uniqueUntracked(view.fallback).length, sectionLimit) };
+  }
+  return {
+    pending: countPendingReminderItemsForFallback(view, skeletonTodos, maxItemsPerSection),
+    looksResolved: Math.min(view.looksResolved.length, sectionLimit),
+    untracked: Math.min(uniqueUntracked(view.untracked).length, sectionLimit),
+  };
+}

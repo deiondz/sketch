@@ -72,6 +72,16 @@ export interface BucketingResult {
   staleCounts: { overdue: number; highPriority: number; backlog: number };
 }
 
+type StaleClass = "overdue" | "highPriority" | "backlog";
+type Classification = { bucket: TodoBucket } | { staleClass: StaleClass };
+
+const BUCKET_RANK: Record<TodoBucket, number> = { moved: 0, overdue_recent: 1, high_priority: 2, backlog: 3 };
+const STALE_RANK: Record<StaleClass, number> = { overdue: 4, highPriority: 5, backlog: 6 };
+
+function rankOf(classification: Classification): number {
+  return "bucket" in classification ? BUCKET_RANK[classification.bucket] : STALE_RANK[classification.staleClass];
+}
+
 /**
  * Pure bucketing + claims-expiry + normalized-title dedupe. No DB access, so
  * the ranking rules are unit-testable directly against synthetic rows.
@@ -87,38 +97,71 @@ export function bucketTodoTasks(input: { rows: TodoTaskRow[]; cap: number; windo
   const signalAtMs = (row: TodoTaskRow) => Date.parse(row.latestEvidenceAt ?? row.updatedAt);
   const signalAgeDays = (row: TodoTaskRow) => Math.floor((windowEndMs - signalAtMs(row)) / DAY_MS);
 
-  const seenTitles = new Set<string>();
-  const bucketed = new Map<TodoBucket, TodoTaskRow[]>(BUCKET_ORDER.map((bucket) => [bucket, []]));
-  let staleOverdue = 0;
-  let staleHighPriority = 0;
-  let staleBacklog = 0;
-
-  const sorted = [...input.rows].sort((a, b) => {
-    const dueA = a.dueAt ? Date.parse(a.dueAt) : Number.NEGATIVE_INFINITY;
-    const dueB = b.dueAt ? Date.parse(b.dueAt) : Number.NEGATIVE_INFINITY;
-    if (dueA !== dueB) return dueB - dueA;
-    const signalA = signalAtMs(a);
-    const signalB = signalAtMs(b);
-    if (signalA !== signalB) return signalB - signalA;
-    return a.id.localeCompare(b.id);
-  });
-
-  for (const row of sorted) {
-    const key = squeeze(row.title);
-    if (seenTitles.has(key)) continue;
-    seenTitles.add(key);
+  const classify = (row: TodoTaskRow): Classification => {
     const overdueDays =
       row.dueAt && Date.parse(row.dueAt) <= windowEndMs
         ? Math.floor((windowEndMs - Date.parse(row.dueAt)) / DAY_MS)
         : null;
     const highPri = ["high", "urgent"].includes((row.priority ?? "").toLowerCase());
-    if (row.moved) bucketed.get("moved")?.push(row);
-    else if (overdueDays !== null && overdueDays <= CLAIM_FRESHNESS_DAYS) bucketed.get("overdue_recent")?.push(row);
-    else if (highPri && signalAgeDays(row) <= CLAIM_FRESHNESS_DAYS) bucketed.get("high_priority")?.push(row);
-    else if (overdueDays !== null) staleOverdue += 1;
-    else if (highPri) staleHighPriority += 1;
-    else if (signalAgeDays(row) <= CLAIM_FRESHNESS_DAYS) bucketed.get("backlog")?.push(row);
-    else staleBacklog += 1;
+    if (row.moved) return { bucket: "moved" };
+    if (overdueDays !== null && overdueDays <= CLAIM_FRESHNESS_DAYS) return { bucket: "overdue_recent" };
+    if (highPri && signalAgeDays(row) <= CLAIM_FRESHNESS_DAYS) return { bucket: "high_priority" };
+    if (overdueDays !== null) return { staleClass: "overdue" };
+    if (highPri) return { staleClass: "highPriority" };
+    if (signalAgeDays(row) <= CLAIM_FRESHNESS_DAYS) return { bucket: "backlog" };
+    return { staleClass: "backlog" };
+  };
+
+  /**
+   * Every row is classified before dedupe, and same-normalized-title rows
+   * keep only the best-ranked classification (moved > overdue_recent >
+   * high_priority > backlog > any stale class, tie-broken by the more
+   * recent signal then id). Deduping on a due-date sort instead - as this
+   * used to - could silently discard a fresh, moved twin in favor of a
+   * stale twin that happened to carry a later due date.
+   */
+  const bestByTitle = new Map<string, { row: TodoTaskRow; classification: Classification; rank: number }>();
+  for (const row of input.rows) {
+    const classification = classify(row);
+    const rank = rankOf(classification);
+    const key = squeeze(row.title);
+    const existing = bestByTitle.get(key);
+    if (!existing || rank < existing.rank) {
+      bestByTitle.set(key, { row, classification, rank });
+      continue;
+    }
+    if (rank === existing.rank) {
+      const signalDeltaMs = signalAtMs(row) - signalAtMs(existing.row);
+      if (signalDeltaMs > 0 || (signalDeltaMs === 0 && row.id.localeCompare(existing.row.id) < 0)) {
+        bestByTitle.set(key, { row, classification, rank });
+      }
+    }
+  }
+
+  const winners = [...bestByTitle.values()].sort((a, b) => {
+    const dueA = a.row.dueAt ? Date.parse(a.row.dueAt) : Number.NEGATIVE_INFINITY;
+    const dueB = b.row.dueAt ? Date.parse(b.row.dueAt) : Number.NEGATIVE_INFINITY;
+    if (dueA !== dueB) return dueB - dueA;
+    const signalA = signalAtMs(a.row);
+    const signalB = signalAtMs(b.row);
+    if (signalA !== signalB) return signalB - signalA;
+    return a.row.id.localeCompare(b.row.id);
+  });
+
+  const bucketed = new Map<TodoBucket, TodoTaskRow[]>(BUCKET_ORDER.map((bucket) => [bucket, []]));
+  let staleOverdue = 0;
+  let staleHighPriority = 0;
+  let staleBacklog = 0;
+  for (const { row, classification } of winners) {
+    if ("bucket" in classification) {
+      bucketed.get(classification.bucket)?.push(row);
+    } else if (classification.staleClass === "overdue") {
+      staleOverdue += 1;
+    } else if (classification.staleClass === "highPriority") {
+      staleHighPriority += 1;
+    } else {
+      staleBacklog += 1;
+    }
   }
 
   const selected: BucketedTodo[] = [];

@@ -143,6 +143,40 @@ describe("bucketTodoTasks: cap and dedupe", () => {
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].row.id).toBe("dup-a");
   });
+
+  /**
+   * Sorting by due date before dedupe would let this stale, overdue twin
+   * (which has a due date, so it sorts ahead of the no-due-date moved row)
+   * win the normalized-title slot and discard the moved signal entirely.
+   * Bucket priority must decide the winner instead.
+   */
+  it("keeps a fresh moved task over a same-title stale task that has a later due date", () => {
+    const result = bucketTodoTasks({
+      rows: [
+        task({ id: "stale-twin", title: "renew contract", dueAt: isoDaysAgo(20), updatedAt: isoDaysAgo(20) }),
+        task({ id: "moved-twin", title: "Renew contract", moved: true, dueAt: null, updatedAt: isoDaysAgo(0) }),
+      ],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected.map((entry) => entry.row.id)).toEqual(["moved-twin"]);
+    expect(result.selected[0].bucket).toBe("moved");
+    expect(result.staleCounts).toEqual({ overdue: 0, highPriority: 0, backlog: 0 });
+  });
+
+  it("picks a deterministic single survivor between two same-title rows in the same bucket", () => {
+    const result = bucketTodoTasks({
+      rows: [
+        task({ id: "backlog-old", title: "Ping vendor", updatedAt: isoDaysAgo(3) }),
+        task({ id: "backlog-new", title: "ping vendor", updatedAt: isoDaysAgo(1) }),
+      ],
+      cap: 10,
+      windowEnd: WINDOW_END,
+    });
+    expect(result.selected).toHaveLength(1);
+    expect(result.selected[0].row.id).toBe("backlog-new");
+    expect(result.selected[0].bucket).toBe("backlog");
+  });
 });
 
 describe("buildStaleDigestNotes", () => {

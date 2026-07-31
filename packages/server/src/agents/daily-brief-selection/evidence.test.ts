@@ -135,6 +135,39 @@ describe("loadTwoWayGmailFileIds", () => {
     expect(twoWay.has("file-lookalike")).toBe(false);
   });
 
+  /**
+   * A human user's Gmail connection can carry a different address than their
+   * primary users.email (user_provider_identities.provider_email) - mail
+   * sent from that address is still tenant-sent, not an inbound customer
+   * message, so the gate must recognize it too.
+   */
+  it("admits a thread whose only outbound sender is a user's provider-identity email, not their primary email", async () => {
+    await db
+      .insertInto("users")
+      .values({ id: "tenant-1", name: "Ann", email: "ann@primary.example.com", type: "human", auth_role: "member" })
+      .execute();
+    await db
+      .insertInto("user_provider_identities")
+      .values({
+        id: "identity-1",
+        user_id: "tenant-1",
+        provider: "google",
+        provider_user_id: "google-ann",
+        provider_email: "ann@gmail-alias.example.com",
+      })
+      .execute();
+    await seedFile(db, "file-provider-identity");
+    await seedEnvelope(db, {
+      fileId: "file-provider-identity",
+      threadId: "thread-5",
+      fromEmail: "ann@gmail-alias.example.com",
+    });
+
+    const twoWay = await loadTwoWayGmailFileIds(db, ["file-provider-identity"]);
+
+    expect(twoWay.has("file-provider-identity")).toBe(true);
+  });
+
   it("admits a real sender at the tenant address, including a display name", async () => {
     await db
       .insertInto("users")

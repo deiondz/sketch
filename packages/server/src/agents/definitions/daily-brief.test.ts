@@ -225,6 +225,7 @@ describe("dailyBriefDefinition.buildFallbackOutput", () => {
     expect(fallback?.masthead.summary).toContain("1 item");
   });
 
+  /** sections deliberately excludes "todos" to prove it drops from the total. */
   it("excludes disabled sections from the total, even when the skeleton has items for them", () => {
     const skeletonWithTodos = {
       windowStart: "",
@@ -244,11 +245,163 @@ describe("dailyBriefDefinition.buildFallbackOutput", () => {
       ],
     };
     const fallback = dailyBriefDefinition.buildFallbackOutput?.({
-      // todos deliberately excluded from the route's enabled sections.
       sections: ["customer_updates", "active_projects"],
       briefSkeleton: skeletonWithTodos,
     });
     expect(fallback?.masthead.summary).toBe("No new activity or open items found for this window.");
+  });
+
+  /**
+   * "shared-task" is both a skeleton todo and a pending reminder task.
+   * reconcileFollowupReminderItems renders it once (dropping the skeleton
+   * copy in favor of the durable pending item) and, with a cap of 2 and 2
+   * skeleton todos already filling the section, has no remaining slot for
+   * "pending-task-2" either. The masthead count must land on the same total
+   * the reconciler would actually render, not the raw pending list length.
+   */
+  it("mirrors the reconciler's cap and skeleton-overlap dedupe for the pending count", () => {
+    const skeletonWithTodos = {
+      windowStart: "",
+      windowEnd: "",
+      customerUpdates: [],
+      activeProjects: [],
+      todos: [
+        {
+          sectionKey: "todos",
+          title: "Shared task, already in the skeleton",
+          summary: "Summary",
+          priority: "medium" as const,
+          label: "todo",
+          structuredPayload: { taskId: "shared-task" },
+          knowledgeRefs: { entityIds: [], fileIds: [] },
+          sortOrder: 0,
+        },
+        {
+          sectionKey: "todos",
+          title: "Unrelated skeleton todo",
+          summary: "Summary",
+          priority: "medium" as const,
+          label: "todo",
+          structuredPayload: { taskId: "own-task-1" },
+          knowledgeRefs: { entityIds: [], fileIds: [] },
+          sortOrder: 1,
+        },
+      ],
+    };
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["todos"],
+      maxItemsPerSection: 2,
+      briefSkeleton: skeletonWithTodos,
+      followupReminder: {
+        status: "ok",
+        mode: "hybrid",
+        pending: [
+          {
+            taskId: "shared-task",
+            title: "Shared task",
+            priority: null,
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+          {
+            taskId: "pending-task-2",
+            title: "New pending",
+            priority: null,
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+        ],
+        looksResolved: [],
+        untracked: [],
+      },
+    });
+    expect(fallback?.masthead.summary).toContain("2 items");
+  });
+
+  /**
+   * looksResolved and untracked each get their own section-limit cap in
+   * reconcileFollowupReminderItems (`.slice(0, sectionLimit)`), independent
+   * of the todos-section remaining-slots math. The fallback masthead count
+   * must cap them the same way, not sum the raw list lengths.
+   */
+  it("caps looksResolved and untracked fallback counts at maxItemsPerSection, like the reconciler's own section slice", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["looks_resolved", "untracked_followups"],
+      maxItemsPerSection: 1,
+      followupReminder: {
+        status: "ok",
+        mode: "hybrid",
+        pending: [],
+        looksResolved: [
+          {
+            recommendationId: "r1",
+            taskId: "t1",
+            title: "One",
+            rationale: "",
+            reviewCode: "AB12",
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+          {
+            recommendationId: "r2",
+            taskId: "t2",
+            title: "Two",
+            rationale: "",
+            reviewCode: "CD34",
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+        ],
+        untracked: [
+          {
+            candidateId: "c1",
+            title: "One",
+            summary: "",
+            reviewCode: null,
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+          {
+            candidateId: "c2",
+            title: "Two",
+            summary: "",
+            reviewCode: null,
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+        ],
+      },
+    });
+    expect(fallback?.masthead.summary).toContain("2 items");
+  });
+
+  /**
+   * The reconciler deduplicates untracked entries (uniqueUntracked, by
+   * candidateId and source-scoped identity) before slicing to the section
+   * cap, so the fallback masthead must count the deduplicated list - raw
+   * lengths would overcount when the same untracked candidate appears twice.
+   */
+  it("counts deduplicated untracked entries, not raw list length", () => {
+    const duplicate = {
+      candidateId: "c-dup",
+      title: "Same follow-up",
+      summary: "",
+      reviewCode: null,
+      parentEntityId: null,
+      assigneeEntityId: null,
+    };
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["untracked_followups"],
+      maxItemsPerSection: 5,
+      followupReminder: {
+        status: "ok",
+        mode: "hybrid",
+        pending: [],
+        looksResolved: [],
+        untracked: [duplicate, { ...duplicate }],
+      },
+    });
+    expect(fallback?.masthead.summary).toContain("1 item");
   });
 });
 
