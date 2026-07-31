@@ -328,11 +328,22 @@ describe("entity merge core", () => {
         domain: "candidate.example.com",
         observed_person_entity_ids: JSON.stringify(["loser", "survivor"]),
         evidence_file_ids: JSON.stringify(["loser"]),
+        observed_person_file_pairs: JSON.stringify([
+          ["loser", "file-a"],
+          ["survivor", "file-a"],
+        ]),
       })
       .execute();
 
     const repo = createEntityRepository(db);
     const result = await mergeEntities(db, { survivorId: "survivor", loserId: "loser", userId: USER_ID });
+    const merged = await db
+      .selectFrom("entity_candidates")
+      .selectAll()
+      .where("id", "=", "candidate")
+      .executeTakeFirstOrThrow();
+    expect(merged.observed_person_entity_ids).toBe(JSON.stringify(["survivor"]));
+    expect(merged.observed_person_file_pairs).toBe(JSON.stringify([["survivor", "file-a"]]));
     await repo.createMention({
       entityId: "loser",
       indexedFileId: "file-b",
@@ -367,6 +378,12 @@ describe("entity merge core", () => {
     expect(candidate.promoted_entity_id).toBe("loser");
     expect(candidate.observed_person_entity_ids).toBe(JSON.stringify(["loser", "survivor"]));
     expect(candidate.evidence_file_ids).toBe(JSON.stringify(["loser"]));
+    expect(candidate.observed_person_file_pairs).toBe(
+      JSON.stringify([
+        ["loser", "file-a"],
+        ["survivor", "file-a"],
+      ]),
+    );
     await expect(
       db.selectFrom("entity_mentions").selectAll().where("indexed_file_id", "=", "file-b").executeTakeFirst(),
     ).resolves.toMatchObject({ entity_id: "survivor" });

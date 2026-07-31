@@ -617,6 +617,39 @@ function rewriteObservedPeople(raw: string | null, loserId: string, survivorId: 
   return JSON.stringify(next);
 }
 
+/**
+ * Rewrites the person side of stored [personEntityId, indexedFileId]
+ * observation pairs on a merge, deduplicating pairs that collide once the
+ * loser's tuples land on the survivor. Left null for legacy rows — their
+ * people-times-files fallback already follows the rewritten people array.
+ */
+function rewriteObservedPairs(raw: string | null, loserId: string, survivorId: string): string | null {
+  if (!raw) return raw;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (!Array.isArray(parsed)) return raw;
+  const next: Array<[string, string]> = [];
+  const seen = new Set<string>();
+  let changed = false;
+  for (const pair of parsed) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
+      continue;
+    }
+    const personId = pair[0] === loserId ? survivorId : pair[0];
+    if (personId !== pair[0]) changed = true;
+    const key = `${personId} ${pair[1]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    next.push([personId, pair[1]]);
+  }
+  if (!changed) return raw;
+  return JSON.stringify(next);
+}
+
 async function repointCandidates(
   db: Kysely<DB>,
   loserId: string,
@@ -635,6 +668,11 @@ async function repointCandidates(
     if (rewrittenObserved !== row.observed_person_entity_ids) {
       changes.observed_person_entity_ids = { before: row.observed_person_entity_ids, after: rewrittenObserved };
       updates.observed_person_entity_ids = rewrittenObserved;
+    }
+    const rewrittenPairs = rewriteObservedPairs(row.observed_person_file_pairs, loserId, survivorId);
+    if (rewrittenPairs !== row.observed_person_file_pairs) {
+      changes.observed_person_file_pairs = { before: row.observed_person_file_pairs, after: rewrittenPairs };
+      updates.observed_person_file_pairs = rewrittenPairs;
     }
     if (Object.keys(changes).length === 0) continue;
     await db.updateTable("entity_candidates").set(updates).where("id", "=", row.id).execute();
