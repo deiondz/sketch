@@ -16,6 +16,13 @@
  * confirmed later) or re-stamp under the new rules. `materialization_attempts`
  * resets so a fact quarantined by earlier failures gets its retries back.
  *
+ * Archived slice files are included on purpose: chat archival is reversible
+ * (disconnect archives, reconnect re-emits and re-activates the same file
+ * row without touching facts), so excluding them would leave a slice that
+ * happens to be archived while this migration runs mention-blind forever.
+ * Mentions minted for a still-archived file are invisible to read paths
+ * until the file re-activates, which is exactly right.
+ *
  * Down is a no-op: re-stamping facts would re-hide mentions.
  */
 import { type Kysely, sql } from "kysely";
@@ -29,8 +36,7 @@ export async function up(db: Kysely<unknown>): Promise<void> {
       AND materialized_at IS NOT NULL
       AND indexed_file_id IN (
         SELECT f.id FROM indexed_files f
-        WHERE f.is_archived = 0
-          AND f.file_type IN ('slack_conversation_slice', 'whatsapp_conversation_slice')
+        WHERE f.file_type IN ('slack_conversation_slice', 'whatsapp_conversation_slice')
       )
   `.execute(db);
 }

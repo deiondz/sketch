@@ -971,7 +971,7 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(items[0]?.attendees).toEqual([{ name: "Departed Dev", email: "gone@example.com" }]);
     });
 
-    it("migration 158 reopens stamped chat-slice llm facts and leaves other sources alone", async () => {
+    it("migration 158 reopens stamped chat-slice llm facts, archived slices included, and leaves other sources alone", async () => {
       await ensureSlackConnectorConfig({ db, logger });
       const config = await db
         .selectFrom("connector_configs")
@@ -1077,7 +1077,7 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(byKey.get("file-slack:llm_relation")?.materialized_at).toBeNull();
       expect(byKey.get("file-slack:attendee")?.materialized_at).not.toBeNull();
       expect(byKey.get("file-whatsapp:llm_extracted")?.materialized_at).toBeNull();
-      expect(byKey.get("file-archived:llm_extracted")?.materialized_at).not.toBeNull();
+      expect(byKey.get("file-archived:llm_extracted")?.materialized_at).toBeNull();
       expect(byKey.get("file-gmail:llm_extracted")?.materialized_at).not.toBeNull();
     });
 
