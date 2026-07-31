@@ -540,6 +540,10 @@ export interface WhatsAppSessionLeaseTable {
   acquired_at: Generated<string>;
   last_live_at: string | null;
   disconnected_at: string | null;
+  paused_until: string | null;
+  last_error: string | null;
+  consecutive_failures: number | null;
+  last_probe_at: string | null;
 }
 
 export interface OperationalAlertsTable {

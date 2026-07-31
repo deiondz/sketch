@@ -47,6 +47,7 @@ import { createUserRepository } from "./db/repositories/users";
 import { createWhatsAppGroupRepository } from "./db/repositories/whatsapp-groups";
 import { createWhatsAppInboundEventsRepository } from "./db/repositories/whatsapp-inbound-events";
 import { createWhatsAppProviderEventRepository } from "./db/repositories/whatsapp-provider-events";
+import { createWhatsAppSessionLeaseRepository } from "./db/repositories/whatsapp-session-lease";
 import { createWhatsAppTemplateMappingRepository } from "./db/repositories/whatsapp-template-mappings";
 import type { DB } from "./db/schema";
 import { configureMaterializeDefaults } from "./entities/materialize";
@@ -89,6 +90,7 @@ import { whatsappDeliveryTargetFromTarget } from "./whatsapp/provider";
 import { createBaileysWhatsAppProviders } from "./whatsapp/providers/baileys";
 import { WHATSAPP_MANAGED_PROVIDER_ID, createManagedWhatsAppProvider } from "./whatsapp/providers/managed";
 import { WHATSAPP_WATI_PROVIDER_ID, createWatiWhatsAppProvider } from "./whatsapp/providers/wati";
+import { createWhatsAppReconnectGuard } from "./whatsapp/reconnect-guard";
 import { startWhatsAppInboundRetention } from "./whatsapp/retention";
 import { createWhatsAppRuntime } from "./whatsapp/runtime";
 import type { WhatsAppTemplateRequest } from "./whatsapp/templates";
@@ -381,6 +383,15 @@ export async function createServer(config: Config, options?: CreateServerOptions
       db,
       logger,
       groupMetadataStore: whatsappGroupsRepo,
+      ...(usesBaileys
+        ? {
+            reconnectGuard: createWhatsAppReconnectGuard(
+              createWhatsAppSessionLeaseRepository(db, {
+                ...(config.DB_TYPE === "sqlite" ? { sqlitePath: config.SQLITE_PATH } : {}),
+              }),
+            ),
+          }
+        : {}),
       beforeSocketOpen: usesBaileys
         ? async () => {
             await inProcessWhatsAppLease?.acquire();
@@ -885,6 +896,17 @@ export async function createServer(config: Config, options?: CreateServerOptions
   const app = createApp(db, config, {
     whatsapp,
     whatsappRuntime,
+    ...(usesBaileys
+      ? {
+          whatsappReconnectState: async () => {
+            const leases = createWhatsAppSessionLeaseRepository(db, {
+              ...(config.DB_TYPE === "sqlite" ? { sqlitePath: config.SQLITE_PATH } : {}),
+            });
+            const state = await leases.readQuarantine();
+            return { pausedUntil: state.pausedUntil };
+          },
+        }
+      : {}),
     watiWebhook: watiWhatsApp ?? undefined,
     managedWhatsapp: managedWhatsApp ?? undefined,
     getSlack: () => slack,

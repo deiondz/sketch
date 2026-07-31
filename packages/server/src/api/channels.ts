@@ -15,8 +15,21 @@ type SettingsRepo = ReturnType<typeof createSettingsRepository>;
 type WhatsAppGroupsRepo = ReturnType<typeof createWhatsAppGroupRepository>;
 type WhatsAppTemplateMappingsRepo = ReturnType<typeof createWhatsAppTemplateMappingRepository>;
 
+/**
+ * Which WhatsApp roles the Baileys socket serves. A managed-DM tenant whose groups run on Baileys
+ * must not be told "WhatsApp is down" when only group indexing is affected.
+ */
+export interface WhatsAppBaileysScope {
+  dm: boolean;
+  group: boolean;
+}
+
+export type WhatsAppChannelState = "needs-pairing" | "connected" | "reconnecting" | "paused";
+
 interface ChannelDeps {
   whatsapp?: WhatsAppSocketFacade;
+  whatsappReconnectState?: () => Promise<{ pausedUntil: string | null }>;
+  whatsappBaileysScope?: WhatsAppBaileysScope;
   watiProvider?: Pick<WatiWhatsAppProvider, "listTemplates">;
   whatsappTemplateMappings?: WhatsAppTemplateMappingsRepo;
   getSlack?: () => SlackBot | null;
@@ -80,6 +93,13 @@ function memberLabelResponse(label: {
   };
 }
 
+async function readWhatsAppPause(deps: ChannelDeps): Promise<string | null> {
+  if (!deps.whatsappReconnectState) return null;
+  const state = await deps.whatsappReconnectState();
+  if (!state.pausedUntil) return null;
+  return Date.parse(state.pausedUntil) > Date.now() ? state.pausedUntil : null;
+}
+
 export function channelRoutes(deps: ChannelDeps) {
   const routes = new Hono();
 
@@ -87,6 +107,20 @@ export function channelRoutes(deps: ChannelDeps) {
     const slackBot = deps.getSlack?.() ?? null;
     const slackConfigured = !!slackBot;
     const whatsappStatus = await deps.whatsapp?.pairing.status();
+    const whatsappPaired = isWhatsAppPaired(whatsappStatus);
+    const whatsappLive = Boolean(whatsappStatus?.connected);
+    const pausedUntil = whatsappPaired && !whatsappLive ? await readWhatsAppPause(deps) : null;
+    /**
+     * Paired-but-not-live is reconnecting, not broken — Sketch recovers on its own. Only a
+     * persisted pause is worth telling the admin about, and even then it self-resumes.
+     */
+    const whatsappState: WhatsAppChannelState = !whatsappPaired
+      ? "needs-pairing"
+      : whatsappLive
+        ? "connected"
+        : pausedUntil
+          ? "paused"
+          : "reconnecting";
 
     const settingsRow = await deps.settings.get();
     const emailConfigured = !!(settingsRow?.smtp_host && settingsRow?.smtp_from);
@@ -101,10 +135,13 @@ export function channelRoutes(deps: ChannelDeps) {
       },
       {
         platform: "whatsapp" as const,
-        configured: isWhatsAppPaired(whatsappStatus),
-        connected: isWhatsAppPaired(whatsappStatus) ? Boolean(whatsappStatus?.connected) : null,
+        configured: whatsappPaired,
+        connected: whatsappPaired ? whatsappLive : null,
         phoneNumber: whatsappStatus?.phoneNumber ?? null,
         fromAddress: null,
+        state: whatsappState,
+        pausedUntil,
+        affects: deps.whatsappBaileysScope ?? null,
       },
       {
         platform: "email" as const,

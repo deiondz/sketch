@@ -16,6 +16,7 @@ import { createDbAuthState } from "../auth-store";
 import { WhatsAppBot, type WhatsAppMessage } from "../bot";
 import { WHATSAPP_FACADE_CONTRACT_VERSION } from "../facade-contract";
 import { InProcessSocketFacade } from "../in-process-socket-facade";
+import { createWhatsAppReconnectGuard } from "../reconnect-guard";
 import { WhatsAppGatewayAppNotifier } from "./app-notifier";
 import { WhatsAppGatewayCapture } from "./capture";
 import { createWhatsAppGatewayDatabase } from "./database";
@@ -155,6 +156,7 @@ export async function runWhatsAppGateway(): Promise<void> {
     logger,
     groupMetadataStore: groupRepository,
     watchdogEnabled: false,
+    reconnectGuard: createWhatsAppReconnectGuard(leaseRepository),
     authStateFactory: () =>
       createDbAuthState(db, logger, {
         withWriteFence: (callback) => leaseRepository.withLeaseFence(fence, callback),

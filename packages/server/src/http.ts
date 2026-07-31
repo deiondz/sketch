@@ -104,6 +104,8 @@ import { buildMagicLinkTemplate } from "./whatsapp/templates";
 import type { WhatsAppTemplateRequest } from "./whatsapp/templates";
 
 interface AppDeps {
+  /** Reads persisted reconnect quarantine so the channels card can distinguish paused from reconnecting. */
+  whatsappReconnectState?: () => Promise<{ pausedUntil: string | null }>;
   whatsapp?: WhatsAppSocketFacade;
   whatsappRuntime?: WhatsAppRuntime;
   watiWebhook?: WatiWhatsAppProvider;
@@ -549,6 +551,11 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
     "/api/channels",
     channelRoutes({
       whatsapp: deps?.whatsapp,
+      ...(deps?.whatsappReconnectState ? { whatsappReconnectState: deps.whatsappReconnectState } : {}),
+      whatsappBaileysScope: {
+        dm: config.WHATSAPP_DM_PROVIDER === "baileys",
+        group: config.WHATSAPP_GROUP_PROVIDER === "baileys",
+      },
       watiProvider: deps?.watiWebhook,
       whatsappTemplateMappings,
       getSlack: deps?.getSlack,

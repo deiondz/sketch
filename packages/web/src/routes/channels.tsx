@@ -309,6 +309,61 @@ function SlackCard({
   );
 }
 
+/**
+ * Distinguishes reconnecting from paused from never-paired.
+ *
+ * A paired number whose socket has dropped is not "Not connected — pair a number to get started":
+ * that wording told admins to re-pair during an outage, which is the one action that cannot help
+ * and may extend a refusal. Sketch recovers on its own in both degraded states.
+ */
+function WhatsAppChannelStatus({ channel }: { channel: ChannelStatus }) {
+  const state = channel.state ?? (channel.connected === true ? "connected" : "needs-pairing");
+  const number = channel.phoneNumber ? ` — ${channel.phoneNumber}` : "";
+  const scope = channel.affects;
+  /** Only name the affected surface when Baileys does not serve everything. */
+  const scopeLabel =
+    !scope || (scope.dm && scope.group) ? "WhatsApp" : scope.group ? "WhatsApp groups" : "WhatsApp DMs";
+
+  if (state === "connected") {
+    return (
+      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <CheckIcon size={14} className="text-success" />
+        <span>Connected{number}</span>
+      </div>
+    );
+  }
+
+  if (state === "reconnecting") {
+    return (
+      <>
+        <p className="text-sm text-muted-foreground">Reconnecting{number}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {scopeLabel} briefly dropped. Sketch is reconnecting automatically — no action needed.
+        </p>
+      </>
+    );
+  }
+
+  if (state === "paused") {
+    return (
+      <>
+        <p className="text-sm text-muted-foreground">Paused{number}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          WhatsApp is refusing connections for this number, so Sketch has slowed its retries to avoid making it worse.
+          It will resume on its own, and your login has not been removed.
+        </p>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <p className="text-sm text-muted-foreground">Not connected</p>
+      <p className="mt-1 text-xs text-muted-foreground">Pair a WhatsApp number to get started</p>
+    </>
+  );
+}
+
 function WhatsAppCard({ channel, canManage }: { channel: ChannelStatus; canManage: boolean }) {
   const queryClient = useQueryClient();
   const [showPairDialog, setShowPairDialog] = useState(false);
@@ -379,17 +434,7 @@ function WhatsAppCard({ channel, canManage }: { channel: ChannelStatus; canManag
         </div>
 
         <div className="ml-12 mt-2">
-          {isConnected ? (
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <CheckIcon size={14} className="text-success" />
-              <span>Connected{channel.phoneNumber ? ` — ${channel.phoneNumber}` : ""}</span>
-            </div>
-          ) : (
-            <>
-              <p className="text-sm text-muted-foreground">Not connected</p>
-              <p className="mt-1 text-xs text-muted-foreground">Pair a WhatsApp number to get started</p>
-            </>
-          )}
+          <WhatsAppChannelStatus channel={channel} />
         </div>
       </div>
 

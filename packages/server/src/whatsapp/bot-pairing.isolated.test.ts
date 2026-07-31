@@ -122,7 +122,8 @@ describe("WhatsAppBot pairing socket ownership", () => {
       lastDisconnect: { error: { output: { statusCode: 500 }, message: "Connection Failure" } },
     });
 
-    expect(onError).toHaveBeenCalledWith("Connection Failure");
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("temporarily unavailable"));
+    expect(onError).not.toHaveBeenCalledWith("Connection Failure");
     expect(pairingSocket.end).toHaveBeenCalledOnce();
     expect((bot as unknown as { sock: unknown }).sock).toBeNull();
   });
@@ -256,7 +257,7 @@ describe("WhatsAppBot pairing socket ownership", () => {
     });
 
     await expect(pairing).resolves.toBeUndefined();
-    expect(onError).toHaveBeenCalledWith("QR code expired");
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("QR code expired"));
     expect(authState.clearCreds).not.toHaveBeenCalled();
     expect((bot as unknown as { sock: unknown }).sock).toBeNull();
   });
@@ -281,7 +282,7 @@ describe("WhatsAppBot pairing socket ownership", () => {
     });
 
     await expect(pairing).resolves.toBeUndefined();
-    expect(onError).toHaveBeenCalledWith("Connection Failure");
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("refusing new connections"));
     expect(authState.clearCreds).not.toHaveBeenCalled();
   });
 

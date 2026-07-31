@@ -210,6 +210,14 @@ describe("WhatsAppBot reconnect lifecycle", () => {
   beforeEach(async () => {
     vi.useFakeTimers();
     db = await createTestDb();
+    /**
+     * Scheduled reconnects re-check credentials before opening a socket, so an unpaired tenant
+     * correctly never reconnects. These tests exercise a paired tenant losing its connection.
+     */
+    await db
+      .insertInto("whatsapp_creds")
+      .values({ id: "default", creds: JSON.stringify({ me: { id: "919876543210:12@s.whatsapp.net" } }) })
+      .execute();
   });
 
   afterEach(async () => {
@@ -380,7 +388,7 @@ describe("WhatsAppBot reconnect lifecycle", () => {
       connection: "close",
       lastDisconnect: { error: { output: { statusCode: DisconnectReason.restartRequired } } },
     });
-    expect(reconnectDelayMs).toHaveBeenCalledWith(DisconnectReason.restartRequired);
+    expect(reconnectDelayMs).toHaveBeenCalledWith(DisconnectReason.restartRequired, expect.any(Number));
     await vi.advanceTimersByTimeAsync(999);
     expect(createSocket).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);

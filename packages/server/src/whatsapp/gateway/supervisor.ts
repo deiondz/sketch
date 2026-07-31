@@ -209,7 +209,11 @@ export class WhatsAppGatewaySupervisor {
    * (`this.child`) sit after an await on `fileHash`, so without the memo two
    * simultaneous callers could both pass them and double-spawn the gateway.
    */
+  /** Reachable from the pairing route, so it is an opener and must honour the pause like any other. */
   async ensurePairingReady(): Promise<GatewayClientFacade> {
+    if (await this.reconnectPaused()) {
+      throw new Error("WhatsApp is temporarily unavailable. Sketch will retry automatically.");
+    }
     if (!this.loggedOut && this.client) return this.client;
     if (this.pairingSpawn) return this.pairingSpawn;
     if (this.child) throw new Error("WhatsApp gateway is still starting");
@@ -399,8 +403,24 @@ export class WhatsAppGatewaySupervisor {
     }
   }
 
+  private async reconnectPaused(): Promise<boolean> {
+    const state = await this.leases.readQuarantine();
+    if (!state.pausedUntil) return false;
+    const remainingMs = Date.parse(state.pausedUntil) - this.now();
+    return Number.isFinite(remainingMs) && remainingMs > 0;
+  }
+
   private async restart(reason: string): Promise<void> {
     if (this.restarting || this.stopping || this.loggedOut) return;
+    /**
+     * A quarantined tenant must not be respawned into the same refusal. The pause lives on the
+     * shared lease row precisely so it survives a child crash — a respawned child starts with
+     * fresh in-memory counters and would otherwise resume hammering immediately.
+     */
+    if (await this.reconnectPaused()) {
+      this.options.logger.info({ reason }, "Skipping WhatsApp gateway restart — reconnects are quarantined");
+      return;
+    }
     this.restarting = true;
     this.options.logger.warn({ reason }, "Restarting WhatsApp gateway");
     try {
@@ -624,6 +644,9 @@ export class WhatsAppGatewaySupervisor {
   }
 }
 
+/** Comfortably longer than a normal handover, short enough that shutdown is never held hostage. */
+const LEASE_ACQUIRE_TIMEOUT_MS = 60_000;
+
 export class InProcessWhatsAppLease {
   private readonly leases;
   private readonly ownerToken = randomUUID();
@@ -653,7 +676,18 @@ export class InProcessWhatsAppLease {
     if (fresh?.owner_kind === "gateway") {
       await supervisor.stopExistingGateway();
     }
-    while (await this.leases.getFresh()) await (this.options.sleep ?? delay)(1_000);
+    /**
+     * Bounded. This runs inside `createSocket`'s first await, and a promise that never settles is
+     * a promise no sticky-`stopping` re-check ever gets to evaluate — an unbounded wait here would
+     * pin a socket-open attempt open indefinitely with no way for shutdown to reclaim it.
+     */
+    const waitDeadline = performance.now() + LEASE_ACQUIRE_TIMEOUT_MS;
+    while (await this.leases.getFresh()) {
+      if (performance.now() >= waitDeadline) {
+        throw new Error("Timed out waiting for the existing WhatsApp session lease to be released");
+      }
+      await (this.options.sleep ?? delay)(1_000);
+    }
     const result = await this.leases.acquire({
       ownerKind: "inprocess",
       ownerToken: this.ownerToken,
