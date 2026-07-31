@@ -544,6 +544,22 @@ export async function* emitSlackSyncedItems(options: {
       rosterCache.set(context.channelId, roster);
     }
 
+    /**
+     * A roster member whose profile lookup failed has an unknown identity,
+     * not a known-absent one. Emitting anyway would write attendee facts and
+     * membership records without them, and a backfilled slice outside the
+     * refresh window would never be rewritten — defer the channel's slices
+     * and retry next sync instead. The stored roster snapshot is also left
+     * alone so an earlier fully-resolved snapshot is not overwritten.
+     */
+    if (roster.participants.some((participant) => participant.unresolved)) {
+      options.logger.warn(
+        { sliceId: context.slice.id, channelId: context.channelId },
+        "Slack roster has unresolved members; deferring slice emission to the next sync",
+      );
+      continue;
+    }
+
     const serializedRoster = JSON.stringify(roster);
     if (serializedRoster !== context.slice.roster_snapshot) {
       await options.db

@@ -38,6 +38,18 @@ function parseStringArray(raw: string | null): string[] {
   return [];
 }
 
+/** A person entity's email lives in metadata.email; normalized for matching against fact subject_email. */
+function readMetadataEmail(metadata: string | null): string | null {
+  if (!metadata) return null;
+  try {
+    const parsed = JSON.parse(metadata);
+    if (typeof parsed?.email === "string" && parsed.email) return parsed.email.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function readEmail(entity: IndexEntityRow): string | null {
   if (!entity.metadata) return null;
   try {
@@ -103,36 +115,44 @@ export async function finalizeDomainPromotion(
    * product: the candidate row stores flattened people[]/files[] arrays with
    * no pairing, and blanket evidence lets an unrelated file prop up a
    * person's works_at edge after their own file is withdrawn (chat attendee
-   * identity corrections). Every observation path mints the person's mention
-   * on the observing file before promotion runs, so entity_mentions is the
-   * per-person attribution source — restricted to participant sources
-   * (attendee/correspondent/person_seed, the email-bearing fact paths that
-   * mint domain observations), because an LLM name-drop on a file is not
-   * evidence of an email at this domain. A person with no such mention on
-   * any evidence file still gets the works_at row, just no evidence rows —
-   * matching the platform rule that email_domain works_at may exist
+   * identity corrections). Attribution comes from live email-bearing facts —
+   * a person's evidence files are the ones holding a live indexed_file_facts
+   * row with their email as subject_email. Facts are the ground truth every
+   * observation came from (attendee, correspondent, assignee, author,
+   * person_seed — all routes into inferAffiliationFromEmail), unlike
+   * mentions: person_seed materialization mints no mention, and an LLM
+   * name-drop mention is not evidence of an email at this domain. A person
+   * with no attributable file still gets the works_at row, just no evidence
+   * rows — matching the platform rule that email_domain works_at may exist
    * evidence-less.
    */
   const attributedFileIds = new Map<string, string[]>();
   if (input.observedPersonEntityIds.length > 0 && input.evidenceFileIds.length > 0) {
-    const mentionPairs = await db
-      .selectFrom("entity_mentions")
-      .select(["entity_id", "indexed_file_id"])
-      .distinct()
-      .where("entity_id", "in", input.observedPersonEntityIds)
-      .where("indexed_file_id", "in", input.evidenceFileIds)
-      .where((eb) =>
-        eb.or([
-          eb("source", "like", "%_attendee"),
-          eb("source", "like", "%_correspondent"),
-          eb("source", "like", "%_person_seed"),
-        ]),
-      )
+    const personRows = await db
+      .selectFrom("entities")
+      .select(["id", "metadata"])
+      .where("id", "in", input.observedPersonEntityIds)
       .execute();
-    for (const pair of mentionPairs) {
-      const fileIds = attributedFileIds.get(pair.entity_id) ?? [];
-      fileIds.push(pair.indexed_file_id);
-      attributedFileIds.set(pair.entity_id, fileIds);
+    const factRows = await db
+      .selectFrom("indexed_file_facts")
+      .select(["indexed_file_id", "subject_email"])
+      .distinct()
+      .where("indexed_file_id", "in", input.evidenceFileIds)
+      .where("deleted_at", "is", null)
+      .where("subject_email", "is not", null)
+      .execute();
+    const fileIdsByEmail = new Map<string, Set<string>>();
+    for (const fact of factRows) {
+      const email = fact.subject_email?.trim().toLowerCase();
+      if (!email || !fact.indexed_file_id) continue;
+      const fileIds = fileIdsByEmail.get(email) ?? new Set<string>();
+      fileIds.add(fact.indexed_file_id);
+      fileIdsByEmail.set(email, fileIds);
+    }
+    for (const person of personRows) {
+      const email = readMetadataEmail(person.metadata);
+      if (!email) continue;
+      attributedFileIds.set(person.id, [...(fileIdsByEmail.get(email) ?? [])]);
     }
   }
 

@@ -1094,6 +1094,59 @@ function runSuite(label: string, createDb: () => Promise<Kysely<DB>>) {
       expect(items[0]?.attendees).toEqual([]);
     });
 
+    it("an unresolved roster member defers the channel's slices until the lookup recovers", async () => {
+      await ensureSlackConnectorConfig({ db, logger });
+      const conversations = createConversationRepository(db);
+      const conversation = await conversations.getOrCreate(
+        { platform: "slack", kind: "channel", providerConversationId: "C1" },
+        "general",
+      );
+      const message = await conversations.insertMessage({
+        conversationId: conversation.id,
+        providerMessageId: "2600.1",
+        senderJid: "U0TEAM",
+        senderName: "Roopak",
+        text: "Flaky roster lookup",
+        providerTimestamp: "2026-07-17T17:00:00.000Z",
+        receivedAt: "2026-07-17T17:00:00.000Z",
+      });
+      await createConversationSlicesRepository(db).insertIfAbsent({
+        conversationId: conversation.id,
+        firstMessageId: message.row.id,
+        lastMessageId: message.row.id,
+        startedAt: "2026-07-17T17:00:00.000Z",
+        endedAt: "2026-07-17T17:00:00.000Z",
+        messageCount: 1,
+        denoisedMessageIds: [message.row.id],
+        flushReason: "gap",
+        rosterSnapshot: "[]",
+        salienceVerdict: "kept",
+      });
+
+      const flakyFacade = fakeFacade({
+        listChannelMembers: async () => ["U0TEAM", "U0FLAKY"],
+        getUserInfo: async (userId: string) => {
+          if (userId === "U0FLAKY") throw new Error("ratelimited");
+          return { name: "roopak", realName: "Roopak", email: "roopak@example.com", isBot: false };
+        },
+      });
+      const deferred = [];
+      for await (const item of emitSlackSyncedItems({ db, logger, facade: flakyFacade })) {
+        deferred.push(item);
+      }
+      expect(deferred).toHaveLength(0);
+
+      const recovered = [];
+      for await (const item of emitSlackSyncedItems({
+        db,
+        logger,
+        facade: fakeFacade({ listChannelMembers: async () => ["U0TEAM", "U0FLAKY"] }),
+      })) {
+        recovered.push(item);
+      }
+      expect(recovered).toHaveLength(1);
+    });
+
     it("migration 158 reopens stamped chat-slice llm facts, archived slices included, and leaves other sources alone", async () => {
       await ensureSlackConnectorConfig({ db, logger });
       const config = await db

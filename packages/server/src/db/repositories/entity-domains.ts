@@ -202,6 +202,18 @@ function parseJsonArray(raw: string | null): string[] {
   return [];
 }
 
+/** A person entity's email lives in metadata.email; normalized for matching against fact subject_email. */
+function readMetadataEmail(metadata: string | null): string | null {
+  if (!metadata) return null;
+  try {
+    const parsed = JSON.parse(metadata);
+    if (typeof parsed?.email === "string" && parsed.email) return parsed.email.trim().toLowerCase();
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
 function compactNameKey(value: string): string {
   return normalizeEntityMatchName("company", value.replace(/[._-]+/g, " ")).replace(/\s+/g, "");
 }
@@ -634,18 +646,19 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
      * this file is deleted outright — re-materialization of the corrected
      * attendees re-creates it with current identities. For cross-file rows
      * the flattened (people[], files[]) schema stores no person-to-file
-     * pairing, so attribution is recovered from entity_mentions (every
-     * observation path mints the person's mention on the observing file):
-     * a person still mentioned on a remaining evidence file is kept, one
-     * whose only mention was the withdrawn file is dropped so promotion
-     * cannot later revive their works_at edge off an unrelated file. Only
-     * participant mention sources count (attendee/correspondent/person_seed,
-     * the email-bearing fact paths that mint domain observations) — an LLM
-     * name-drop on another file is not evidence of an email at this domain
-     * and must not keep the person in the candidate. The
-     * caller deletes this file's mentions before invoking this, which is
-     * what makes the withdrawn identities invisible here. Runs on the
-     * caller's connection so it can participate in an enclosing transaction.
+     * pairing, so attribution is recovered from live email-bearing facts:
+     * a person is kept when a remaining evidence file still holds a live
+     * indexed_file_facts row whose subject_email is theirs, and dropped
+     * otherwise so promotion cannot later revive their works_at edge off an
+     * unrelated file. Facts are the ground truth every observation came
+     * from (attendee, correspondent, assignee, author, person_seed — all
+     * routes into inferAffiliationFromEmail), which sidesteps mention-based
+     * attribution's gaps: person_seed materialization mints no mention, and
+     * an LLM name-drop mention is not evidence of an email at this domain.
+     * The caller tombstones the withdrawn file's stale facts before invoking
+     * this, which is what makes the obsolete identities invisible here. Runs
+     * on the caller's connection so it can participate in an enclosing
+     * transaction.
      */
     async removeDomainObservationEvidenceFile(indexedFileId: string): Promise<void> {
       const rows = await db
@@ -665,22 +678,33 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
         const people = parseJsonArray(row.observed_person_entity_ids);
         let retainedPeople = people;
         if (people.length > 0) {
-          const mentioned = await db
-            .selectFrom("entity_mentions")
-            .select("entity_id")
-            .distinct()
-            .where("entity_id", "in", people)
-            .where("indexed_file_id", "in", files)
-            .where((eb) =>
-              eb.or([
-                eb("source", "like", "%_attendee"),
-                eb("source", "like", "%_correspondent"),
-                eb("source", "like", "%_person_seed"),
-              ]),
-            )
+          const personRows = await db
+            .selectFrom("entities")
+            .select(["id", "metadata"])
+            .where("id", "in", people)
             .execute();
-          const mentionedIds = new Set(mentioned.map((m) => m.entity_id));
-          retainedPeople = people.filter((id) => mentionedIds.has(id));
+          const emailByPersonId = new Map<string, string>();
+          for (const person of personRows) {
+            const email = readMetadataEmail(person.metadata);
+            if (email) emailByPersonId.set(person.id, email);
+          }
+          const factRows = await db
+            .selectFrom("indexed_file_facts")
+            .select("subject_email")
+            .distinct()
+            .where("indexed_file_id", "in", files)
+            .where("deleted_at", "is", null)
+            .where("subject_email", "is not", null)
+            .execute();
+          const liveEmails = new Set(
+            factRows
+              .map((fact) => fact.subject_email?.trim().toLowerCase())
+              .filter((email): email is string => !!email),
+          );
+          retainedPeople = people.filter((id) => {
+            const email = emailByPersonId.get(id);
+            return !!email && liveEmails.has(email);
+          });
         }
         if (retainedPeople.length === 0) {
           await db.deleteFrom("entity_candidates").where("id", "=", row.id).execute();

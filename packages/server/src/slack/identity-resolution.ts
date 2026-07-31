@@ -11,6 +11,16 @@ export interface SlackRosterParticipant {
   displayName: string;
   kind: SlackRosterParticipantKind;
   email: string | null;
+  /**
+   * Set when the member's profile lookup failed at roster-resolution time,
+   * so their identity (name, email, bot-ness) is unknown rather than known
+   * to be absent. Emission defers slices for a roster containing unresolved
+   * members — emitting would bake the missing identity into attendee facts
+   * and membership records that may never be rewritten. Salience judgment
+   * keeps its fail-open inclusion: verdicts re-render at emission, so a
+   * transient blip there costs nothing permanent.
+   */
+  unresolved?: boolean;
 }
 
 export interface SlackRosterSnapshot {
@@ -108,7 +118,7 @@ export async function resolveSlackChannelRoster(options: ResolveSlackRosterOptio
     }
 
     if (!profile) {
-      participants.push({ slackUserId, displayName: "unknown", kind: "external", email: null });
+      participants.push({ slackUserId, displayName: "unknown", kind: "external", email: null, unresolved: true });
       continue;
     }
 

@@ -290,7 +290,7 @@ describe("ELP-02: affiliation inference", () => {
     expect(companyMentions[0].source).toBe("email_domain");
   });
 
-  it("promotion attributes works_at evidence per person via mentions, not a people-times-files product", async () => {
+  it("promotion attributes works_at evidence per person via email-bearing facts, not a people-times-files product", async () => {
     const domainsRepo = createEntityDomainsRepository(db);
     const entityRepo = createEntityRepository(db);
     const fileA = await seedFile(db, "file-pair-a");
@@ -309,20 +309,8 @@ describe("ELP-02: affiliation inference", () => {
       source: "fireflies",
       sourceId: "pair-b",
     });
-    await entityRepo.createMention({
-      entityId: personA.id,
-      indexedFileId: fileA,
-      confidence: "EXTRACTED",
-      source: "fireflies_attendee",
-      relation: "attended",
-    });
-    await entityRepo.createMention({
-      entityId: personB.id,
-      indexedFileId: fileB,
-      confidence: "EXTRACTED",
-      source: "fireflies_attendee",
-      relation: "attended",
-    });
+    await seedPersonSeedFact(db, { fileId: fileA, name: "Pair A", email: "a@pairco.com", sourceId: "pair-a" });
+    await seedPersonSeedFact(db, { fileId: fileB, name: "Pair B", email: "b@pairco.com", sourceId: "pair-b" });
     await inferAffiliationFromEmail(
       { db, domainsRepo },
       { personEntityId: personA.id, email: "a@pairco.com", evidenceFileId: fileA },

@@ -365,6 +365,22 @@ describe("emitFactsForSyncedItem", () => {
         mentioned_at: new Date().toISOString(),
       })
       .execute();
+    await factRepo.upsertFact({
+      connectorConfigId: "connector-1",
+      createdByUserId: "user-1",
+      lastSeenSyncRunId: "run-1",
+      indexedFileId: "file-2",
+      contentHash: "hash-file-2",
+      source: "fireflies",
+      factType: "attendee",
+      relation: "attended",
+      subjectName: "Old Identity",
+      subjectEmail: "old@example.com",
+      subjectSource: "fireflies",
+      subjectSourceId: "file-2:old@example.com",
+      contextSnippet: "Attended file-2",
+      raw: { providerFileId: "file-2", attendee: { name: "Old Identity", email: "old@example.com" } },
+    });
     const chatOnlyEntity = await entityRepo.upsertPersonEntity({
       name: "Chat Only",
       email: "chatonly@shared.com",
@@ -433,13 +449,15 @@ describe("emitFactsForSyncedItem", () => {
 
     const facts = await db
       .selectFrom("indexed_file_facts")
-      .select(["subject_email", "deleted_at", "materialized_at"])
+      .select(["indexed_file_id", "subject_email", "deleted_at", "materialized_at"])
       .where("fact_type", "=", "attendee")
       .orderBy("subject_email", "asc")
+      .orderBy("indexed_file_id", "asc")
       .execute();
-    expect(facts.map((f) => [f.subject_email, f.deleted_at !== null, f.materialized_at])).toEqual([
-      ["new@example.com", false, null],
-      ["old@example.com", true, null],
+    expect(facts.map((f) => [f.indexed_file_id, f.subject_email, f.deleted_at !== null, f.materialized_at])).toEqual([
+      ["file-1", "new@example.com", false, null],
+      ["file-1", "old@example.com", true, null],
+      ["file-2", "old@example.com", false, null],
     ]);
     const llmFact = await db
       .selectFrom("indexed_file_facts")
