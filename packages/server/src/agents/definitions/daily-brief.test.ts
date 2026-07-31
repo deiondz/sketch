@@ -404,6 +404,68 @@ describe("dailyBriefDefinition.buildFallbackOutput", () => {
     });
     expect(fallback?.masthead.summary).toContain("1 item");
   });
+
+  /**
+   * The reconciler's combined taskIds set (pending + looksResolved +
+   * suppressed) removes a skeleton todo whose task id appears in ANY of
+   * those states, so the fallback count must drop it too - looksResolved
+   * renders that task in its own section, not twice.
+   */
+  it("drops a skeleton todo claimed by looksResolved from the todos count", () => {
+    const fallback = dailyBriefDefinition.buildFallbackOutput?.({
+      sections: ["todos", "looks_resolved"],
+      maxItemsPerSection: 5,
+      briefSkeleton: {
+        windowStart: "2026-06-24T08:00:00.000Z",
+        windowEnd: "2026-06-25T08:00:00.000Z",
+        customerUpdates: [],
+        activeProjects: [],
+        todos: [
+          {
+            sectionKey: "todos",
+            title: "Resolved already",
+            summary: "s",
+            priority: "medium",
+            label: "todo",
+            actionType: "generic",
+            actionLabel: "Plan with Sketch",
+            actionPrompt: "p",
+            sourceUrl: null,
+            structuredPayload: { identityKind: "task", identityId: "t-resolved", taskId: "t-resolved" },
+            canonicalTaskId: "t-resolved",
+            knowledgeRefs: {
+              entityIds: [],
+              fileIds: [],
+              relationshipIds: [],
+              mentionIds: [],
+              sourceRefIds: [],
+              factIds: [],
+            },
+            sortOrder: 0,
+          },
+        ],
+      },
+      followupReminder: {
+        status: "ok",
+        mode: "hybrid",
+        pending: [],
+        untracked: [],
+        looksResolved: [
+          {
+            recommendationId: "r1",
+            taskId: "t-resolved",
+            title: "Resolved already",
+            rationale: "",
+            reviewCode: "AB12",
+            parentEntityId: null,
+            assigneeEntityId: null,
+          },
+        ],
+      },
+    });
+
+    expect(fallback?.masthead.summary).toContain("1 item");
+  });
 });
 
 describe("dailyBriefDefinition.onOutputSaved task linking", () => {

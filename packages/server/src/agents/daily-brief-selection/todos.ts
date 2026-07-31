@@ -36,6 +36,9 @@ import { filterDirectlyAccessibleFileIds } from "./visibility";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CLAIM_FRESHNESS_DAYS = 14;
 
+/** Priority spellings that count as high priority, matching the replaced task-attention resolver. */
+const HIGH_PRIORITY_VALUES = ["high", "urgent", "critical", "p0", "p1"];
+
 export type TodoBucket = "moved" | "overdue_recent" | "high_priority" | "backlog";
 
 const BUCKET_ORDER: TodoBucket[] = ["moved", "overdue_recent", "high_priority", "backlog"];
@@ -132,7 +135,7 @@ export function bucketTodoTasks(input: {
 
   const classify = (row: TodoTaskRow): Classification => {
     const overdueDays = overdueDaysAt(row.dueAt, windowEndMs, input.timezone);
-    const highPri = ["high", "urgent"].includes((row.priority ?? "").toLowerCase());
+    const highPri = HIGH_PRIORITY_VALUES.includes((row.priority ?? "").trim().toLowerCase());
     if (row.moved) return { bucket: "moved" };
     if (overdueDays !== null && overdueDays <= CLAIM_FRESHNESS_DAYS) return { bucket: "overdue_recent" };
     if (highPri && signalAgeDays(row) <= CLAIM_FRESHNESS_DAYS) return { bucket: "high_priority" };

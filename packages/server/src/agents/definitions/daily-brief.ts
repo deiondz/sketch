@@ -2146,11 +2146,11 @@ export const dailyBriefDefinition: AgentDefinition = {
     const reminderCounts =
       reminder && typeof reminder === "object"
         ? countReminderSectionItemsForFallback(reminder as FollowupReminderView, skeleton.todos, maxItemsPerSection)
-        : { pending: 0, looksResolved: 0, untracked: 0 };
+        : { todos: skeleton.todos.length, looksResolved: 0, untracked: 0 };
     const total =
       (enabled("customer_updates") ? skeleton.customerUpdates.length : 0) +
       (enabled("active_projects") ? skeleton.activeProjects.length : 0) +
-      (enabled("todos") ? skeleton.todos.length + reminderCounts.pending : 0) +
+      (enabled("todos") ? reminderCounts.todos : 0) +
       (enabled("looks_resolved") ? reminderCounts.looksResolved : 0) +
       (enabled("untracked_followups") ? reminderCounts.untracked : 0) +
       meetingsCount;
