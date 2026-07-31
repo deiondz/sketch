@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createEntityRepository } from "../db/repositories/entities";
+import { createEntityDomainsRepository } from "../db/repositories/entity-domains";
 import { createIndexedFileFactRepository, upsertLlmTaskFact } from "../db/repositories/indexed-file-facts";
 import type { DB } from "../db/schema";
 import { createTestDb } from "../test-utils";
@@ -247,7 +248,8 @@ describe("emitFactsForSyncedItem", () => {
       .set({ materialized_at: new Date().toISOString() })
       .where("fact_type", "=", "attendee")
       .execute();
-    const oldEntity = await createEntityRepository(db).upsertPersonEntity({
+    const entityRepo = createEntityRepository(db);
+    const oldEntity = await entityRepo.upsertPersonEntity({
       name: "Old Identity",
       email: "old@example.com",
       subtype: "external",
@@ -263,6 +265,37 @@ describe("emitFactsForSyncedItem", () => {
         confidence: "EXTRACTED",
         source: "slack_attendee",
         relation: "attended",
+        mentioned_at: new Date().toISOString(),
+      })
+      .execute();
+    const oldCompany = await entityRepo.upsertEntity({
+      name: "Old Company",
+      sourceType: "company",
+      subtype: "external",
+      status: "confirmed",
+    });
+    const domainsRepo = createEntityDomainsRepository(db);
+    const relationshipId = await domainsRepo.upsertWorksAt({
+      personEntityId: oldEntity.id,
+      companyEntityId: oldCompany.id,
+      confidence: "INFERRED",
+      confidenceScore: 0.9,
+      source: "email_domain",
+    });
+    await domainsRepo.addEvidence({
+      relationshipId,
+      indexedFileId: "file-1",
+      note: "email_domain:example.com",
+    });
+    await db
+      .insertInto("entity_mentions")
+      .values({
+        id: "mention-old-company",
+        entity_id: oldCompany.id,
+        indexed_file_id: "file-1",
+        confidence: "INFERRED",
+        source: "email_domain",
+        relation: "mentioned",
         mentioned_at: new Date().toISOString(),
       })
       .execute();
@@ -282,6 +315,12 @@ describe("emitFactsForSyncedItem", () => {
     await expect(
       db.selectFrom("entity_mentions").select("id").where("source", "=", "slack_attendee").execute(),
     ).resolves.toEqual([]);
+    await expect(
+      db.selectFrom("entity_mentions").select("id").where("source", "=", "email_domain").execute(),
+    ).resolves.toEqual([]);
+    await expect(db.selectFrom("entity_relationship_evidence").select("id").execute()).resolves.toEqual([]);
+    const relationships = await db.selectFrom("entity_relationships").select("relationship_type").execute();
+    expect(relationships.map((row) => row.relationship_type)).toEqual(["works_at"]);
   });
 
   it("leaves attendee facts of snapshot connectors alone when identities shift", async () => {

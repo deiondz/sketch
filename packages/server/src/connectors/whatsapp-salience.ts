@@ -10,11 +10,12 @@ import {
   type WhatsAppRosterParticipantSnapshot,
   type WhatsAppRosterSnapshot,
   buildWhatsAppRosterSnapshot,
+  createWhatsAppIdentityResolutionService,
   normalizeWhatsAppIdentityPhone,
   stableWhatsAppParticipantJidRef,
 } from "../whatsapp/identity-resolution";
 import { sanitizeWhatsAppDisplayText } from "../whatsapp/privacy";
-import { phoneE164ToWhatsAppJid } from "../whatsapp/provider";
+import { isWhatsAppDmPhoneE164, phoneE164ToWhatsAppJid, whatsappJidToPhoneE164 } from "../whatsapp/provider";
 import type { GeminiGenerator } from "./gemini-generate";
 import { type SyncedItem, WHATSAPP_CONVERSATION_SLICE_FILE_TYPE } from "./types";
 
@@ -396,35 +397,8 @@ async function loadParticipantEmailsByRef(
   const entityIds = uniqueStrings(
     snapshot.participants.filter((participant) => !!participant.entityId).map((p) => p.entityId as string),
   );
-
-  const userEmails = new Map<string, string>();
-  if (userIds.length > 0) {
-    const rows = await db
-      .selectFrom("users")
-      .select(["id", "email"])
-      .where("id", "in", userIds)
-      .where("email", "is not", null)
-      .execute();
-    for (const row of rows) {
-      const email = row.email?.trim().toLowerCase();
-      if (email) userEmails.set(row.id, email);
-    }
-  }
-
-  const entityEmails = new Map<string, string>();
-  if (entityIds.length > 0) {
-    const rows = await db
-      .selectFrom("entity_contact_points")
-      .select(["entity_id", "value"])
-      .where("entity_id", "in", entityIds)
-      .where("kind", "=", "email")
-      .orderBy("value", "asc")
-      .execute();
-    for (const row of rows) {
-      const email = row.value.trim().toLowerCase();
-      if (email && !entityEmails.has(row.entity_id)) entityEmails.set(row.entity_id, email);
-    }
-  }
+  const userEmails = await loadUserEmailsById(db, userIds);
+  const entityEmails = await loadEntityEmailsById(db, entityIds);
 
   for (const participant of snapshot.participants) {
     const email =
@@ -435,29 +409,110 @@ async function loadParticipantEmailsByRef(
   return byRef;
 }
 
+async function loadUserEmailsById(db: Kysely<DB>, userIds: string[]): Promise<Map<string, string>> {
+  const userEmails = new Map<string, string>();
+  if (userIds.length === 0) return userEmails;
+  const rows = await db
+    .selectFrom("users")
+    .select(["id", "email"])
+    .where("id", "in", userIds)
+    .where("email", "is not", null)
+    .execute();
+  for (const row of rows) {
+    const email = row.email?.trim().toLowerCase();
+    if (email) userEmails.set(row.id, email);
+  }
+  return userEmails;
+}
+
+async function loadEntityEmailsById(db: Kysely<DB>, entityIds: string[]): Promise<Map<string, string>> {
+  const entityEmails = new Map<string, string>();
+  if (entityIds.length === 0) return entityEmails;
+  const rows = await db
+    .selectFrom("entity_contact_points")
+    .select(["entity_id", "value"])
+    .where("entity_id", "in", entityIds)
+    .where("kind", "=", "email")
+    .orderBy("value", "asc")
+    .execute();
+  for (const row of rows) {
+    const email = row.value.trim().toLowerCase();
+    if (email && !entityEmails.has(row.entity_id)) entityEmails.set(row.entity_id, email);
+  }
+  return entityEmails;
+}
+
 /**
  * Message authors as `{ name, email }`, the shape gmail correspondents and
  * Fireflies attendees already use, so chat participation reuses the `attendee`
  * fact and every query that reads it.
+ *
+ * Senders missing from the CURRENT roster (they left the group before this
+ * slice was emitted or re-emitted) are resolved independently through the same
+ * identity ladder, keyed by the phone derived from their sender jid: departure
+ * must not erase participation that happened while they were a member. Only
+ * teammate and CRM resolutions count — labeled or unresolved senders are
+ * dropped exactly like roster members without a mapped identity, and @lid
+ * jids without a roster row stay unresolvable (no phone can be derived).
  */
-function resolveWhatsAppAttendees(
+async function resolveWhatsAppAttendees(
+  db: Kysely<DB>,
+  groupJid: string,
   snapshot: WhatsAppRosterSnapshot,
   messages: WhatsAppTranscriptMessage[],
   emailsByRef: Map<string, string>,
-): Array<{ name: string; email: string }> {
+): Promise<Array<{ name: string; email: string }>> {
   const bySenderRef = rosterBySenderRef(snapshot);
   const attendees: Array<{ name: string; email: string }> = [];
   const seen = new Set<string>();
+  const departed = new Map<string, { name: string; userId?: string; entityId?: string }>();
+  let resolver: ReturnType<typeof createWhatsAppIdentityResolutionService> | null = null;
+
   for (const message of messages) {
-    const participant = bySenderRef.get(stableWhatsAppParticipantJidRef(message.senderJid));
-    if (!participant) continue;
-    const email = emailsByRef.get(participant.participantJidRef);
-    if (!email || seen.has(email)) continue;
-    const name = sanitizeWhatsAppDisplayText(participant.displayName);
-    if (!name) continue;
-    seen.add(email);
-    attendees.push({ name, email });
+    const senderRef = stableWhatsAppParticipantJidRef(message.senderJid);
+    const participant = bySenderRef.get(senderRef);
+    if (participant) {
+      const email = emailsByRef.get(participant.participantJidRef);
+      if (!email || seen.has(email)) continue;
+      const name = sanitizeWhatsAppDisplayText(participant.displayName);
+      if (!name) continue;
+      seen.add(email);
+      attendees.push({ name, email });
+      continue;
+    }
+
+    if (departed.has(senderRef) || !message.senderJid.endsWith("@s.whatsapp.net")) continue;
+    const phone = whatsappJidToPhoneE164(message.senderJid);
+    if (!isWhatsAppDmPhoneE164(phone)) continue;
+    resolver ??= createWhatsAppIdentityResolutionService(db);
+    const resolution = await resolver.resolve(phone, groupJid);
+    if (resolution.kind === "teammate") {
+      departed.set(senderRef, { name: resolution.name, userId: resolution.userId });
+    } else if (resolution.kind === "entity") {
+      departed.set(senderRef, { name: resolution.name, entityId: resolution.entityId });
+    }
   }
+
+  if (departed.size > 0) {
+    const identities = [...departed.values()];
+    const userEmails = await loadUserEmailsById(
+      db,
+      uniqueStrings(identities.map((identity) => identity.userId ?? "").filter((id) => id.length > 0)),
+    );
+    const entityEmails = await loadEntityEmailsById(
+      db,
+      uniqueStrings(identities.map((identity) => identity.entityId ?? "").filter((id) => id.length > 0)),
+    );
+    for (const identity of identities) {
+      const email = identity.userId ? userEmails.get(identity.userId) : entityEmails.get(identity.entityId ?? "");
+      if (!email || seen.has(email)) continue;
+      const name = sanitizeWhatsAppDisplayText(identity.name);
+      if (!name) continue;
+      seen.add(email);
+      attendees.push({ name, email });
+    }
+  }
+
   return attendees;
 }
 
@@ -488,7 +543,7 @@ async function renderSlice(db: Kysely<DB>, context: SliceContext, logger: Logger
     transcript,
     content,
     teammateEmails: await loadTeammateEmails(db, roster.snapshot),
-    attendees: resolveWhatsAppAttendees(roster.snapshot, messages, emailsByRef),
+    attendees: await resolveWhatsAppAttendees(db, context.groupJid, roster.snapshot, messages, emailsByRef),
     participantEmails: uniqueStrings([...emailsByRef.values()]),
   };
 }

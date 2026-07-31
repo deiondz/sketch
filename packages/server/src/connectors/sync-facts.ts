@@ -315,12 +315,21 @@ export async function emitFactsForSyncedItem({
  * profile email changes), and chat is not a complete-snapshot connector, so
  * connector-level reconciliation never retires the obsolete attendee fact.
  * Tombstone facts outside the just-emitted set, and when anything was
- * tombstoned rebuild the file's attendee mentions from scratch: delete the
- * `<connector>_attendee` mentions and reopen the surviving facts so the next
- * materialization sweep re-mints only current identities. Both steps run only
- * when the identity set actually changed, so steady-state re-emissions do no
- * extra work. Meeting/email connectors are excluded — their participant lists
- * are immutable snapshots of the source document.
+ * tombstoned rebuild the file's attendee-derived graph data from scratch:
+ * delete the `<connector>_attendee` mentions, the `email_domain` company
+ * mentions and works_at relationship evidence that attendee materialization
+ * inferred for this file, and reopen the surviving facts so the next
+ * materialization sweep re-mints only current identities (including their
+ * affiliations). On a chat slice, attendee facts are the only source of
+ * email-bearing person materialization, so the `email_domain` artifacts on
+ * the file belong to attendees exclusively. The bare works_at relationship
+ * row is intentionally left alone: it is person-to-company (not file-scoped),
+ * may hold evidence from other files, and the platform's cleanup rule
+ * (`cleanupEmptyRelationships`) deliberately retains email_domain works_at
+ * rows even when evidence-less. All steps run only when the identity set
+ * actually changed, so steady-state re-emissions do no extra work.
+ * Meeting/email connectors are excluded — their participant lists are
+ * immutable snapshots of the source document.
  */
 async function reconcileChatAttendeeFacts(
   db: Kysely<DB>,
@@ -337,7 +346,12 @@ async function reconcileChatAttendeeFacts(
   await db
     .deleteFrom("entity_mentions")
     .where("indexed_file_id", "=", indexedFileId)
-    .where("source", "=", `${connectorType}_attendee`)
+    .where("source", "in", [`${connectorType}_attendee`, "email_domain"])
+    .execute();
+  await db
+    .deleteFrom("entity_relationship_evidence")
+    .where("indexed_file_id", "=", indexedFileId)
+    .where("note", "like", "email_domain:%")
     .execute();
   await db
     .updateTable("indexed_file_facts")

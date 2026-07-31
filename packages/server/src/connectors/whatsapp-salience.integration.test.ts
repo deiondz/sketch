@@ -311,6 +311,35 @@ function runSalienceIntegrationSuite(label: string, createDb: () => Promise<Kyse
       expect(candidates[0]?.candidate_ref).not.toMatch(RAW_IDENTIFIER_PATTERN);
     });
 
+    it("resolves a departed sender through the identity ladder instead of dropping them", async () => {
+      const seeded = await seedSlice(db, {
+        verdict: "kept",
+        salienceSignals: SALIENCE_SIGNALS,
+        teammatePhone: "+15559990001",
+      });
+      const stayerPhone = "+15559990002";
+      await createUserRepository(db).create({
+        id: "teammate-stayer",
+        name: "Sam Stayer",
+        email: "stayer@example.com",
+        whatsappNumber: stayerPhone,
+      });
+      await createWhatsAppGroupRepository(db).refreshParticipants(seeded.groupJid, [
+        {
+          participantJid: `${stayerPhone.replace(/\D/gu, "")}@s.whatsapp.net`,
+          phoneE164: stayerPhone,
+          adminRole: null,
+        },
+        { participantJid: "15550000002@s.whatsapp.net", phoneE164: "+15550000002", adminRole: null },
+      ]);
+
+      const items = await collectEmittedWhatsAppItems(db);
+
+      expect(items).toHaveLength(1);
+      expect(items[0]?.attendees).toEqual([{ name: "Tara Teammate", email: seeded.teammateEmail }]);
+      expect(items[0]?.accessEmails).toEqual(["stayer@example.com"]);
+    });
+
     it("writes attendee facts and per-file membership rows for a synced kept slice", async () => {
       const seeded = await seedSlice(db, { verdict: "kept", salienceSignals: SALIENCE_SIGNALS });
       const config = await seedConnectorConfig(db);
