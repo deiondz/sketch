@@ -32,7 +32,7 @@ function makeDeps(db: Kysely<DB>) {
     logger: createTestLogger(),
     queueManager: new QueueManager(),
     getSlack: () => slack,
-    whatsapp: { isConnected: false },
+    whatsapp: { isDeliverable: () => false },
     settingsRepo: { get: vi.fn().mockResolvedValue({}) },
     runAgent: vi.fn(),
     buildMcpServers: vi.fn().mockResolvedValue({}),

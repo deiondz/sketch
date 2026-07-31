@@ -94,9 +94,7 @@ function buildMockWhatsApp(connected = true) {
       providerConversationId: "dm:+5511999999999",
       providerTimestamp: "2024-06-04T10:00:00.000Z",
     }),
-    get isConnected() {
-      return connected;
-    },
+    isDeliverable: () => connected,
   };
 }
 

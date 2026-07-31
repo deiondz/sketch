@@ -112,6 +112,56 @@ function groupMessage(providerId: string): WhatsAppInboundMessage {
   };
 }
 
+describe("createWhatsAppRuntime deliverability", () => {
+  const dmTarget = whatsappTargetFromDeliveryTarget("111@s.whatsapp.net");
+  const groupTarget = whatsappTargetFromDeliveryTarget("group@g.us");
+
+  function build(dmConnected: boolean, groupConnected: boolean, groupProviderId = "baileys") {
+    const dmProvider = { ...createDmProvider("managed"), isConnected: dmConnected };
+    const groupProvider = { ...createGroupProvider("baileys"), isConnected: groupConnected };
+    return createWhatsAppRuntime({
+      dmProviderId: "managed",
+      groupProviderId,
+      dmProviders: [dmProvider],
+      groupProviders: [groupProvider],
+      inboundProviders: [],
+      logger: createTestLogger(),
+    });
+  }
+
+  /**
+   * The canvas-ai provider mix: managed DMs report connected from configured credentials alone,
+   * so an aggregate OR across providers read healthy while the Baileys group socket was dead.
+   */
+  it("reports a group undeliverable when only the DM provider is healthy", () => {
+    const runtime = build(true, false);
+
+    expect(runtime.isDeliverable(dmTarget)).toBe(true);
+    expect(runtime.isDeliverable(groupTarget)).toBe(false);
+  });
+
+  it("reports a DM undeliverable when only the group provider is healthy", () => {
+    const runtime = build(false, true);
+
+    expect(runtime.isDeliverable(dmTarget)).toBe(false);
+    expect(runtime.isDeliverable(groupTarget)).toBe(true);
+  });
+
+  it("reports both deliverable when both providers are healthy", () => {
+    const runtime = build(true, true);
+
+    expect(runtime.isDeliverable(dmTarget)).toBe(true);
+    expect(runtime.isDeliverable(groupTarget)).toBe(true);
+  });
+
+  it("reports groups undeliverable rather than throwing when the group provider is disabled", () => {
+    const runtime = build(true, true, "none");
+
+    expect(runtime.isDeliverable(groupTarget)).toBe(false);
+    expect(runtime.isDeliverable(dmTarget)).toBe(true);
+  });
+});
+
 describe("createWhatsAppRuntime", () => {
   it("routes DM targets to the configured DM provider and group targets to the configured group provider", async () => {
     const dmProvider = createDmProvider("wati");

@@ -183,7 +183,8 @@ export function createLocalClaudeEventDispatcher(deps: LocalClaudeEventDispatche
       return;
     }
 
-    if (deps.whatsappRuntime?.isConnected) {
+    /** Routes between the runtime and the legacy facade; it is not itself a delivery gate. */
+    if (deps.whatsappRuntime?.isDeliverable(whatsappTargetFromDeliveryTarget(target))) {
       const whatsAppTarget = whatsappTargetFromDeliveryTarget(target);
       const onFinalMessage = createWhatsAppMessageHandler(deps.whatsappRuntime, whatsAppTarget);
       if (finalText) {

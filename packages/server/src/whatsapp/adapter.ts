@@ -295,7 +295,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppRuntime, deps: WhatsAppAd
   };
 
   const updateReaction = async (message: WhatsAppInboundMessage, emoji: string | null) => {
-    if (!whatsapp.isConnected) return;
+    if (!whatsapp.isDeliverable(message.target)) return;
 
     try {
       if (emoji === null) {
@@ -975,7 +975,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppRuntime, deps: WhatsAppAd
 
           for (const filePath of result.pendingUploads) {
             try {
-              if (whatsapp.isConnected) {
+              if (whatsapp.isDeliverable(deliveryTarget)) {
                 const ext = filePath.split(".").pop() ?? "";
                 const mime = extensionToMime(ext);
                 await whatsapp.sendFile(deliveryTarget, filePath, mime, basename(filePath));
@@ -996,7 +996,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppRuntime, deps: WhatsAppAd
         } catch (err) {
           logger.error({ err, userId: user.id }, "Agent run failed (WhatsApp)");
           await updateReaction(message, null);
-          if (whatsapp.isConnected) {
+          if (whatsapp.isDeliverable(deliveryTarget)) {
             await whatsapp.sendText(deliveryTarget, agentFailureMessage(err, WHATSAPP_AGENT_ERROR_MESSAGE));
           }
         } finally {
@@ -1270,7 +1270,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppRuntime, deps: WhatsAppAd
 
         for (const filePath of result.pendingUploads) {
           try {
-            if (whatsapp.isConnected) {
+            if (whatsapp.isDeliverable(groupTarget)) {
               const ext = filePath.split(".").pop() ?? "";
               const mime = extensionToMime(ext);
               await whatsapp.sendFile(groupTarget, filePath, mime, basename(filePath));
@@ -1287,7 +1287,7 @@ export function wireWhatsAppHandlers(whatsapp: WhatsAppRuntime, deps: WhatsAppAd
       } catch (err) {
         logger.error({ err, groupJid }, "Agent run failed (WhatsApp group)");
         await updateReaction(message, null);
-        if (whatsapp.isConnected) {
+        if (whatsapp.isDeliverable(groupTarget)) {
           await whatsapp.sendText(
             groupTarget,
             agentFailureMessage(err, WHATSAPP_AGENT_ERROR_MESSAGE, PROMPT_TOO_LONG_SHARED_RECOVERY_MESSAGE),

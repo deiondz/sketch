@@ -513,7 +513,7 @@ describe("workflow invoke API", () => {
       .where("id", "=", task.id)
       .execute();
     const whatsappRuntime = {
-      isConnected: true,
+      isDeliverable: () => true,
       getCapabilities: vi.fn(() => ({ templates: true })),
       sendText: vi.fn(),
       sendTemplate: vi.fn().mockResolvedValue({
@@ -589,7 +589,7 @@ describe("workflow invoke API", () => {
       providerTimestamp: "2026-07-03T10:00:00.000Z",
     }));
     const whatsappRuntime = {
-      isConnected: true,
+      isDeliverable: () => true,
       getCapabilities: vi.fn(() => ({ templates: true })),
       sendText,
       sendTemplate: vi.fn(),

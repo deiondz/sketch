@@ -27,7 +27,7 @@ const textOnlyCapabilities: WhatsAppCapabilities = {
 
 function createMockWhatsApp(overrides: Partial<WhatsAppRuntime> = {}): WhatsAppRuntime {
   return {
-    isConnected: false,
+    isDeliverable: () => false,
     onMessage: vi.fn(),
     getCapabilities: vi.fn(() => ({ templates: true })),
     sendText: vi.fn(),
@@ -397,7 +397,7 @@ describe("createAgentOutputDeliveryService", () => {
   it("does not count a parked WhatsApp nudge as recommendation content delivery", async () => {
     const recommendationId = await seedRecommendation(db, "recommendation-parked");
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       getCapabilities: vi.fn(() => ({ ...textOnlyCapabilities, templates: true })),
       sendTemplate: vi.fn(async () => ({
         providerMessageId: "wa-nudge-followup",
@@ -438,7 +438,7 @@ describe("createAgentOutputDeliveryService", () => {
   it("does not count WhatsApp content when the provider returns no message reference", async () => {
     const recommendationId = await seedRecommendation(db, "recommendation-missing-ref");
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       sendText: vi.fn(async () => ({
         providerMessageId: "",
         providerConversationId: "120363000000001@g.us",
@@ -479,7 +479,7 @@ describe("createAgentOutputDeliveryService", () => {
 
   it("sends compact WhatsApp delivery and records the message ref", async () => {
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       sendText: vi.fn(async () => ({
         providerMessageId: "wa-message-1",
         providerConversationId: "120363000000001@g.us",
@@ -534,7 +534,7 @@ describe("createAgentOutputDeliveryService", () => {
 
   it("parks WhatsApp DM deliveries and sends a task nudge when no session window is open", async () => {
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       sendTemplate: vi.fn(async () => ({
         providerMessageId: "wa-nudge-1",
         providerConversationId: "dm:+15551234567",
@@ -597,7 +597,7 @@ describe("createAgentOutputDeliveryService", () => {
       .values({ id: "user-teammate", name: "Teammate", whatsapp_number: "+15557654321" })
       .execute();
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       sendTemplate: vi.fn(async () => ({
         providerMessageId: "wa-teammate-nudge-1",
         providerConversationId: "dm:+15557654321",
@@ -659,7 +659,7 @@ describe("createAgentOutputDeliveryService", () => {
       providerTimestamp: "2024-06-04T07:20:00.000Z",
     }));
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       getCapabilities: vi.fn(() => textOnlyCapabilities),
       sendText,
     });
@@ -722,7 +722,7 @@ describe("createAgentOutputDeliveryService", () => {
       providerTimestamp: new Date().toISOString(),
     }));
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       sendText,
     });
     const service = createAgentOutputDeliveryService({
@@ -821,7 +821,7 @@ describe("createAgentOutputDeliveryService", () => {
       };
     });
     const whatsapp = createMockWhatsApp({
-      isConnected: true,
+      isDeliverable: () => true,
       sendText,
     });
     const service = createAgentOutputDeliveryService({

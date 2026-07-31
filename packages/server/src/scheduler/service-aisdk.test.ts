@@ -175,9 +175,7 @@ function buildWhatsAppFake() {
     getCapabilities: vi.fn().mockReturnValue({ templates: true }),
     sendText: vi.fn(),
     sendTemplate: vi.fn(),
-    get isConnected() {
-      return false;
-    },
+    isDeliverable: () => false,
   };
 }
 

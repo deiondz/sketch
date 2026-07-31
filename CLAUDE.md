@@ -19,7 +19,26 @@ TypeScript, Node.js 24, pnpm monorepo, Hono, Kysely, Biome, pino, zod, tsdown, t
 - `.node-version` specifies Node 24
 - Local dev (macOS): **nvm** — auto-switches via `.node-version`
 - EC2 server: **fnm** — auto-switches via `.node-version` (still on Node 22, pending upgrade)
-- Claude Code's shell does NOT auto-load nvm/fnm, so it defaults to `/opt/homebrew/bin/node`. Currently this is also Node 24, so no prefix needed. If versions ever diverge again, prefix commands with: `. /Users/rnijhara/.nvm/nvm.sh && nvm use > /dev/null 2>&1 &&`
+- `pnpm dev` runs through `scripts/with-node-version.sh`, which loads fnm or nvm itself and fails loudly if Node 24 is missing. Install it once with `nvm install 24`.
+- Claude Code's shell does NOT auto-load nvm/fnm, so it uses whatever the default Node is. That may not be 24. To force the right one, prefix commands with: `. ~/.nvm/nvm.sh && nvm use > /dev/null 2>&1 &&`
+- Tests and `pnpm typecheck` run fine on Node 22. Only `pnpm dev` enforces 24.
+
+## Running Locally in a Worktree
+
+A fresh worktree is missing everything that is gitignored. Do these once:
+
+1. `pnpm install`
+2. Create `.env` at the worktree root — copy `.env.example`. Every var has a default, so no secrets are needed just to boot.
+3. `mkdir -p data`
+4. If you switched Node versions after installing, rebuild the native SQLite driver, or the server dies at startup with `NODE_MODULE_VERSION` mismatch:
+   ```
+   cd node_modules/.pnpm/better-sqlite3@*/node_modules/better-sqlite3 && npm run build-release
+   ```
+5. `pnpm dev` — server on `:3000`, web UI on `:5173`. Open the web port, not the server port.
+
+The DB starts empty, so the first page load is the onboarding wizard. Create the admin account there.
+
+Set `LOG_LEVEL=debug` in `.env` when working on WhatsApp — the reconnect and stale-socket lines are logged at debug.
 
 ## Project Structure
 
@@ -104,6 +123,25 @@ Vitest, three projects per package by filename suffix. Default to plain unit; th
 - LLM access: Anthropic API, Bedrock (`CLAUDE_CODE_USE_BEDROCK`), Vertex, or custom `ANTHROPIC_BASE_URL`
 - Static migration imports instead of FileMigrationProvider (for tsdown bundler compatibility)
 - `CURRENT_TIMESTAMP` in migrations for cross-dialect compatibility (SQLite + Postgres)
+
+## WhatsApp Providers
+
+Three providers, and they are not the same kind of thing. Most WhatsApp bugs come from forgetting this.
+
+| Provider | How it talks | Roles | Can it lose a connection? |
+| --- | --- | --- | --- |
+| **Baileys** | Persistent WebSocket we own | `dm` + `group` | Yes |
+| **Wati** | Plain HTTP requests | `dm` only | No socket to lose |
+| **Managed** (our platform) | Plain HTTP requests | `dm` only | No socket to lose |
+
+Key points:
+
+- Baileys is an **unofficial library that pretends to be WhatsApp Web**. It links as a companion device, the same as scanning a QR in a browser. There is no support channel and no documented rate limits. Meta can refuse us at any time, and the error codes it returns are not always in Baileys' `DisconnectReason` enum.
+- **Baileys is the only provider that can do groups.** The official Cloud API has no group messaging at all. That is why we cannot simply drop it.
+- Wati and managed report `isConnected` from **config alone** — "do I have a URL and a token". They are always "connected". So an OR across providers can look healthy while a Baileys socket is dead. Ask about the specific target, not the system.
+- **A Baileys disconnect is normal, not an emergency.** The socket closes routinely: our own 30-minute watchdog close, `515 restartRequired` after pairing, network blips. The failure is not "it closed", it is "it closed and could not reopen". Treat those as different things.
+- Only `401 loggedOut` means the session is really gone. Never delete credentials for any other reason — that forces the customer to re-scan a QR by hand.
+- Baileys is pinned to a release candidate (`7.0.0-rc.9`). Check the changelog before bumping.
 
 ## Feature Gating (`EXPERIMENTAL_FLAG`)
 

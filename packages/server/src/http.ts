@@ -435,8 +435,11 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
       onSlackTokensUpdated: deps?.onSlackTokensUpdated,
       onLlmSettingsUpdated: deps?.onLlmSettingsUpdated,
       userRepo: users,
-      whatsappConnected: async () =>
-        Boolean(deps?.whatsappRuntime?.isConnected || isWhatsAppPaired(await deps?.whatsapp?.pairing.status())),
+      /**
+       * A setup-completion gate with no target in hand, so it asks about pairedness rather than
+       * deliverability. Treating it as liveness would reopen onboarding during a transient outage.
+       */
+      whatsappConnected: async () => isWhatsAppPaired(await deps?.whatsapp?.pairing.status()),
     }),
   );
   app.route("/api/settings", settingsRoutes(settings, db, deps?.logger, config));

@@ -474,7 +474,7 @@ export class TaskScheduler {
       };
     }
 
-    if (!whatsapp.isConnected) {
+    if (!whatsapp.isDeliverable(whatsappTargetFromDeliveryTarget(delivery.targetId))) {
       logger.warn({ taskId: task.id }, "TaskScheduler: WhatsApp not connected, skipping task");
       return null;
     }

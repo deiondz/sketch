@@ -94,8 +94,8 @@ export function createAgentOutputDeliveryService(deps: AgentOutputDeliveryDeps):
     output: RenderableAgentOutput & { id: string; userId: string; agentKey: string },
     text: string,
   ): Promise<{ messageRefs: string[]; contentDelivered: boolean }> {
-    if (!deps.whatsapp.isConnected) throw new Error("WhatsApp is not connected.");
     const target = whatsappTargetFromDeliveryTarget(delivery.targetId);
+    if (!deps.whatsapp.isDeliverable(target)) throw new Error("WhatsApp is not connected.");
     const chunks = boundedDeliveryChunks(text, WHATSAPP_TEXT_LIMIT);
 
     if (target.kind === "dm") {

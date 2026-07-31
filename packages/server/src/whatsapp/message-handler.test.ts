@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createWhatsAppMessageHandler } from "./message-handler";
+import { WhatsAppNotDeliverableError, createWhatsAppMessageHandler } from "./message-handler";
 import type { WhatsAppInboundMessage, WhatsAppTarget } from "./provider";
 
 const dmTarget: WhatsAppTarget = { kind: "dm", phoneE164: "+15551234567", providerConversationId: "jid" };
@@ -7,7 +7,7 @@ const groupTarget: WhatsAppTarget = { kind: "group", groupId: "group@g.us" };
 
 function createMockWhatsApp(connected = true) {
   return {
-    isConnected: connected,
+    isDeliverable: () => connected,
     sendText: vi
       .fn()
       .mockResolvedValue(
@@ -37,12 +37,15 @@ describe("createWhatsAppMessageHandler", () => {
     expect(bot.sendText).toHaveBeenCalledWith(dmTarget, "Second");
   });
 
-  it("skips sendText when disconnected", async () => {
+  /**
+   * Must fail loudly rather than resolve to null. A silent drop here would let an agent run
+   * report success while the reply never reached the user.
+   */
+  it("throws instead of silently dropping when the target is unreachable", async () => {
     const bot = createMockWhatsApp(false);
     const onMessage = createWhatsAppMessageHandler(bot as never, dmTarget);
 
-    await onMessage("Hello!");
-
+    await expect(onMessage("Hello!")).rejects.toThrow(WhatsAppNotDeliverableError);
     expect(bot.sendText).not.toHaveBeenCalled();
   });
 
@@ -92,12 +95,11 @@ describe("createWhatsAppMessageHandler", () => {
       expect(bot.sendText).toHaveBeenCalledWith(dmTarget, "No quote");
     });
 
-    it("does not quote when disconnected (skips entirely)", async () => {
+    it("throws rather than dropping a quoted reply to an unreachable group", async () => {
       const bot = createMockWhatsApp(false);
       const onMessage = createWhatsAppMessageHandler(bot as never, groupTarget, quotedMsg);
 
-      await onMessage("Should not send");
-
+      await expect(onMessage("Should not send")).rejects.toThrow(WhatsAppNotDeliverableError);
       expect(bot.sendText).not.toHaveBeenCalled();
     });
   });

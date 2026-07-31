@@ -114,7 +114,7 @@ function createMockWhatsApp() {
   }));
   return {
     mock: {
-      isConnected: true,
+      isDeliverable: () => true,
       socket: {},
       onMessage: vi.fn().mockImplementation((fn) => {
         handler.fn = fn;

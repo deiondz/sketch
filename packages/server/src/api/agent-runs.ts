@@ -415,8 +415,11 @@ export function agentRunRoutes(deps: AgentRunRouteDeps) {
           return;
         }
 
+        /** Group sends ride the Baileys provider specifically, so an aggregate answer would be wrong here. */
         const whatsappConnected =
-          deps.whatsappRuntime?.isConnected ?? (await deps.whatsapp?.pairing.status())?.connected ?? false;
+          deps.whatsappRuntime?.isDeliverable({ kind: "group", groupId: parsed.data.target.groupJid }) ??
+          (await deps.whatsapp?.pairing.status())?.connected ??
+          false;
         if (!whatsappConnected) {
           await writeEvent("error", badRequest("NOT_CONNECTED", "WhatsApp is not connected"));
           return;

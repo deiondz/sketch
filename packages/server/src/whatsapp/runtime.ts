@@ -19,7 +19,17 @@ import {
 import type { WhatsAppTemplateRequest } from "./templates";
 
 export interface WhatsAppRuntime {
-  isConnected: boolean;
+  /**
+   * Whether this specific target can be reached right now.
+   *
+   * Replaces an aggregate `isConnected` that ORed across providers, so a healthy managed DM
+   * provider reported the whole runtime as connected while the Baileys group socket was dead —
+   * every group send gate read healthy throughout the canvas-ai outage. DMs and groups can be
+   * served by different providers, so deliverability is only ever a per-target question.
+   *
+   * Distinct from `getCapabilities`, which is static feature support rather than live health.
+   */
+  isDeliverable(target: WhatsAppTarget): boolean;
   shouldHandleInboundMessage(message: WhatsAppInboundMessage): boolean;
   onMessage(handler: WhatsAppMessageHandler): void;
   onHistoryMessages(handler: WhatsAppHistoryMessagesHandler): void;
@@ -88,11 +98,15 @@ export function createWhatsAppRuntime(config: WhatsAppRuntimeConfig): WhatsAppRu
   });
 
   return {
-    get isConnected() {
-      const dmProvider = dmProviders.get(config.dmProviderId);
-      const groupProvider =
-        config.groupProviderId === WHATSAPP_NONE_PROVIDER_ID ? null : groupProviders.get(config.groupProviderId);
-      return Boolean(dmProvider?.isConnected || groupProvider?.isConnected);
+    /** Deliberately does not throw for a missing or disabled provider — that is undeliverable, not an error. */
+    isDeliverable(target) {
+      const provider =
+        target.kind === "dm"
+          ? dmProviders.get(config.dmProviderId)
+          : config.groupProviderId === WHATSAPP_NONE_PROVIDER_ID
+            ? undefined
+            : groupProviders.get(config.groupProviderId);
+      return Boolean(provider?.isConnected);
     },
 
     shouldHandleInboundMessage,

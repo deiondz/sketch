@@ -208,7 +208,9 @@ async function createDelivery(task: ScheduledTaskRow, deps: WorkflowRouteDeps) {
   }
 
   const whatsappConnected =
-    deps.whatsappRuntime?.isConnected ?? (await deps.whatsapp?.pairing.status())?.connected ?? false;
+    deps.whatsappRuntime?.isDeliverable(whatsappTargetFromDeliveryTarget(resolved.targetId)) ??
+    (await deps.whatsapp?.pairing.status())?.connected ??
+    false;
   if (!whatsappConnected) {
     throw new WorkflowApiError("NOT_CONNECTED", "WhatsApp is not connected");
   }
