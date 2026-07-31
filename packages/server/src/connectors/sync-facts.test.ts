@@ -390,6 +390,32 @@ describe("emitFactsForSyncedItem", () => {
       observedPersonEntityId: chatOnlyEntity.id,
       evidenceFileId: "file-1",
     });
+    await factRepo.upsertFact({
+      indexedFileId: "file-1",
+      connectorConfigId: "connector-1",
+      createdByUserId: "user-1",
+      contentHash: "hash-1",
+      source: "llm_extraction",
+      factType: "llm_extracted",
+      relation: "mentioned",
+      subjectName: "Shared Corp",
+      subjectSource: "llm_extraction",
+      subjectSourceId: "file-1:hash-1:v1:Shared Corp",
+      raw: {
+        contentHash: "hash-1",
+        promptVersion: "v1",
+        model: "gemini",
+        mention: "Shared Corp",
+        type: "company",
+        variations: [],
+        confidence: 0.9,
+      },
+    });
+    await db
+      .updateTable("indexed_file_facts")
+      .set({ materialized_at: new Date().toISOString(), materialization_attempts: 2 })
+      .where("fact_type", "=", "llm_extracted")
+      .execute();
 
     await emit([{ name: "New Identity", email: "new@example.com" }]);
 
@@ -403,6 +429,12 @@ describe("emitFactsForSyncedItem", () => {
       ["new@example.com", false, null],
       ["old@example.com", true, null],
     ]);
+    const llmFact = await db
+      .selectFrom("indexed_file_facts")
+      .select(["materialized_at", "materialization_attempts"])
+      .where("fact_type", "=", "llm_extracted")
+      .executeTakeFirstOrThrow();
+    expect(llmFact).toEqual({ materialized_at: null, materialization_attempts: 0 });
     await expect(
       db.selectFrom("entity_mentions").select("id").where("source", "=", "slack_attendee").execute(),
     ).resolves.toEqual([]);

@@ -323,7 +323,11 @@ export async function emitFactsForSyncedItem({
  * domain observations (otherwise domain promotion later replays the obsolete
  * identity's works_at edge from the stored candidate arrays), and reopen the
  * surviving facts so the next materialization sweep re-mints only current
- * identities (including their affiliations). On a chat slice, attendee facts
+ * identities (including their affiliations). The file's LLM facts are
+ * reopened alongside the attendee facts: mentions dedup on (entity,
+ * file, relation), so an LLM-backed company mention can be absorbed into a
+ * pre-existing `email_domain` row that this cleanup deletes, and a
+ * still-stamped LLM fact would never restore it. On a chat slice, attendee facts
  * are the only source of email-bearing person materialization, so the
  * `email_domain` artifacts on the file belong to attendees exclusively.
  * Evidence notes come in two spellings: `email_domain:<domain>` from direct
@@ -399,9 +403,13 @@ async function reconcileChatAttendeeFacts(
       .updateTable("indexed_file_facts")
       .set({ materialized_at: null, materialization_attempts: 0 })
       .where("indexed_file_id", "=", indexedFileId)
-      .where("source", "=", connectorType)
-      .where("fact_type", "=", "attendee")
       .where("deleted_at", "is", null)
+      .where((eb) =>
+        eb.or([
+          eb.and([eb("source", "=", connectorType), eb("fact_type", "=", "attendee")]),
+          eb.and([eb("source", "=", "llm_extraction"), eb("fact_type", "in", ["llm_extracted", "llm_relation"])]),
+        ]),
+      )
       .execute();
   });
 }
