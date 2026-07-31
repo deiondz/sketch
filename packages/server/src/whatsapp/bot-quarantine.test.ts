@@ -299,6 +299,44 @@ describe("WhatsAppBot reconnect quarantine", () => {
     ).resolves.toBe(false);
   });
 
+  /**
+   * Baileys does not await this listener, so a rejection escaping it is an unhandled rejection, and
+   * the main app installs no `unhandledRejection` handler — the process dies. A transient
+   * SQLITE_BUSY while writing quarantine bookkeeping took the whole server down exactly this way.
+   */
+  it("survives a quarantine write failing while the connection opens", async () => {
+    const guard = createGuard();
+    guard.clear = async () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    const bot = createBot(guard);
+    const connection = createConnectionSocket();
+    attach(bot, connection, 1);
+
+    await expect(connection.emit({ connection: "open" })).resolves.toBeUndefined();
+    expect(bot.isConnected).toBe(true);
+  });
+
+  /** The close branch owns reconnect scheduling, so a throw inside it must not leave the tenant dark. */
+  it("still schedules a reconnect when the failure write fails on a close", async () => {
+    const guard = createGuard();
+    guard.recordFailure = async () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    const bot = createBot(guard);
+    const connection = createConnectionSocket();
+    attach(bot, connection, 1);
+
+    await expect(
+      connection.emit({
+        connection: "close",
+        lastDisconnect: { error: { output: { statusCode: 405 } } },
+      }),
+    ).resolves.toBeUndefined();
+
+    expect((bot as unknown as { reconnectTimer: unknown }).reconnectTimer).not.toBeNull();
+  });
+
   it("refuses to start pairing while quarantined and says so in plain language", async () => {
     const guard = createGuard();
     const bot = createBot(guard);

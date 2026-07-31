@@ -11,6 +11,7 @@ import type { Boom } from "@hapi/boom";
  * socket config to avoid re-fetching participant lists on every sendMessage.
  */
 import {
+  type ConnectionState,
   DisconnectReason,
   type GroupMetadata,
   type MiscMessageGenerationOptions,
@@ -1006,60 +1007,89 @@ export class WhatsAppBot {
         return;
       }
 
-      const { connection, lastDisconnect } = update;
-
-      if (connection === "open") {
-        this.clearReconnectTimer();
-        this.setSocketState("open", socketGeneration);
-        this.logger.info({ socketGeneration }, "WhatsApp connected");
-        this.reconnectAttempt = 0;
-        /** A working connection is the proof that whatever caused the pause is over. */
-        this.consecutiveFailures = 0;
-        this.failureCountLoaded = true;
-        await this.reconnectGuard?.clear();
-        await this.onConnectionOpen?.(socketGeneration);
-        void this.syncAllGroups();
-      }
-
-      if (connection === "close") {
-        const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-        const intentional = this.intentionalCloseGeneration === socketGeneration;
-        this.intentionalCloseGeneration = null;
-        this.setSocketState("closed", socketGeneration, { statusCode });
-        if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
-
-        const disconnectClass = classifyWhatsAppDisconnect({ statusCode, intentional });
-        this.logger.info({ socketGeneration, statusCode, disconnectClass, intentional }, "WhatsApp socket closed");
-
-        if (disconnectClass === "terminal") {
-          this.clearReconnectTimer();
-          this.logger.warn({ socketGeneration }, "WhatsApp logged out — clearing credentials");
-          await authState.clearCreds("logged-out");
-          this.stopWatchdog();
-          if (socket === this.sock) {
-            this.sock = null;
-          }
-          /** A cleared session must not inherit the previous one's pause when it is re-paired. */
-          await this.reconnectGuard?.clear();
-          this.consecutiveFailures = 0;
-          await this.onLoggedOut?.(socketGeneration);
-          return;
-        }
-
-        if (this.stopping) {
-          this.logger.info({ socketGeneration }, "WhatsApp socket closed during shutdown");
-          return;
-        }
-
-        const delay = await this.handleDisconnectClass(disconnectClass, statusCode, socketGeneration);
-        if (delay === null) return;
-
+      /**
+       * Baileys does not await this listener, so an escaping rejection is fatal under Node's
+       * default behaviour — the main app installs no `unhandledRejection` handler. A transient
+       * SQLITE_BUSY from the quarantine bookkeeping must not take the tenant's whole server down
+       * with it; losing one connection event is recoverable, losing the process is not.
+       */
+      try {
+        await this.handleConnectionUpdate(update, socket, authState, socketGeneration);
+      } catch (err) {
+        const connection = update.connection;
+        this.logger.error({ err, socketGeneration, connection }, "WhatsApp connection update handler failed");
+        if (connection !== "close" || this.stopping) return;
+        /**
+         * The close branch owns reconnect scheduling, so a throw part-way through it would leave
+         * the tenant dark until a restart. Fall back to the plain backoff delay.
+         */
         const nextAttempt = this.reconnectAttempt + 1;
-        if (this.scheduleReconnect(delay, socketGeneration, nextAttempt)) {
+        if (this.scheduleReconnect(this.backoffDelay(), socketGeneration, nextAttempt)) {
           this.reconnectAttempt = nextAttempt;
         }
       }
     });
+  }
+
+  private async handleConnectionUpdate(
+    update: Partial<ConnectionState>,
+    socket: WASocket,
+    authState: Awaited<ReturnType<typeof createDbAuthState>>,
+    socketGeneration: number,
+  ): Promise<void> {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === "open") {
+      this.clearReconnectTimer();
+      this.setSocketState("open", socketGeneration);
+      this.logger.info({ socketGeneration }, "WhatsApp connected");
+      this.reconnectAttempt = 0;
+      /** A working connection is the proof that whatever caused the pause is over. */
+      this.consecutiveFailures = 0;
+      this.failureCountLoaded = true;
+      await this.reconnectGuard?.clear();
+      await this.onConnectionOpen?.(socketGeneration);
+      void this.syncAllGroups();
+    }
+
+    if (connection === "close") {
+      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      const intentional = this.intentionalCloseGeneration === socketGeneration;
+      this.intentionalCloseGeneration = null;
+      this.setSocketState("closed", socketGeneration, { statusCode });
+      if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
+
+      const disconnectClass = classifyWhatsAppDisconnect({ statusCode, intentional });
+      this.logger.info({ socketGeneration, statusCode, disconnectClass, intentional }, "WhatsApp socket closed");
+
+      if (disconnectClass === "terminal") {
+        this.clearReconnectTimer();
+        this.logger.warn({ socketGeneration }, "WhatsApp logged out — clearing credentials");
+        await authState.clearCreds("logged-out");
+        this.stopWatchdog();
+        if (socket === this.sock) {
+          this.sock = null;
+        }
+        /** A cleared session must not inherit the previous one's pause when it is re-paired. */
+        await this.reconnectGuard?.clear();
+        this.consecutiveFailures = 0;
+        await this.onLoggedOut?.(socketGeneration);
+        return;
+      }
+
+      if (this.stopping) {
+        this.logger.info({ socketGeneration }, "WhatsApp socket closed during shutdown");
+        return;
+      }
+
+      const delay = await this.handleDisconnectClass(disconnectClass, statusCode, socketGeneration);
+      if (delay === null) return;
+
+      const nextAttempt = this.reconnectAttempt + 1;
+      if (this.scheduleReconnect(delay, socketGeneration, nextAttempt)) {
+        this.reconnectAttempt = nextAttempt;
+      }
+    }
   }
 
   private registerHistoryHandler(
