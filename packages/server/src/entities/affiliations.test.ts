@@ -290,7 +290,7 @@ describe("ELP-02: affiliation inference", () => {
     expect(companyMentions[0].source).toBe("email_domain");
   });
 
-  it("promotion attributes works_at evidence per person via email-bearing facts, not a people-times-files product", async () => {
+  it("promotion attributes works_at evidence per person from recorded observation pairs", async () => {
     const domainsRepo = createEntityDomainsRepository(db);
     const entityRepo = createEntityRepository(db);
     const fileA = await seedFile(db, "file-pair-a");
@@ -309,8 +309,6 @@ describe("ELP-02: affiliation inference", () => {
       source: "fireflies",
       sourceId: "pair-b",
     });
-    await seedPersonSeedFact(db, { fileId: fileA, name: "Pair A", email: "a@pairco.com", sourceId: "pair-a" });
-    await seedPersonSeedFact(db, { fileId: fileB, name: "Pair B", email: "b@pairco.com", sourceId: "pair-b" });
     await inferAffiliationFromEmail(
       { db, domainsRepo },
       { personEntityId: personA.id, email: "a@pairco.com", evidenceFileId: fileA },
@@ -332,6 +330,46 @@ describe("ELP-02: affiliation inference", () => {
       .execute();
     const pairs = evidence.map((row) => `${row.source_entity_id}|${row.indexed_file_id}`).sort();
     expect(pairs).toEqual([`${personA.id}|${fileA}`, `${personB.id}|${fileB}`].sort());
+  });
+
+  it("legacy observation rows without stored pairs fall back to people-times-files evidence", async () => {
+    const domainsRepo = createEntityDomainsRepository(db);
+    const entityRepo = createEntityRepository(db);
+    const fileA = await seedFile(db, "file-legacy-a");
+    const fileB = await seedFile(db, "file-legacy-b");
+    const personA = await entityRepo.upsertPersonEntity({
+      name: "Legacy A",
+      email: "a@legacyco.com",
+      subtype: "external",
+      source: "fireflies",
+      sourceId: "legacy-a",
+    });
+    const personB = await entityRepo.upsertPersonEntity({
+      name: "Legacy B",
+      email: "b@legacyco.com",
+      subtype: "external",
+      source: "fireflies",
+      sourceId: "legacy-b",
+    });
+    await inferAffiliationFromEmail(
+      { db, domainsRepo },
+      { personEntityId: personA.id, email: "a@legacyco.com", evidenceFileId: fileA },
+    );
+    await inferAffiliationFromEmail(
+      { db, domainsRepo },
+      { personEntityId: personB.id, email: "b@legacyco.com", evidenceFileId: fileB },
+    );
+    await db.updateTable("entity_candidates").set({ observed_person_file_pairs: null }).execute();
+
+    const result = await sweepDomainPromotions(db, createTestLogger());
+    expect(result.promoted).toBe(1);
+
+    const evidence = await db
+      .selectFrom("entity_relationship_evidence")
+      .select("id")
+      .where("note", "=", "domain_promotion:legacyco.com")
+      .execute();
+    expect(evidence).toHaveLength(4);
   });
 
   it("role-account local-parts (hello@, support@, info@) skip works_at and candidate accumulation", async () => {

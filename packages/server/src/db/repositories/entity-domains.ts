@@ -202,16 +202,40 @@ function parseJsonArray(raw: string | null): string[] {
   return [];
 }
 
-/** A person entity's email lives in metadata.email; normalized for matching against fact subject_email. */
-function readMetadataEmail(metadata: string | null): string | null {
-  if (!metadata) return null;
+function parsePairArray(raw: string | null): Array<[string, string]> | null {
+  if (!raw) return null;
   try {
-    const parsed = JSON.parse(metadata);
-    if (typeof parsed?.email === "string" && parsed.email) return parsed.email.trim().toLowerCase();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (pair): pair is [string, string] =>
+          Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string",
+      );
+    }
   } catch {
-    // fall through
+    return null;
   }
   return null;
+}
+
+/**
+ * The exact person-to-file pairing of a domain observation candidate, as
+ * [personEntityId, indexedFileId] tuples. Rows written before migration 160
+ * have no stored pairing; for those the people-times-files product is
+ * returned — the attribution the flattened arrays always implied — because
+ * no heuristic (mention sources, metadata-email joins) can reliably recover
+ * pairings that were never recorded.
+ */
+export function readObservedPersonFilePairs(
+  raw: string | null,
+  observedPersonEntityIds: string[],
+  evidenceFileIds: string[],
+): Array<[string, string]> {
+  const stored = parsePairArray(raw);
+  if (stored) return stored;
+  return observedPersonEntityIds.flatMap((personId) =>
+    evidenceFileIds.map((fileId): [string, string] => [personId, fileId]),
+  );
 }
 
 function compactNameKey(value: string): string {
@@ -587,6 +611,7 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
           const people = parseJsonArray(existing.observed_person_entity_ids);
           const files = parseJsonArray(existing.evidence_file_ids);
           const seenFiles = parseJsonArray(existing.seen_file_ids);
+          const pairs = readObservedPersonFilePairs(existing.observed_person_file_pairs, people, files);
           let changed = false;
           if (!people.includes(input.observedPersonEntityId)) {
             people.push(input.observedPersonEntityId);
@@ -600,6 +625,15 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
             seenFiles.push(input.evidenceFileId);
             changed = true;
           }
+          if (
+            !pairs.some(
+              ([personId, fileId]) => personId === input.observedPersonEntityId && fileId === input.evidenceFileId,
+            )
+          ) {
+            pairs.push([input.observedPersonEntityId, input.evidenceFileId]);
+            changed = true;
+          }
+          if (!changed && existing.observed_person_file_pairs === null) changed = true;
           if (!changed) return;
           await trx
             .updateTable("entity_candidates")
@@ -607,6 +641,7 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
               observed_person_entity_ids: JSON.stringify(people),
               evidence_file_ids: JSON.stringify(files),
               seen_file_ids: JSON.stringify(seenFiles),
+              observed_person_file_pairs: JSON.stringify(pairs),
               // seen_count tracks DISTINCT observed people for this candidate type.
               seen_count: people.length,
               updated_at: now,
@@ -632,6 +667,7 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
             first_observed_by_user_id: input.firstObservedByUserId ?? null,
             observed_person_entity_ids: JSON.stringify([input.observedPersonEntityId]),
             evidence_file_ids: JSON.stringify([input.evidenceFileId]),
+            observed_person_file_pairs: JSON.stringify([[input.observedPersonEntityId, input.evidenceFileId]]),
             created_at: now,
             updated_at: now,
           })
@@ -645,19 +681,13 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
      * file's evidence must be rebuilt. A row whose evidence came only from
      * this file is deleted outright — re-materialization of the corrected
      * attendees re-creates it with current identities. For cross-file rows
-     * the flattened (people[], files[]) schema stores no person-to-file
-     * pairing, so attribution is recovered from live email-bearing facts:
-     * a person is kept when a remaining evidence file still holds a live
-     * indexed_file_facts row whose subject_email is theirs, and dropped
-     * otherwise so promotion cannot later revive their works_at edge off an
-     * unrelated file. Facts are the ground truth every observation came
-     * from (attendee, correspondent, assignee, author, person_seed — all
-     * routes into inferAffiliationFromEmail), which sidesteps mention-based
-     * attribution's gaps: person_seed materialization mints no mention, and
-     * an LLM name-drop mention is not evidence of an email at this domain.
-     * The caller tombstones the withdrawn file's stale facts before invoking
-     * this, which is what makes the obsolete identities invisible here. Runs
-     * on the caller's connection so it can participate in an enclosing
+     * the stored person-to-file pairing decides who survives: pairs on the
+     * withdrawn file are dropped, a person left with no pair is removed so
+     * promotion cannot later revive their works_at edge off an unrelated
+     * file, and a person paired with a remaining file is kept. Legacy rows
+     * without stored pairs fall back to the people-times-files product they
+     * always implied (everyone survives while any file remains). Runs on
+     * the caller's connection so it can participate in an enclosing
      * transaction.
      */
     async removeDomainObservationEvidenceFile(indexedFileId: string): Promise<void> {
@@ -669,43 +699,18 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
         .execute();
       const now = new Date().toISOString();
       for (const row of rows) {
-        const files = parseJsonArray(row.evidence_file_ids).filter((id) => id !== indexedFileId);
+        const allFiles = parseJsonArray(row.evidence_file_ids);
+        const files = allFiles.filter((id) => id !== indexedFileId);
         const seenFiles = parseJsonArray(row.seen_file_ids).filter((id) => id !== indexedFileId);
         if (files.length === 0) {
           await db.deleteFrom("entity_candidates").where("id", "=", row.id).execute();
           continue;
         }
         const people = parseJsonArray(row.observed_person_entity_ids);
-        let retainedPeople = people;
-        if (people.length > 0) {
-          const personRows = await db
-            .selectFrom("entities")
-            .select(["id", "metadata"])
-            .where("id", "in", people)
-            .execute();
-          const emailByPersonId = new Map<string, string>();
-          for (const person of personRows) {
-            const email = readMetadataEmail(person.metadata);
-            if (email) emailByPersonId.set(person.id, email);
-          }
-          const factRows = await db
-            .selectFrom("indexed_file_facts")
-            .select("subject_email")
-            .distinct()
-            .where("indexed_file_id", "in", files)
-            .where("deleted_at", "is", null)
-            .where("subject_email", "is not", null)
-            .execute();
-          const liveEmails = new Set(
-            factRows
-              .map((fact) => fact.subject_email?.trim().toLowerCase())
-              .filter((email): email is string => !!email),
-          );
-          retainedPeople = people.filter((id) => {
-            const email = emailByPersonId.get(id);
-            return !!email && liveEmails.has(email);
-          });
-        }
+        const remainingPairs = readObservedPersonFilePairs(row.observed_person_file_pairs, people, allFiles).filter(
+          ([, fileId]) => fileId !== indexedFileId,
+        );
+        const retainedPeople = people.filter((id) => remainingPairs.some(([personId]) => personId === id));
         if (retainedPeople.length === 0) {
           await db.deleteFrom("entity_candidates").where("id", "=", row.id).execute();
           continue;
@@ -716,6 +721,7 @@ export function createEntityDomainsRepository(db: Kysely<DB>) {
             observed_person_entity_ids: JSON.stringify(retainedPeople),
             evidence_file_ids: JSON.stringify(files),
             seen_file_ids: JSON.stringify(seenFiles),
+            observed_person_file_pairs: JSON.stringify(remainingPairs),
             seen_count: retainedPeople.length,
             updated_at: now,
           })

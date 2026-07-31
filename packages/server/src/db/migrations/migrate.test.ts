@@ -25,7 +25,7 @@ import * as chatSessionRuntimeMigration from "./133-chat-session-runtime";
 import * as chatSessionArchiveMigration from "./134-chat-session-archived-at";
 import * as combinedDurabilityReseedMigration from "./152-reseed-combined-durability-routes";
 
-const EXPECTED_MIGRATION_COUNT = 155;
+const EXPECTED_MIGRATION_COUNT = 156;
 
 function createBlankDb(): Kysely<DB> {
   return new Kysely<DB>({

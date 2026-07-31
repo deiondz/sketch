@@ -480,12 +480,26 @@ describe("emitFactsForSyncedItem", () => {
     expect(relationships.map((row) => row.id)).toEqual([sharedRelationshipId]);
     const observations = await db
       .selectFrom("entity_candidates")
-      .select(["domain", "evidence_file_ids", "observed_person_entity_ids", "seen_count"])
+      .select(["domain", "evidence_file_ids", "observed_person_entity_ids", "observed_person_file_pairs", "seen_count"])
       .where("type", "=", "domain_observation")
       .execute();
     expect(
-      observations.map((row) => [row.domain, row.evidence_file_ids, row.observed_person_entity_ids, row.seen_count]),
-    ).toEqual([["shared.com", JSON.stringify(["file-2"]), JSON.stringify([oldEntity.id]), 1]]);
+      observations.map((row) => [
+        row.domain,
+        row.evidence_file_ids,
+        row.observed_person_entity_ids,
+        row.observed_person_file_pairs,
+        row.seen_count,
+      ]),
+    ).toEqual([
+      [
+        "shared.com",
+        JSON.stringify(["file-2"]),
+        JSON.stringify([oldEntity.id]),
+        JSON.stringify([[oldEntity.id, "file-2"]]),
+        1,
+      ],
+    ]);
   });
 
   it("leaves attendee facts of snapshot connectors alone when identities shift", async () => {

@@ -1013,6 +1013,7 @@ export interface EntityCandidatesTable {
   first_observed_by_user_id: string | null;
   observed_person_entity_ids: string | null;
   evidence_file_ids: string | null;
+  observed_person_file_pairs: string | null;
 }
 
 export interface EntityDomainsTable {

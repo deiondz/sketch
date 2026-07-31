@@ -1,7 +1,7 @@
 import type { Kysely, Selectable } from "kysely";
 import type { Logger } from "pino";
 import { createEntityRepository, whereLiveEntity } from "../db/repositories/entities";
-import { createEntityDomainsRepository } from "../db/repositories/entity-domains";
+import { createEntityDomainsRepository, readObservedPersonFilePairs } from "../db/repositories/entity-domains";
 import { createEntityReviewRepo } from "../db/repositories/entity-review";
 import type { DB, EntitiesTable } from "../db/schema";
 import type { IndexEntityRow } from "./materialize-types";
@@ -36,18 +36,6 @@ function parseStringArray(raw: string | null): string[] {
     return [];
   }
   return [];
-}
-
-/** A person entity's email lives in metadata.email; normalized for matching against fact subject_email. */
-function readMetadataEmail(metadata: string | null): string | null {
-  if (!metadata) return null;
-  try {
-    const parsed = JSON.parse(metadata);
-    if (typeof parsed?.email === "string" && parsed.email) return parsed.email.trim().toLowerCase();
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 function readEmail(entity: IndexEntityRow): string | null {
@@ -88,7 +76,7 @@ export async function finalizeDomainPromotion(
 ): Promise<void> {
   const candidate = await db
     .selectFrom("entity_candidates")
-    .select(["id", "promoted_entity_id"])
+    .select(["id", "promoted_entity_id", "observed_person_file_pairs"])
     .where("id", "=", input.candidateId)
     .executeTakeFirst();
   if (!candidate) return;
@@ -111,49 +99,26 @@ export async function finalizeDomainPromotion(
   });
 
   /**
-   * Evidence is attributed per person, not as a people-times-files Cartesian
-   * product: the candidate row stores flattened people[]/files[] arrays with
-   * no pairing, and blanket evidence lets an unrelated file prop up a
-   * person's works_at edge after their own file is withdrawn (chat attendee
-   * identity corrections). Attribution comes from live email-bearing facts —
-   * a person's evidence files are the ones holding a live indexed_file_facts
-   * row with their email as subject_email. Facts are the ground truth every
-   * observation came from (attendee, correspondent, assignee, author,
-   * person_seed — all routes into inferAffiliationFromEmail), unlike
-   * mentions: person_seed materialization mints no mention, and an LLM
-   * name-drop mention is not evidence of an email at this domain. A person
-   * with no attributable file still gets the works_at row, just no evidence
-   * rows — matching the platform rule that email_domain works_at may exist
-   * evidence-less.
+   * Evidence is attributed per person from the candidate's stored
+   * person-to-file pairs, not as a people-times-files product: blanket
+   * evidence lets an unrelated file prop up a person's works_at edge after
+   * their own file is withdrawn (chat attendee identity corrections). The
+   * pairing is recorded at observation time, so no attribution heuristic is
+   * needed. Legacy candidates without stored pairs keep the product they
+   * always implied. Files outside input.evidenceFileIds are excluded so the
+   * caller's view of the evidence set still bounds what gets written.
    */
-  const attributedFileIds = new Map<string, string[]>();
-  if (input.observedPersonEntityIds.length > 0 && input.evidenceFileIds.length > 0) {
-    const personRows = await db
-      .selectFrom("entities")
-      .select(["id", "metadata"])
-      .where("id", "in", input.observedPersonEntityIds)
-      .execute();
-    const factRows = await db
-      .selectFrom("indexed_file_facts")
-      .select(["indexed_file_id", "subject_email"])
-      .distinct()
-      .where("indexed_file_id", "in", input.evidenceFileIds)
-      .where("deleted_at", "is", null)
-      .where("subject_email", "is not", null)
-      .execute();
-    const fileIdsByEmail = new Map<string, Set<string>>();
-    for (const fact of factRows) {
-      const email = fact.subject_email?.trim().toLowerCase();
-      if (!email || !fact.indexed_file_id) continue;
-      const fileIds = fileIdsByEmail.get(email) ?? new Set<string>();
-      fileIds.add(fact.indexed_file_id);
-      fileIdsByEmail.set(email, fileIds);
-    }
-    for (const person of personRows) {
-      const email = readMetadataEmail(person.metadata);
-      if (!email) continue;
-      attributedFileIds.set(person.id, [...(fileIdsByEmail.get(email) ?? [])]);
-    }
+  const evidenceFileIdSet = new Set(input.evidenceFileIds);
+  const attributedFileIds = new Map<string, Set<string>>();
+  for (const [personId, fileId] of readObservedPersonFilePairs(
+    candidate.observed_person_file_pairs,
+    input.observedPersonEntityIds,
+    input.evidenceFileIds,
+  )) {
+    if (!evidenceFileIdSet.has(fileId)) continue;
+    const fileIds = attributedFileIds.get(personId) ?? new Set<string>();
+    fileIds.add(fileId);
+    attributedFileIds.set(personId, fileIds);
   }
 
   for (const personId of input.observedPersonEntityIds) {
