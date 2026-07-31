@@ -21,7 +21,7 @@ import type { TaskScheduler } from "../scheduler/service";
 import type { SlackBot } from "../slack/bot";
 import { createSlackMessageHandler } from "../slack/message-handler";
 import type { WhatsAppSocketFacade } from "../whatsapp/facade-contract";
-import { createWhatsAppMessageHandler } from "../whatsapp/message-handler";
+import { WhatsAppNotDeliverableError, createWhatsAppMessageHandler } from "../whatsapp/message-handler";
 import { type WhatsAppSendResult, whatsappTargetFromDeliveryTarget } from "../whatsapp/provider";
 import type { WhatsAppRuntime } from "../whatsapp/runtime";
 import type { LocalClaudeEventDelivery } from "./claude-sessions";
@@ -183,9 +183,15 @@ export function createLocalClaudeEventDispatcher(deps: LocalClaudeEventDispatche
       return;
     }
 
-    /** Routes between the runtime and the legacy facade; it is not itself a delivery gate. */
-    if (deps.whatsappRuntime?.isDeliverable(whatsappTargetFromDeliveryTarget(target))) {
+    /**
+     * Routes on which stack owns WhatsApp, never on whether it happens to be up. Routing on
+     * deliverability let an undeliverable target fall through to the legacy branch below, which
+     * then failed its own liveness check and returned — discarding the reply with no error, no log
+     * and no retry.
+     */
+    if (deps.whatsappRuntime) {
       const whatsAppTarget = whatsappTargetFromDeliveryTarget(target);
+      if (!deps.whatsappRuntime.isDeliverable(whatsAppTarget)) throw new WhatsAppNotDeliverableError(whatsAppTarget);
       const onFinalMessage = createWhatsAppMessageHandler(deps.whatsappRuntime, whatsAppTarget);
       if (finalText) {
         const sent = await onFinalMessage(finalText);
@@ -199,7 +205,11 @@ export function createLocalClaudeEventDispatcher(deps: LocalClaudeEventDispatche
     }
 
     const whatsapp = deps.whatsapp;
-    if (!whatsapp || !(await whatsapp.pairing.status()).connected) return;
+    if (!whatsapp) return;
+    /** Same reasoning as the runtime branch: a reply that cannot be sent must not vanish quietly. */
+    if (!(await whatsapp.pairing.status()).connected) {
+      throw new WhatsAppNotDeliverableError(whatsappTargetFromDeliveryTarget(target));
+    }
     if (finalText) {
       const sent = await whatsapp.send(target, { kind: "text", text: finalText }, { idempotencyKey: randomUUID() });
       if (conversationId) await captureWhatsAppReply({ conversationId, sent, text: finalText, botName });

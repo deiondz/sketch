@@ -438,10 +438,13 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
       onLlmSettingsUpdated: deps?.onLlmSettingsUpdated,
       userRepo: users,
       /**
-       * A setup-completion gate with no target in hand, so it asks about pairedness rather than
-       * deliverability. Treating it as liveness would reopen onboarding during a transient outage.
+       * A setup-completion gate with no target in hand, so it asks whether WhatsApp is set up at
+       * all rather than whether it is reachable — treating it as liveness would reopen onboarding
+       * during a transient outage. Both stacks are consulted because Wati and managed tenants are
+       * configured through the runtime and never pair a Baileys socket.
        */
-      whatsappConnected: async () => isWhatsAppPaired(await deps?.whatsapp?.pairing.status()),
+      whatsappConnected: async () =>
+        Boolean(deps?.whatsappRuntime?.isConfigured()) || isWhatsAppPaired(await deps?.whatsapp?.pairing.status()),
     }),
   );
   app.route("/api/settings", settingsRoutes(settings, db, deps?.logger, config));

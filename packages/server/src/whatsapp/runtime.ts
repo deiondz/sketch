@@ -30,6 +30,14 @@ export interface WhatsAppRuntime {
    * Distinct from `getCapabilities`, which is static feature support rather than live health.
    */
   isDeliverable(target: WhatsAppTarget): boolean;
+  /**
+   * Whether any WhatsApp provider is wired up at all, independent of live health.
+   *
+   * Onboarding gates need this rather than `isDeliverable`: a stateless provider like Wati or the
+   * managed offering is configured without ever pairing a Baileys socket, and asking a liveness
+   * question here would reopen the setup wizard during an ordinary transient outage.
+   */
+  isConfigured(): boolean;
   shouldHandleInboundMessage(message: WhatsAppInboundMessage): boolean;
   onMessage(handler: WhatsAppMessageHandler): void;
   onHistoryMessages(handler: WhatsAppHistoryMessagesHandler): void;
@@ -107,6 +115,11 @@ export function createWhatsAppRuntime(config: WhatsAppRuntimeConfig): WhatsAppRu
             ? undefined
             : groupProviders.get(config.groupProviderId);
       return Boolean(provider?.isConnected);
+    },
+
+    isConfigured() {
+      if (dmProviders.has(config.dmProviderId)) return true;
+      return config.groupProviderId !== WHATSAPP_NONE_PROVIDER_ID && groupProviders.has(config.groupProviderId);
     },
 
     shouldHandleInboundMessage,

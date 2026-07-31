@@ -376,6 +376,12 @@ export async function createServer(config: Config, options?: CreateServerOptions
           const leases = createWhatsAppSessionLeaseRepository(db, {
             ...(config.DB_TYPE === "sqlite" ? { sqlitePath: config.SQLITE_PATH } : {}),
           });
+          /**
+           * A child that is merely unreachable rather than dead still holds the credentials in
+           * memory and re-persists them on its next save, which would silently undo the unpair.
+           * Stopping first is a no-op when it really is gone.
+           */
+          await whatsappSupervisor?.stopExistingGateway();
           const authState = await createDbAuthState(db, logger);
           await authState.clearCreds("admin-disconnect-no-active-auth-state");
           await leases.clearQuarantine();

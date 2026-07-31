@@ -32,6 +32,7 @@ function createMockRuntime(): WhatsAppRuntime & Pick<HistoryHarness, "emitHistor
 
   return {
     isDeliverable: () => true,
+    isConfigured: () => true,
     shouldHandleInboundMessage: () => true,
     onMessage: vi.fn(),
     onHistoryMessages: vi.fn((handler) => {

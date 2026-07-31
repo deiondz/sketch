@@ -370,7 +370,12 @@ function WhatsAppCard({ channel, canManage }: { channel: ChannelStatus; canManag
   const [showDisconnectDialog, setShowDisconnectDialog] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
 
-  const isConnected = channel.connected === true;
+  /**
+   * Pairing controls answer "is a number on file", not "is the socket up right now". Keying them to
+   * liveness offered Pair to an already-paired tenant mid-outage and hid Disconnect exactly when an
+   * admin needs it — Disconnect is how a stuck reconnect quarantine gets cleared.
+   */
+  const isPaired = channel.configured;
 
   const handlePairConnected = () => {
     setShowPairDialog(false);
@@ -395,7 +400,7 @@ function WhatsAppCard({ channel, canManage }: { channel: ChannelStatus; canManag
   return (
     <>
       <div
-        className={`rounded-lg border p-4 ${isConnected ? "border-border bg-card" : "border-dashed border-border bg-card"}`}
+        className={`rounded-lg border p-4 ${isPaired ? "border-border bg-card" : "border-dashed border-border bg-card"}`}
       >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -405,7 +410,7 @@ function WhatsAppCard({ channel, canManage }: { channel: ChannelStatus; canManag
             <span className="text-sm font-medium">WhatsApp</span>
           </div>
           <div className="flex items-center gap-2">
-            {canManage && !isConnected && (
+            {canManage && !isPaired && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -416,7 +421,7 @@ function WhatsAppCard({ channel, canManage }: { channel: ChannelStatus; canManag
                 Pair
               </Button>
             )}
-            {canManage && isConnected && (
+            {canManage && isPaired && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon" className="size-7" aria-label="WhatsApp actions">

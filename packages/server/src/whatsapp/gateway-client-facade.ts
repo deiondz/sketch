@@ -27,6 +27,19 @@ export const WHATSAPP_GATEWAY_SEND_TIMEOUT_MS = 60_000;
 export const WHATSAPP_GATEWAY_QUERY_TIMEOUT_MS = 30_000;
 export const WHATSAPP_GATEWAY_HEALTH_TIMEOUT_MS = 5_000;
 
+/**
+ * The gateway answered with a non-2xx status.
+ *
+ * Distinct from a transport failure because it proves the child is alive — callers that only want
+ * to act when the gateway is truly gone can tell the two apart.
+ */
+export class WhatsAppGatewayResponseError extends Error {
+  constructor(readonly status: number) {
+    super(`WhatsApp gateway request failed: ${status}`);
+    this.name = "WhatsAppGatewayResponseError";
+  }
+}
+
 interface GatewayClientFacadeOptions {
   baseUrl: string;
   token: string;
@@ -116,7 +129,13 @@ export class GatewayClientFacade implements WhatsAppSocketFacade {
         await this.request("/authentication", { method: "DELETE" }, whatsAppOkResponseSchema);
         return;
       } catch (error) {
-        if (!this.options.logoutFallback) throw error;
+        /**
+         * The fallback exists for a gateway that is *gone*. A child that answered — even with a
+         * 500 — is still running and still holds the credentials in memory, so unpairing from the
+         * parent would be silently undone the next time it persists them, leaving an admin who
+         * clicked Disconnect still connected. Surface that instead of papering over it.
+         */
+        if (!this.options.logoutFallback || error instanceof WhatsAppGatewayResponseError) throw error;
         this.options.logger.warn({ error }, "WhatsApp gateway unreachable for logout — unpairing from the parent");
       }
       await this.options.logoutFallback();
@@ -259,7 +278,7 @@ export class GatewayClientFacade implements WhatsAppSocketFacade {
     }
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`WhatsApp gateway request failed: ${response.status}`);
+      throw new WhatsAppGatewayResponseError(response.status);
     }
     return response;
   }
