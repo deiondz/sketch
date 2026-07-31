@@ -2,16 +2,16 @@ import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DB } from "../../db/schema";
 import { createTestDb } from "../../test-utils";
-import { loadTwoWayGmailFileIds, restrictEvidenceSources } from "./evidence";
+import { loadToolShadowEntityIds, loadTwoWayGmailFileIds, restrictEvidenceSources } from "./evidence";
 import type { EntityActivity, EvidenceFile } from "./evidence";
 
 const CONNECTOR_ID = "cfg-evidence";
 const NOW = "2026-07-29T00:00:00.000Z";
 
-async function seedConnector(db: Kysely<DB>): Promise<void> {
+async function seedConnector(db: Kysely<DB>, id = CONNECTOR_ID): Promise<void> {
   await db
     .insertInto("connector_configs")
-    .values({ id: CONNECTOR_ID, connector_type: "gmail", auth_type: "oauth", credentials: "{}", created_by: "admin" })
+    .values({ id, connector_type: "gmail", auth_type: "oauth", credentials: "{}", created_by: "admin" })
     .execute();
 }
 
@@ -39,13 +39,13 @@ async function seedFile(db: Kysely<DB>, id: string): Promise<void> {
  */
 async function seedEnvelope(
   db: Kysely<DB>,
-  params: { fileId: string; threadId: string; fromEmail: string; fromName?: string },
+  params: { fileId: string; threadId: string; fromEmail: string; fromName?: string; connectorConfigId?: string },
 ): Promise<void> {
   await db
     .insertInto("email_message_envelopes")
     .values({
       indexed_file_id: params.fileId,
-      connector_config_id: CONNECTOR_ID,
+      connector_config_id: params.connectorConfigId ?? CONNECTOR_ID,
       provider_file_id: params.fileId,
       provider_message_id: params.fileId,
       thread_id: params.threadId,
@@ -184,6 +184,89 @@ describe("loadTwoWayGmailFileIds", () => {
     const twoWay = await loadTwoWayGmailFileIds(db, ["file-real-sender"]);
 
     expect(twoWay.has("file-real-sender")).toBe(true);
+  });
+
+  /**
+   * Provider thread ids are per-mailbox: two connected Gmail accounts can
+   * carry the same thread_id for unrelated threads, so outbound detection is
+   * keyed by (connector, thread), never thread id alone.
+   */
+  it("does not let an outbound message in one connector mark the same thread id in another connector as two-way", async () => {
+    await db
+      .insertInto("users")
+      .values({ id: "tenant-1", name: "Ann", email: "ann@example.com", type: "human", auth_role: "member" })
+      .execute();
+    await seedConnector(db, "cfg-second-account");
+    await seedFile(db, "file-account-a");
+    await seedFile(db, "file-account-b");
+    await seedEnvelope(db, { fileId: "file-account-a", threadId: "thread-shared", fromEmail: "ann@example.com" });
+    await seedEnvelope(db, {
+      fileId: "file-account-b",
+      threadId: "thread-shared",
+      fromEmail: "newsletter@spam.example.com",
+      connectorConfigId: "cfg-second-account",
+    });
+
+    const twoWay = await loadTwoWayGmailFileIds(db, ["file-account-a", "file-account-b"]);
+
+    expect(twoWay.has("file-account-a")).toBe(true);
+    expect(twoWay.has("file-account-b")).toBe(false);
+  });
+});
+
+describe("loadToolShadowEntityIds", () => {
+  let db: Kysely<DB>;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  async function seedEntity(params: {
+    id: string;
+    name: string;
+    sourceType: string;
+    status?: string;
+    deletedAt?: string | null;
+    mergedInto?: string | null;
+  }): Promise<void> {
+    await db
+      .insertInto("entities")
+      .values({
+        id: params.id,
+        name: params.name,
+        source_type: params.sourceType,
+        subtype: null,
+        aliases: null,
+        metadata: null,
+        source_ref_id: null,
+        status: params.status ?? "confirmed",
+        hotness: 0,
+        created_at: NOW,
+        updated_at: NOW,
+        deleted_at: params.deletedAt ?? null,
+        merged_into_entity_id: params.mergedInto ?? null,
+      })
+      .execute();
+  }
+
+  it("suppresses a product shadowed by a live tool, but not by an archived or merged tool", async () => {
+    await seedEntity({ id: "prod-slack", name: "Slack", sourceType: "product" });
+    await seedEntity({ id: "tool-slack", name: "Slack", sourceType: "tool" });
+    await seedEntity({ id: "prod-atlas", name: "Atlas", sourceType: "product" });
+    await seedEntity({ id: "tool-atlas", name: "Atlas", sourceType: "tool", status: "archived" });
+    await seedEntity({ id: "prod-orbit", name: "Orbit", sourceType: "product" });
+    await seedEntity({ id: "tool-orbit-target", name: "Orbit Tools", sourceType: "tool" });
+    await seedEntity({ id: "tool-orbit", name: "Orbit", sourceType: "tool", mergedInto: "tool-orbit-target" });
+
+    const shadowed = await loadToolShadowEntityIds(db);
+
+    expect(shadowed.has("prod-slack")).toBe(true);
+    expect(shadowed.has("prod-atlas")).toBe(false);
+    expect(shadowed.has("prod-orbit")).toBe(false);
   });
 });
 

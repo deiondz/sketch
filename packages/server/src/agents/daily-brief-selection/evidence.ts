@@ -358,35 +358,48 @@ export async function loadTwoWayGmailFileIds(db: Kysely<DB>, gmailFileIds: strin
   ];
   if (tenantEmails.length === 0) return out;
 
+  /**
+   * Threads are keyed by (connector_config_id, thread_id), never thread_id
+   * alone: provider thread ids are per-mailbox, so two connected Gmail
+   * accounts can carry the same thread_id, and an outbound message in one
+   * account must not mark an inbound-only thread in the other as two-way.
+   */
+  const threadKey = (connectorConfigId: string, threadId: string) => `${connectorConfigId}|${threadId}`;
   const fileThreads = new Map<string, string | null>();
+  const threadIds = new Set<string>();
   for (let i = 0; i < unique.length; i += CHUNK) {
     const chunk = unique.slice(i, i + CHUNK);
     const rows = await db
       .selectFrom("email_message_envelopes")
-      .select(["indexed_file_id", "thread_id"])
+      .select(["indexed_file_id", "connector_config_id", "thread_id"])
       .where("indexed_file_id", "in", chunk)
       .execute();
-    for (const row of rows) fileThreads.set(row.indexed_file_id, row.thread_id);
+    for (const row of rows) {
+      fileThreads.set(row.indexed_file_id, row.thread_id ? threadKey(row.connector_config_id, row.thread_id) : null);
+      if (row.thread_id) threadIds.add(row.thread_id);
+    }
   }
-  const threadIds = [...new Set([...fileThreads.values()].filter((id): id is string => Boolean(id)))];
-  if (threadIds.length === 0) return out;
+  const uniqueThreadIds = [...threadIds];
+  if (uniqueThreadIds.length === 0) return out;
 
   const outboundThreads = new Set<string>();
-  for (let i = 0; i < threadIds.length; i += CHUNK) {
-    const chunk = threadIds.slice(i, i + CHUNK);
+  for (let i = 0; i < uniqueThreadIds.length; i += CHUNK) {
+    const chunk = uniqueThreadIds.slice(i, i + CHUNK);
     const rows = await db
       .selectFrom("email_message_envelopes")
-      .select(["thread_id", "from_json"])
+      .select(["thread_id", "connector_config_id", "from_json"])
       .where("thread_id", "in", chunk)
       .execute();
     for (const row of rows) {
-      if (!row.thread_id || outboundThreads.has(row.thread_id)) continue;
+      if (!row.thread_id) continue;
+      const key = threadKey(row.connector_config_id, row.thread_id);
+      if (outboundThreads.has(key)) continue;
       const senderEmail = extractSenderEmail(row.from_json);
-      if (senderEmail && tenantEmails.includes(senderEmail)) outboundThreads.add(row.thread_id);
+      if (senderEmail && tenantEmails.includes(senderEmail)) outboundThreads.add(key);
     }
   }
-  for (const [fileId, threadId] of fileThreads) {
-    if (threadId && outboundThreads.has(threadId)) out.add(fileId);
+  for (const [fileId, key] of fileThreads) {
+    if (key && outboundThreads.has(key)) out.add(fileId);
   }
   return out;
 }
@@ -407,7 +420,8 @@ export async function loadToolShadowEntityIds(db: Kysely<DB>): Promise<Set<strin
         selectFrom("entities as tool")
           .select("tool.id")
           .where("tool.source_type", "=", "tool")
-          .where("tool.deleted_at", "is", null)
+          .where(whereLiveEntity("tool"))
+          .where("tool.status", "!=", "archived")
           .whereRef(sql`lower(tool.name)`, "=", sql`lower(e.name)`),
       ),
     )

@@ -388,20 +388,35 @@ function emailDomain(email: string): string | null {
 /**
  * Company entities resolved as "the tenant's own company", excluded from
  * customer_updates so the org's own domain traffic never shows up as a
- * customer. Corporate domain = a tenant human user's login-email domain minus
- * common freemail providers; the org name (Settings) is also matched as a
- * name prefix. No hardcoded tenant names or ids.
+ * customer. Corporate domain = a tenant human user's login-email OR connected
+ * provider-identity domain minus common freemail providers (a user can log in
+ * with a freemail address but connect their work account); the org name
+ * (Settings) is also matched as a name prefix. No hardcoded tenant names or
+ * ids.
  */
-async function resolveSelfCompanyEntityIds(db: Kysely<DB>, orgName: string | null): Promise<Set<string>> {
+export async function resolveSelfCompanyEntityIds(db: Kysely<DB>, orgName: string | null): Promise<Set<string>> {
   const users = await db
     .selectFrom("users")
-    .select("email")
+    .select(["id", "email"])
     .where("type", "=", "human")
     .where("email", "is not", null)
     .execute();
+  const providerRows =
+    users.length === 0
+      ? []
+      : await db
+          .selectFrom("user_provider_identities")
+          .select("provider_email")
+          .where(
+            "user_id",
+            "in",
+            users.map((row) => row.id),
+          )
+          .where("provider_email", "is not", null)
+          .execute();
   const domains = new Set<string>();
-  for (const row of users) {
-    const domain = row.email ? emailDomain(row.email) : null;
+  for (const email of [...users.map((row) => row.email), ...providerRows.map((row) => row.provider_email)]) {
+    const domain = email ? emailDomain(email) : null;
     if (domain && !FREEMAIL_DOMAINS.has(domain)) domains.add(domain);
   }
 

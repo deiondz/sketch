@@ -21,6 +21,7 @@ import {
   buildTodaysMeetings,
   dailyBriefDefinition,
   enrichItems,
+  resolveSelfCompanyEntityIds,
 } from "./daily-brief";
 
 const NOW = new Date("2026-06-25T08:00:00.000Z");
@@ -1052,6 +1053,75 @@ describe("enrichItems", () => {
     ]);
 
     expect(item.sourceUrl).toBeNull();
+  });
+});
+
+describe("resolveSelfCompanyEntityIds", () => {
+  let db: Kysely<DB>;
+
+  beforeEach(async () => {
+    db = await createTestDb();
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  /**
+   * A user can log in with a freemail address but connect their work account:
+   * the corporate domain must then come from the provider identity, or the
+   * tenant's own company slips into customer_updates for every reader.
+   */
+  it("resolves the corporate domain from a connected provider identity when the login email is freemail", async () => {
+    await db
+      .insertInto("users")
+      .values({ id: "u-freemail", name: "Free", email: "free@gmail.com", type: "human", auth_role: "member" })
+      .execute();
+    await db
+      .insertInto("user_provider_identities")
+      .values({
+        id: "upi-freemail",
+        user_id: "u-freemail",
+        provider: "google",
+        provider_user_id: "gid-1",
+        provider_email: "free@acme.com",
+        access_token: null,
+        refresh_token: null,
+        token_expires_at: null,
+      })
+      .execute();
+    await db
+      .insertInto("entities")
+      .values({
+        id: "company-acme",
+        name: "Acme",
+        source_type: "company",
+        subtype: null,
+        aliases: null,
+        metadata: null,
+        source_ref_id: null,
+        status: "confirmed",
+        hotness: 0,
+        created_at: "2026-06-24T08:00:00.000Z",
+        updated_at: "2026-06-24T08:00:00.000Z",
+      })
+      .execute();
+    await db
+      .insertInto("entity_domains")
+      .values({
+        id: "dom-acme",
+        entity_id: "company-acme",
+        domain: "acme.com",
+        kind: "corporate",
+        is_primary: 1,
+        confidence: 1,
+        source: "test",
+      })
+      .execute();
+
+    const selfCompanyIds = await resolveSelfCompanyEntityIds(db, null);
+
+    expect(selfCompanyIds.has("company-acme")).toBe(true);
   });
 });
 
