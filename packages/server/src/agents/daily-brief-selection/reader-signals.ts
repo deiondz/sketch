@@ -4,6 +4,7 @@ import { whereLiveEntity } from "../../db/repositories/entities";
 import type { DB } from "../../db/schema";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const QUERY_CHUNK = 500;
 
 /** Score multiplier applied when the reader has a corroborated relationship prior but no in-window touch. */
 export const PRIOR_MULTIPLIER = 1.5;
@@ -173,69 +174,75 @@ export async function loadCorroboratedPriorEntityIds(input: {
   const since = new Date(Date.parse(input.windowEnd) - PRIOR_CORROBORATION_DAYS * DAY_MS).toISOString();
   const emails = input.aliasEmails.map((email) => email.toLowerCase());
 
-  const rows = await input.db
-    .selectFrom("entity_mentions as m")
-    .innerJoin("indexed_files as f", "f.id", "m.indexed_file_id")
-    .select(["m.entity_id"])
-    .distinct()
-    .where("m.entity_id", "in", input.entityIds)
-    .where("f.is_archived", "=", 0)
-    .where(sql<boolean>`coalesce(f.source_updated_at, f.source_created_at) > ${since}`)
-    .where(sql<boolean>`coalesce(f.source_updated_at, f.source_created_at) <= ${input.windowEnd}`)
-    .where((eb) =>
-      eb.or([
-        eb.exists(
-          eb
-            .selectFrom("indexed_file_facts as ff")
-            .select("ff.id")
-            .whereRef("ff.indexed_file_id", "=", "f.id")
-            .where("ff.deleted_at", "is", null)
-            .where("ff.fact_type", "in", ["attendee", "correspondent"])
-            .where(sql`lower(ff.subject_email)`, "in", emails),
-        ),
-        eb.exists(
-          eb
-            .selectFrom("file_access as fa")
-            .select("fa.email")
-            .whereRef("fa.indexed_file_id", "=", "f.id")
-            .where(sql`lower(fa.email)`, "in", emails),
-        ),
-        eb.exists(
-          eb
-            .selectFrom("file_share_emails as fs")
-            .select("fs.email")
-            .whereRef("fs.indexed_file_id", "=", "f.id")
-            .where(sql`lower(fs.email)`, "in", emails),
-        ),
-        ...(personEntityIds.length > 0
-          ? [
-              eb.exists(
-                eb
-                  .selectFrom("entity_mentions as pm")
-                  .select("pm.id")
-                  .whereRef("pm.indexed_file_id", "=", "f.id")
-                  .where("pm.entity_id", "in", personEntityIds),
-              ),
-            ]
-          : []),
-      ]),
-    )
-    .execute();
-  for (const row of rows) out.add(row.entity_id);
+  for (let i = 0; i < input.entityIds.length; i += QUERY_CHUNK) {
+    const entityIdChunk = input.entityIds.slice(i, i + QUERY_CHUNK);
+    const rows = await input.db
+      .selectFrom("entity_mentions as m")
+      .innerJoin("indexed_files as f", "f.id", "m.indexed_file_id")
+      .select(["m.entity_id"])
+      .distinct()
+      .where("m.entity_id", "in", entityIdChunk)
+      .where("f.is_archived", "=", 0)
+      .where(sql<boolean>`coalesce(f.source_updated_at, f.source_created_at) > ${since}`)
+      .where(sql<boolean>`coalesce(f.source_updated_at, f.source_created_at) <= ${input.windowEnd}`)
+      .where((eb) =>
+        eb.or([
+          eb.exists(
+            eb
+              .selectFrom("indexed_file_facts as ff")
+              .select("ff.id")
+              .whereRef("ff.indexed_file_id", "=", "f.id")
+              .where("ff.deleted_at", "is", null)
+              .where("ff.fact_type", "in", ["attendee", "correspondent"])
+              .where(sql`lower(ff.subject_email)`, "in", emails),
+          ),
+          eb.exists(
+            eb
+              .selectFrom("file_access as fa")
+              .select("fa.email")
+              .whereRef("fa.indexed_file_id", "=", "f.id")
+              .where(sql`lower(fa.email)`, "in", emails),
+          ),
+          eb.exists(
+            eb
+              .selectFrom("file_share_emails as fs")
+              .select("fs.email")
+              .whereRef("fs.indexed_file_id", "=", "f.id")
+              .where(sql`lower(fs.email)`, "in", emails),
+          ),
+          ...(personEntityIds.length > 0
+            ? [
+                eb.exists(
+                  eb
+                    .selectFrom("entity_mentions as pm")
+                    .select("pm.id")
+                    .whereRef("pm.indexed_file_id", "=", "f.id")
+                    .where("pm.entity_id", "in", personEntityIds),
+                ),
+              ]
+            : []),
+        ]),
+      )
+      .execute();
+    for (const row of rows) out.add(row.entity_id);
+  }
 
   if (personEntityIds.length > 0) {
-    const taskRows = await input.db
-      .selectFrom("tasks")
-      .select("parent_entity_id")
-      .distinct()
-      .where("valid_to", "is", null)
-      .where("status", "in", ["open", "in_progress"])
-      .where("created_at", "<=", input.windowEnd)
-      .where("parent_entity_id", "in", input.entityIds)
-      .where("assignee_entity_id", "in", personEntityIds)
-      .execute();
-    for (const row of taskRows) {
-      if (row.parent_entity_id) out.add(row.parent_entity_id);
+    for (let i = 0; i < input.entityIds.length; i += QUERY_CHUNK) {
+      const entityIdChunk = input.entityIds.slice(i, i + QUERY_CHUNK);
+      const taskRows = await input.db
+        .selectFrom("tasks")
+        .select("parent_entity_id")
+        .distinct()
+        .where("valid_to", "is", null)
+        .where("status", "in", ["open", "in_progress"])
+        .where("created_at", "<=", input.windowEnd)
+        .where("parent_entity_id", "in", entityIdChunk)
+        .where("assignee_entity_id", "in", personEntityIds)
+        .execute();
+      for (const row of taskRows) {
+        if (row.parent_entity_id) out.add(row.parent_entity_id);
+      }
     }
   }
   return out;

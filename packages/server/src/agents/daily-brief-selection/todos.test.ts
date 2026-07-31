@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type TodoTaskRow, bucketTodoTasks, buildStaleDigestNotes } from "./todos";
+import { type TodoTaskRow, bucketTodoTasks, buildStaleDigestNotes, overdueDaysAt } from "./todos";
 
 const WINDOW_END = "2026-07-29T00:00:00.000Z";
 const WINDOW_END_MS = Date.parse(WINDOW_END);
@@ -176,6 +176,48 @@ describe("bucketTodoTasks: cap and dedupe", () => {
     expect(result.selected).toHaveLength(1);
     expect(result.selected[0].row.id).toBe("backlog-new");
     expect(result.selected[0].bucket).toBe("backlog");
+  });
+});
+
+describe("bucketTodoTasks: post-window signal clamp", () => {
+  /**
+   * A task edited after windowEnd (between the run instant and the query)
+   * must classify exactly like one edited at windowEnd - a same-anchor
+   * retry sees a later updatedAt and must not diverge.
+   */
+  it("clamps a post-window updatedAt to windowEnd instead of treating it as negative age", () => {
+    const late = bucketTodoTasks({
+      rows: [task({ id: "edited-late", updatedAt: new Date(WINDOW_END_MS + 60 * 60 * 1000).toISOString() })],
+      cap: 5,
+      windowEnd: WINDOW_END,
+    });
+    const atEnd = bucketTodoTasks({
+      rows: [task({ id: "edited-late", updatedAt: WINDOW_END })],
+      cap: 5,
+      windowEnd: WINDOW_END,
+    });
+
+    expect(late.selected.map((entry) => entry.bucket)).toEqual(atEnd.selected.map((entry) => entry.bucket));
+    expect(late.selected[0]?.bucket).toBe("backlog");
+  });
+});
+
+describe("overdueDaysAt: date-only deadlines", () => {
+  it("keeps a date-only deadline actionable through its due day", () => {
+    expect(overdueDaysAt("2026-07-29", Date.parse("2026-07-29T08:00:00.000Z"))).toBeNull();
+  });
+
+  it("marks a date-only deadline overdue the morning after its due day", () => {
+    expect(overdueDaysAt("2026-07-28", Date.parse("2026-07-29T08:00:00.000Z"))).toBe(0);
+  });
+
+  it("compares a timestamped deadline as-is", () => {
+    expect(overdueDaysAt("2026-07-29T06:00:00.000Z", Date.parse("2026-07-29T08:00:00.000Z"))).toBe(0);
+  });
+
+  it("returns null for a missing or unparseable due date", () => {
+    expect(overdueDaysAt(null, WINDOW_END_MS)).toBeNull();
+    expect(overdueDaysAt("not-a-date", WINDOW_END_MS)).toBeNull();
   });
 });
 

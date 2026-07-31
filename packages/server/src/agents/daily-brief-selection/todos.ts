@@ -72,6 +72,20 @@ export interface BucketingResult {
   staleCounts: { overdue: number; highPriority: number; backlog: number };
 }
 
+/**
+ * Days overdue at windowEnd, or null when not yet due. A date-only deadline
+ * ("2026-07-31", Linear-style) stays actionable through its whole due day:
+ * `Date.parse` puts it at midnight UTC, which would otherwise mark it "0d
+ * overdue" the same morning it is due. Timestamped deadlines compare as-is.
+ */
+export function overdueDaysAt(dueAt: string | null, windowEndMs: number): number | null {
+  if (!dueAt) return null;
+  const dateOnly = !dueAt.includes("T");
+  const dueMs = dateOnly ? Date.parse(dueAt) + DAY_MS : Date.parse(dueAt);
+  if (Number.isNaN(dueMs) || dueMs > windowEndMs) return null;
+  return Math.floor((windowEndMs - dueMs) / DAY_MS);
+}
+
 type StaleClass = "overdue" | "highPriority" | "backlog";
 type Classification = { bucket: TodoBucket } | { staleClass: StaleClass };
 
@@ -94,14 +108,17 @@ export function bucketTodoTasks(input: { rows: TodoTaskRow[]; cap: number; windo
       .replace(/\s+/g, " ")
       .trim();
 
-  const signalAtMs = (row: TodoTaskRow) => Date.parse(row.latestEvidenceAt ?? row.updatedAt);
+  /**
+   * Clamped to windowEnd: a task edited after the run instant but before
+   * this code runs would otherwise carry a negative signal age, admitting it
+   * as fresh and winning dedupe ties - a same-anchor retry must classify
+   * identically.
+   */
+  const signalAtMs = (row: TodoTaskRow) => Math.min(Date.parse(row.latestEvidenceAt ?? row.updatedAt), windowEndMs);
   const signalAgeDays = (row: TodoTaskRow) => Math.floor((windowEndMs - signalAtMs(row)) / DAY_MS);
 
   const classify = (row: TodoTaskRow): Classification => {
-    const overdueDays =
-      row.dueAt && Date.parse(row.dueAt) <= windowEndMs
-        ? Math.floor((windowEndMs - Date.parse(row.dueAt)) / DAY_MS)
-        : null;
+    const overdueDays = overdueDaysAt(row.dueAt, windowEndMs);
     const highPri = ["high", "urgent"].includes((row.priority ?? "").toLowerCase());
     if (row.moved) return { bucket: "moved" };
     if (overdueDays !== null && overdueDays <= CLAIM_FRESHNESS_DAYS) return { bucket: "overdue_recent" };
@@ -409,9 +426,8 @@ export async function composeTodos(input: {
   const overdueDaysById = new Map<string, number>();
   const windowEndMs = Date.parse(input.windowEnd);
   for (const { row } of selected) {
-    if (row.dueAt && Date.parse(row.dueAt) <= windowEndMs) {
-      overdueDaysById.set(row.id, Math.floor((windowEndMs - Date.parse(row.dueAt)) / DAY_MS));
-    }
+    const overdueDays = overdueDaysAt(row.dueAt, windowEndMs);
+    if (overdueDays !== null) overdueDaysById.set(row.id, overdueDays);
   }
 
   const items: BriefItem[] = selected.map(({ row, bucket }, index) => {
