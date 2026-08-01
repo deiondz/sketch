@@ -1,9 +1,9 @@
 /**
  * Shared shapes for the deterministic Daily Brief selection engine (SKE-287).
  *
- * Ported from the validated PoC harness (poc/src/types.ts), trimmed to what
- * the production selector needs: the diagnostic-only fields the harness used
- * to compare rev3 vs rev4 vs rev5 selections are dropped.
+ * Ported from the validated PoC harness, trimmed to what the production
+ * selector needs: the diagnostic-only fields the harness used to compare
+ * selection revisions are dropped.
  */
 
 export type SectionKey = "customer_updates" | "active_projects" | "todos";
@@ -42,27 +42,8 @@ export interface BriefItem {
   diagnostics: Record<string, unknown>;
 }
 
-export interface SectionResult {
-  key: SectionKey;
-  /** "ok" | "partial" — mirrors the agent output's per-section sectionStatus. */
-  status: "ok" | "partial";
-  items: BriefItem[];
-  notes: string[];
-}
-
 /** One entity carried from the previous brief into this section's selection. */
 export interface CarriedEntity {
   carryAgeDays: number;
   label: string;
-}
-
-/** Per-section carry state, supplied by the caller (built from the previous output). */
-export type CarriedEntities = Record<SectionKey, Map<string, CarriedEntity>>;
-
-export function emptyCarriedEntities(): CarriedEntities {
-  return {
-    customer_updates: new Map(),
-    active_projects: new Map(),
-    todos: new Map(),
-  };
 }

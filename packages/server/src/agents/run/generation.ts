@@ -201,7 +201,7 @@ export class AgentRunGenerationLayer extends AgentRunOutputLayer {
         currentUserEmail: user.email,
         currentMessage: [
           `Generate today's ${def.title} using the runtime context below.`,
-          "Use tools to inspect the knowledge graph and then call WriteAgentOutput.",
+          "Follow your agent instructions, then call WriteAgentOutput with the completed output.",
           "",
           "Runtime context:",
           JSON.stringify(runtimeContext, null, 2),

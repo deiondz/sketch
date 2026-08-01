@@ -1,10 +1,10 @@
 /**
  * Deterministic Daily Brief selection engine (SKE-287).
  *
- * Not wired into the daily_brief agent definition or generation layer yet —
- * this module only exposes the selection primitives. See the commit that
- * wires it in for how window, evidence, affinity, reader signals, and
- * selection compose into the three sections.
+ * Consumed by the daily_brief agent definition: buildDailyBriefSkeleton in
+ * agents/definitions/daily-brief.ts composes window, evidence, affinity,
+ * reader signals, and selection into the customer_updates / active_projects /
+ * todos skeleton the model formats.
  */
 export type { AffinitySignal, EntityAffinity, ReaderAffinity } from "./affinity";
 export { entityAffinity, loadReaderAffinity } from "./affinity";
@@ -51,16 +51,7 @@ export { loadCorroboratedPriorEntityIds, loadReaderSignals, PRIOR_MULTIPLIER } f
 export type { BucketedTodo, BucketingResult, ComposedTodos, TodoBucket, TodoTaskRow } from "./todos";
 export { bucketTodoTasks, buildStaleDigestNotes, composeTodos } from "./todos";
 
-export type {
-  BriefItem,
-  CarriedEntities,
-  CarriedEntity,
-  EvidenceRef,
-  SectionKey,
-  SectionResult,
-  TodoLane,
-} from "./types";
-export { emptyCarriedEntities } from "./types";
+export type { BriefItem, CarriedEntity, EvidenceRef, SectionKey, TodoLane } from "./types";
 
 export type { BriefWindow, BriefWindowSource, PreviousBriefAnchor } from "./window";
 export { computeBriefWindow, resolveBriefWindow } from "./window";
