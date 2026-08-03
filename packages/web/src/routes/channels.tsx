@@ -347,10 +347,10 @@ function WhatsAppChannelStatus({ channel }: { channel: ChannelStatus }) {
   if (state === "paused") {
     return (
       <>
-        <p className="text-sm text-muted-foreground">Paused{number}</p>
+        <p className="text-sm text-muted-foreground">Paused</p>
         <p className="mt-1 text-xs text-muted-foreground">
-          WhatsApp is refusing connections for this number, so Sketch has slowed its retries to avoid making it worse.
-          It will resume on its own, and your login has not been removed.
+          We couldn't connect to WhatsApp{channel.phoneNumber ? ` for ${channel.phoneNumber}` : ""}. We'll try again
+          automatically. Your connection details are still saved.
         </p>
       </>
     );
