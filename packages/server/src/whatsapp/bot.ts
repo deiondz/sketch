@@ -1004,6 +1004,7 @@ export class WhatsAppBot {
     }
     this.stopping = false;
     const socketGeneration = this.activeSocketGeneration + 1;
+    this.logger.info({ socketGeneration, waVersion: version ? version.join(".") : null }, "Opening WhatsApp socket");
 
     const socket = makeWASocket({
       version: version as WAVersion,
@@ -1071,6 +1072,24 @@ export class WhatsAppBot {
     });
   }
 
+  /**
+   * Clearing the persisted pause is bookkeeping, not a precondition for being connected.
+   *
+   * The clear runs a write against a SQLite file that a reconnect storm has usually left busy, and
+   * `SQLITE_BUSY` can outlast its retry budget. Letting that throw would skip the liveness
+   * callback and the group sync that follow it, leaving the tenant connected but still reported as
+   * down — the same dishonest state this class exists to remove, only inverted. A stale row is the
+   * cheaper failure: it self-heals on the next successful clear.
+   */
+  private async clearReconnectGuardSafely(reason: string): Promise<void> {
+    if (!this.reconnectGuard) return;
+    try {
+      await this.reconnectGuard.clear();
+    } catch (err) {
+      this.logger.warn({ err, reason }, "Could not clear the WhatsApp reconnect pause — continuing anyway");
+    }
+  }
+
   private async handleConnectionUpdate(
     update: Partial<ConnectionState>,
     socket: WASocket,
@@ -1087,8 +1106,9 @@ export class WhatsAppBot {
       /** A working connection is the proof that whatever caused the pause is over. */
       this.consecutiveFailures = 0;
       this.failureCountLoaded = true;
-      await this.reconnectGuard?.clear();
+      /** Report liveness before bookkeeping — an unreported "open" is what keeps an alert lying. */
       await this.onConnectionOpen?.(socketGeneration);
+      await this.clearReconnectGuardSafely("connected");
       void this.syncAllGroups();
     }
 
@@ -1111,7 +1131,7 @@ export class WhatsAppBot {
           this.sock = null;
         }
         /** A cleared session must not inherit the previous one's pause when it is re-paired. */
-        await this.reconnectGuard?.clear();
+        await this.clearReconnectGuardSafely("logged-out");
         this.consecutiveFailures = 0;
         await this.onLoggedOut?.(socketGeneration);
         return;

@@ -77,13 +77,17 @@ describe("WhatsAppBot reconnect quarantine", () => {
 
   const bots: WhatsAppBot[] = [];
 
-  function createBot(guard: WhatsAppReconnectGuard) {
+  function createBot(
+    guard: WhatsAppReconnectGuard,
+    overrides: { onConnectionOpen?: (generation: number) => Promise<void> } = {},
+  ) {
     const bot = new WhatsAppBot({
       db,
       logger: createTestLogger(),
       watchdogEnabled: false,
       reconnectGuard: guard,
       quarantinePauseMs: PAUSE_MS,
+      ...overrides,
       /** The probes force a version refresh, which is a real HTTP call — stubbed so nothing here is timing-dependent. */
       fetchWaVersion: async () => undefined,
       authStateFactory: async () =>
@@ -398,5 +402,25 @@ describe("WhatsAppBot reconnect quarantine", () => {
     });
 
     expect(onError).toHaveBeenCalledWith(expect.stringContaining("temporarily unavailable"));
+  });
+
+  /**
+   * Observed live: a reconnect storm leaves SQLite busy past the clear's retry budget, so the
+   * bookkeeping write throws on the open path. Reporting liveness must not be collateral damage —
+   * skipping it leaves the tenant connected while the alert and the UI still say they are down.
+   */
+  it("still reports liveness when clearing the persisted pause fails", async () => {
+    const guard = createGuard();
+    guard.clear = async () => {
+      throw new Error("database is locked");
+    };
+    const onConnectionOpen = vi.fn().mockResolvedValue(undefined);
+    const bot = createBot(guard, { onConnectionOpen });
+    const connection = createConnectionSocket();
+    attach(bot, connection, 1);
+
+    await expect(connection.emit({ connection: "open" })).resolves.toBeUndefined();
+
+    expect(onConnectionOpen).toHaveBeenCalledWith(1);
   });
 });
