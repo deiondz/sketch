@@ -13,6 +13,7 @@ interface GenerateTextInput {
   instructions: string;
   prompt: string;
   output: ReturnType<typeof Output.object>;
+  providerOptions: NonNullable<Parameters<typeof generateText>[0]["providerOptions"]>;
   maxRetries: 0;
   timeout: { totalMs: number };
   maxOutputTokens: number;
@@ -26,6 +27,12 @@ interface GenerateTextResultLike {
 }
 
 type GenerateTextLike = (input: GenerateTextInput) => Promise<GenerateTextResultLike>;
+
+const OPENROUTER_AUTHORING_PROVIDER_OPTIONS = {
+  openrouter: {
+    provider: { require_parameters: true },
+  },
+} as const;
 
 interface NoObjectGeneratedLike {
   response?: { modelId?: string };
@@ -87,6 +94,7 @@ The decoded semantic output must conform exactly to this schema:
 ${JSON.stringify(z.toJSONSchema(automationAuthoringOutputSchema))}`,
           prompt: params.prompt,
           output: Output.object({ schema: params.outputSchema }),
+          providerOptions: OPENROUTER_AUTHORING_PROVIDER_OPTIONS,
           maxRetries: params.maxRetries,
           timeout: { totalMs: params.timeoutMs },
           maxOutputTokens: params.maxOutputTokens,

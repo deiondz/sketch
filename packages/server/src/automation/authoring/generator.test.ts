@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_AGENT_RUNTIME_COST_TABLE } from "../../agent/runtime/pricing";
+import { createAgentRuntimeProvider } from "../../agent/runtime/provider";
 import { validAuthoringDefinition } from "./fixtures";
 import { createAiSdkAutomationAuthoringGenerator } from "./generator";
 import { automationAuthoringTransportSchema } from "./schema";
@@ -59,10 +61,90 @@ describe("AI SDK automation authoring generator", () => {
         maxRetries: 0,
         timeout: { totalMs: 30_000 },
         maxOutputTokens: 4096,
+        providerOptions: {
+          openrouter: {
+            provider: { require_parameters: true },
+          },
+        },
         include: { requestBody: false, requestMessages: false, responseBody: false },
         output: expect.anything(),
       }),
     );
+  });
+
+  it("pins OpenAI models to OpenRouter providers that support structured output", async () => {
+    const generateText = vi.fn().mockResolvedValue({
+      output: {
+        kind: "definition",
+        definitionJson: JSON.stringify(validAuthoringDefinition),
+        question: "",
+      },
+      response: { modelId: "openai/gpt-5.6-luna" },
+      usage: {},
+    });
+    const generator = createAiSdkAutomationAuthoringGenerator({ generateText });
+
+    await expect(
+      generator.generate({
+        ...request(),
+        provider: { ...provider, modelId: "openai/gpt-5.6-luna" },
+      }),
+    ).resolves.toMatchObject({ output: { kind: "definition" } });
+
+    expect(generateText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        providerOptions: {
+          openrouter: {
+            provider: { require_parameters: true },
+          },
+        },
+      }),
+    );
+  });
+
+  it("sends the OpenRouter structured-output routing requirement on the actual request", async () => {
+    let requestBody: Record<string, unknown> | undefined;
+    const fetch = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({
+        id: "chatcmpl-test",
+        model: "openai/gpt-5.6-luna",
+        choices: [
+          {
+            finish_reason: "stop",
+            message: {
+              content: JSON.stringify({
+                kind: "definition",
+                definitionJson: JSON.stringify(validAuthoringDefinition),
+                question: "",
+              }),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      });
+    });
+    const runtime = createAgentRuntimeProvider(
+      {
+        provider: "openrouter",
+        modelId: "openai/gpt-5.6-luna",
+        apiKey: "sk-or-test",
+        baseUrl: "https://openrouter.ai/api/v1",
+        costTable: DEFAULT_AGENT_RUNTIME_COST_TABLE,
+      },
+      { fetch },
+    );
+    const generator = createAiSdkAutomationAuthoringGenerator();
+
+    await expect(
+      generator.generate({
+        ...request(),
+        provider: { provider: "openrouter", modelId: "openai/gpt-5.6-luna", model: runtime.model },
+      }),
+    ).resolves.toMatchObject({ output: { kind: "definition" } });
+
+    expect(requestBody?.provider).toEqual({ require_parameters: true });
+    expect(requestBody?.response_format).toMatchObject({ type: "json_schema" });
   });
 
   it("decodes a definition wrapped in a JSON code fence", async () => {

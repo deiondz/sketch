@@ -285,6 +285,7 @@ export function createAutomationAuthoringService(deps: {
       let generation: StructuredAutomationAuthoringGeneration | undefined;
       let validationOutcome: AutomationAuthoringValidationOutcome = "provider_error";
       let validationIssueCodes: string[] = [];
+      let resetGenerationDeadline = false;
       try {
         generation = await deps.generator.generate({
           operation: params.operation,
@@ -337,28 +338,28 @@ export function createAutomationAuthoringService(deps: {
         if (isTimeoutFailure(error)) {
           validationOutcome = "timeout";
           if (attempt < MAX_GENERATION_ATTEMPTS) {
-            generationDeadlineStartedAt = now();
-            continue;
+            resetGenerationDeadline = true;
+          } else {
+            throw new AutomationAuthoringTimeoutError();
           }
-          throw new AutomationAuthoringTimeoutError();
-        }
-        if (!isValidationFailure(error)) {
+        } else if (!isValidationFailure(error)) {
           validationOutcome = "provider_error";
           if (attempt < MAX_GENERATION_ATTEMPTS && isRetryableProviderFailure(error)) continue;
           throw error;
-        }
-        validationOutcome = "invalid";
-        validationIssueCodes =
-          error instanceof AutomationValidationError
-            ? error.issues.map((issue) => issue.code)
-            : error instanceof z.ZodError
-              ? ["STRUCTURED_OUTPUT_SCHEMA"]
-              : ["STRUCTURED_OUTPUT_PARSE"];
-        finalValidationError = error;
-        repair = validationSummary(error);
-        priorDraft = generation?.output;
-        if (attempt === MAX_GENERATION_ATTEMPTS) {
-          throw new AutomationAuthoringValidationError(error);
+        } else {
+          validationOutcome = "invalid";
+          validationIssueCodes =
+            error instanceof AutomationValidationError
+              ? error.issues.map((issue) => issue.code)
+              : error instanceof z.ZodError
+                ? ["STRUCTURED_OUTPUT_SCHEMA"]
+                : ["STRUCTURED_OUTPUT_PARSE"];
+          finalValidationError = error;
+          repair = validationSummary(error);
+          priorDraft = generation?.output;
+          if (attempt === MAX_GENERATION_ATTEMPTS) {
+            throw new AutomationAuthoringValidationError(error);
+          }
         }
       } finally {
         await deps.telemetry.recordAttempt({
@@ -374,6 +375,9 @@ export function createAutomationAuthoringService(deps: {
           validationOutcome,
           validationIssueCodes,
         });
+      }
+      if (resetGenerationDeadline) {
+        generationDeadlineStartedAt = now();
       }
     }
 

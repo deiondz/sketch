@@ -377,6 +377,11 @@ describe("automation authoring service", () => {
     let clock = 0;
     const timeout = new Error("request aborted");
     timeout.name = "AbortError";
+    const telemetry = {
+      recordAttempt: vi.fn().mockImplementation(async () => {
+        clock += 12_000;
+      }),
+    };
     const generate = vi
       .fn<StructuredAutomationAuthoringGenerator["generate"]>()
       .mockImplementationOnce(async () => {
@@ -391,7 +396,7 @@ describe("automation authoring service", () => {
         model: {} as never,
       }),
       generator: { generate },
-      telemetry: { recordAttempt: vi.fn().mockResolvedValue(undefined) },
+      telemetry,
       configuredModelId: "anthropic/claude-sonnet-4.6",
       now: () => clock,
     });
