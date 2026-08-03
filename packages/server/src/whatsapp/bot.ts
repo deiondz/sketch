@@ -1106,8 +1106,16 @@ export class WhatsAppBot {
       /** A working connection is the proof that whatever caused the pause is over. */
       this.consecutiveFailures = 0;
       this.failureCountLoaded = true;
-      /** Report liveness before bookkeeping — an unreported "open" is what keeps an alert lying. */
-      await this.onConnectionOpen?.(socketGeneration);
+      /**
+       * Every step here is independent, and each one writes to the same database a reconnect storm
+       * has left busy. None of them may abort the others: this branch is the only place the socket
+       * is reported live, so a partial run is how a connected tenant keeps reading as down.
+       */
+      try {
+        await this.onConnectionOpen?.(socketGeneration);
+      } catch (err) {
+        this.logger.warn({ err, socketGeneration }, "Could not report the WhatsApp socket as live — continuing anyway");
+      }
       await this.clearReconnectGuardSafely("connected");
       void this.syncAllGroups();
     }

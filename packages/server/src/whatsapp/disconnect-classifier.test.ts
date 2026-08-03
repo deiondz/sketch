@@ -51,6 +51,17 @@ describe("shouldQuarantine", () => {
     expect(shouldQuarantine("transient", 1)).toBe(false);
   });
 
+  /**
+   * Pinned to literals on purpose. Every other assertion here is written in terms of the constants,
+   * so a drift in either number would sail through green — and these two numbers are the whole
+   * difference between a bounded outage and the multi-hour retry storm this branch exists to end.
+   * Changing them should mean editing this line, deliberately, in review.
+   */
+  it("holds the thresholds the plan specified", () => {
+    expect(SUSPECT_FAILURE_THRESHOLD).toBe(3);
+    expect(TRANSIENT_FAILURE_THRESHOLD).toBe(8);
+  });
+
   it("quarantines suspect closes sooner than transient ones", () => {
     expect(shouldQuarantine("suspect", SUSPECT_FAILURE_THRESHOLD)).toBe(true);
     expect(shouldQuarantine("transient", SUSPECT_FAILURE_THRESHOLD)).toBe(false);

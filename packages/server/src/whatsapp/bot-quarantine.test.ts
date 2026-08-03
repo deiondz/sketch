@@ -5,6 +5,7 @@ import type { WhatsAppReconnectQuarantine } from "../db/repositories/whatsapp-se
 import type { DB } from "../db/schema";
 import { createTestDb, createTestLogger } from "../test-utils";
 import { WhatsAppBot, type WhatsAppReconnectGuard } from "./bot";
+import { TRANSIENT_FAILURE_THRESHOLD } from "./disconnect-classifier";
 
 const PAUSE_MS = 60_000;
 
@@ -143,6 +144,28 @@ describe("WhatsAppBot reconnect quarantine", () => {
     expect(guard.state.lastError).toBe("status-405");
     const creds = await db.selectFrom("whatsapp_creds").selectAll().execute();
     expect(creds).toHaveLength(1);
+    expect(await bot.isPaired()).toBe(true);
+  });
+
+  /**
+   * The suspect threshold is the one every other test here drives, so the ordinary path had no
+   * coverage below the pure classifier function: nothing proved the bot itself counts transient
+   * closes to eight and only then stops. A silent drift in that number is the difference between
+   * a bounded outage and the retry storm this branch exists to end.
+   */
+  it("rides out transient closes to the ordinary threshold before quarantining", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+
+    await driveCloses(bot, undefined, TRANSIENT_FAILURE_THRESHOLD - 1);
+
+    expect(guard.state.consecutiveFailures).toBe(TRANSIENT_FAILURE_THRESHOLD - 1);
+    expect(guard.state.pausedUntil).toBeNull();
+
+    await driveCloses(bot, undefined, 1);
+
+    expect(guard.state.consecutiveFailures).toBe(TRANSIENT_FAILURE_THRESHOLD);
+    expect(guard.state.pausedUntil).not.toBeNull();
     expect(await bot.isPaired()).toBe(true);
   });
 
@@ -422,5 +445,24 @@ describe("WhatsAppBot reconnect quarantine", () => {
     await expect(connection.emit({ connection: "open" })).resolves.toBeUndefined();
 
     expect(onConnectionOpen).toHaveBeenCalledWith(1);
+  });
+
+  /** The mirror of the case above: the two writes race the same busy file, so either can be first to fail. */
+  it("still clears the persisted pause when reporting liveness fails", async () => {
+    const guard = createGuard();
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+    guard.state.consecutiveFailures = 4;
+    const bot = createBot(guard, {
+      onConnectionOpen: async () => {
+        throw new Error("database is locked");
+      },
+    });
+    const connection = createConnectionSocket();
+    attach(bot, connection, 1);
+
+    await expect(connection.emit({ connection: "open" })).resolves.toBeUndefined();
+
+    expect(guard.state.pausedUntil).toBeNull();
+    expect(guard.state.consecutiveFailures).toBe(0);
   });
 });
