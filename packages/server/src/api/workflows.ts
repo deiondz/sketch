@@ -495,12 +495,17 @@ export function createWorkflowIngressDispatcher(deps: WorkflowRouteDeps) {
   async function dispatchPending() {
     const pending = await ingressDeduplication.listPendingCanvasDeliveries();
     for (const delivery of pending) {
-      await dispatch({
+      const dispatched = await dispatch({
         workflowId: delivery.workflow_id,
         dedupKey: delivery.dedup_key,
         requestJson: delivery.request_json,
         fallbackRequestedAt: delivery.created_at,
       });
+      if (dispatched.result) {
+        void dispatched.result.catch((err) => {
+          deps.logger.error({ err, workflowId: delivery.workflow_id }, "Recovered Canvas workflow run failed");
+        });
+      }
     }
   }
 

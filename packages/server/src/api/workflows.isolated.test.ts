@@ -579,6 +579,57 @@ describe("workflow invoke API", () => {
     expect(JSON.parse(run.trigger_data ?? "{}")).toMatchObject({ requestedAt });
   });
 
+  it("observes rejected recovered Canvas workflow runs", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "C999" });
+    const queued: Array<() => Promise<void>> = [];
+    const error = new Error("recovered workflow failed");
+    const logger = createTestLogger();
+    const loggerError = vi.spyOn(logger, "error");
+    const slack = { postMessage: vi.fn() } as unknown as SlackBot;
+    let readinessChecks = 0;
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger,
+      users: createUserRepository(db),
+      getSlack: () => {
+        if (readinessChecks++ === 0) return slack;
+        throw error;
+      },
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work: () => Promise<void>) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      },
+    });
+    const requestJson = JSON.stringify({
+      source: "canvas",
+      deliveryMode: "target",
+      responseMode: "json",
+      requesterUserId: requester.id,
+    });
+    await createWorkflowIngressDeduplicationRepository(db).createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "recovery-rejection",
+      requestJson,
+    });
+
+    await dispatcher.dispatchPending();
+    expect(queued).toHaveLength(1);
+    await queued[0]();
+
+    await vi.waitFor(() =>
+      expect(loggerError).toHaveBeenCalledWith(
+        { err: error, workflowId: task.id },
+        "Recovered Canvas workflow run failed",
+      ),
+    );
+  });
+
   it("returns an explicit pending response when a queued Canvas JSON delivery loses its provider", async () => {
     const { requester } = await seedTenant(db);
     const task = await createWorkflow(db, { createdBy: requester.id, deliveryTarget: "C999" });
