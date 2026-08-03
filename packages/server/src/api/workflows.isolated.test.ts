@@ -367,6 +367,11 @@ describe("workflow invoke API", () => {
     expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
       { status: "pending" },
     ]);
+    const stored = await db
+      .selectFrom("workflow_ingress_dedup_keys")
+      .select(["request_json"])
+      .executeTakeFirstOrThrow();
+    expect(JSON.parse(stored.request_json).requestedAt).toEqual(expect.any(String));
   });
 
   it("runs a target-requested Canvas delivery with silent workflow output without a provider", async () => {
@@ -485,6 +490,93 @@ describe("workflow invoke API", () => {
     expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
       { status: "pending" },
     ]);
+  });
+
+  it("does not start a queued Canvas delivery after its workflow is paused", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id });
+    const queued: Array<() => Promise<void>> = [];
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work: () => Promise<void>) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      },
+    });
+    const requestJson = JSON.stringify({
+      source: "canvas",
+      deliveryMode: "silent",
+      responseMode: "json",
+      requesterUserId: requester.id,
+    });
+    await createWorkflowIngressDeduplicationRepository(db).createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "paused-before-start",
+      requestJson,
+    });
+
+    const dispatched = await dispatcher.dispatch({
+      workflowId: task.id,
+      dedupKey: "paused-before-start",
+      requestJson,
+    });
+    await createScheduledTaskRepository(db).updateStatus(task.id, "paused");
+    expect(queued).toHaveLength(1);
+    await queued[0]();
+
+    expect(dispatched.accepted).toBe(true);
+    await expect(dispatched.result).resolves.toBeUndefined();
+    expect(sdk.query).not.toHaveBeenCalled();
+    expect(await db.selectFrom("workflow_ingress_dedup_keys").select(["status"]).execute()).toEqual([
+      { status: "pending" },
+    ]);
+  });
+
+  it("uses the persisted Canvas ingress timestamp when a delivery starts during recovery", async () => {
+    const { requester } = await seedTenant(db);
+    const task = await createWorkflow(db, { createdBy: requester.id });
+    const queued: Array<() => Promise<void>> = [];
+    const dispatcher = createWorkflowIngressDispatcher({
+      db,
+      config: createTestConfig({ DATA_DIR: dataDir }),
+      logger: createTestLogger(),
+      users: createUserRepository(db),
+      queueManager: {
+        getQueue: () => ({
+          enqueue: (work: () => Promise<void>) => {
+            queued.push(work);
+            return true;
+          },
+        }),
+      },
+    });
+    const requestedAt = "2026-07-30T12:00:00.000Z";
+    const requestJson = JSON.stringify({
+      source: "canvas",
+      deliveryMode: "silent",
+      responseMode: "json",
+      requesterUserId: requester.id,
+      requestedAt,
+    });
+    await createWorkflowIngressDeduplicationRepository(db).createCanvasDelivery({
+      workflowId: task.id,
+      dedupKey: "recovery-timestamp",
+      requestJson,
+    });
+
+    await dispatcher.dispatchPending();
+    expect(queued).toHaveLength(1);
+    await queued[0]();
+
+    const run = await db.selectFrom("automation_runs").select(["trigger_data"]).executeTakeFirstOrThrow();
+    expect(JSON.parse(run.trigger_data ?? "{}")).toMatchObject({ requestedAt });
   });
 
   it("returns an explicit pending response when a queued Canvas JSON delivery loses its provider", async () => {

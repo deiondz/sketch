@@ -59,6 +59,11 @@ const workflowRunSchema = z
     }
   });
 
+const storedCanvasDeliverySchema = workflowRunSchema.safeExtend({
+  requesterUserId: z.string().min(1),
+  requestedAt: z.string().min(1).optional(),
+});
+
 export interface WorkflowRouteDeps {
   db: Kysely<DB>;
   config: Config;
@@ -399,18 +404,18 @@ function buildCanvasMetadata(parsed: WorkflowRunRequest) {
   return Object.keys(compact).length > 0 ? compact : undefined;
 }
 
-function buildTriggerData(parsed: WorkflowRunRequest, requesterUserId: string) {
+function buildTriggerData(parsed: WorkflowRunRequest, requesterUserId: string, requestedAt = new Date().toISOString()) {
   const canvas = buildCanvasMetadata(parsed);
   return {
     source: parsed.source,
     requesterUserId,
-    requestedAt: new Date().toISOString(),
+    requestedAt,
     ...(canvas ? { canvas } : {}),
     data: parsed.triggerData ?? null,
   };
 }
 
-type StoredCanvasDelivery = WorkflowRunRequest & { requesterUserId: string };
+type StoredCanvasDelivery = z.infer<typeof storedCanvasDeliverySchema>;
 
 async function isWorkflowDeliveryReady(task: ScheduledTaskRow, deps: WorkflowRouteDeps): Promise<boolean> {
   const delivery = resolveWorkflowDelivery(task);
@@ -433,32 +438,40 @@ export function createWorkflowIngressDispatcher(deps: WorkflowRouteDeps) {
     workflowId: string;
     dedupKey: string;
     requestJson: string;
+    fallbackRequestedAt?: string;
     onEvent?: Parameters<typeof executeAutomation>[0]["onEvent"];
   }) {
     let stored: StoredCanvasDelivery;
     try {
-      stored = workflowRunSchema.parse(JSON.parse(input.requestJson)) as StoredCanvasDelivery;
+      stored = storedCanvasDeliverySchema.parse(JSON.parse(input.requestJson));
     } catch (err) {
       deps.logger.error({ err, workflowId: input.workflowId }, "Invalid durable Canvas workflow delivery");
       return { accepted: true };
     }
     const task = await tasks.getById(input.workflowId);
     if (!task || task.status !== "active") return { accepted: true };
-    const delivery = resolveWorkflowDelivery(task);
     if (stored.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps))) return { accepted: false };
-    const executionRequest = delivery.mode === "silent" ? { ...stored, deliveryMode: "silent" as const } : stored;
-    const triggerData = buildTriggerData(executionRequest, executionRequest.requesterUserId);
     if (!(await ingressDeduplication.reserveQueued(input))) return { accepted: false };
     const queued = enqueueWorkflowRun(deps, input.workflowId, async () => {
       let started = false;
       try {
-        if (executionRequest.deliveryMode === "target" && !(await isWorkflowDeliveryReady(task, deps)))
+        const currentTask = await tasks.getById(input.workflowId);
+        if (!currentTask || currentTask.status !== "active") return undefined;
+        const currentDelivery = resolveWorkflowDelivery(currentTask);
+        const executionRequest =
+          currentDelivery.mode === "silent" ? { ...stored, deliveryMode: "silent" as const } : stored;
+        if (executionRequest.deliveryMode === "target" && !(await isWorkflowDeliveryReady(currentTask, deps)))
           return undefined;
+        const triggerData = buildTriggerData(
+          executionRequest,
+          executionRequest.requesterUserId,
+          stored.requestedAt ?? input.fallbackRequestedAt,
+        );
         if (!(await ingressDeduplication.markStarted(input))) return undefined;
         started = true;
         return executeWorkflowRun({
           workflowId: input.workflowId,
-          task,
+          task: currentTask,
           triggerData,
           parsed: executionRequest,
           deps,
@@ -486,6 +499,7 @@ export function createWorkflowIngressDispatcher(deps: WorkflowRouteDeps) {
         workflowId: delivery.workflow_id,
         dedupKey: delivery.dedup_key,
         requestJson: delivery.request_json,
+        fallbackRequestedAt: delivery.created_at,
       });
     }
   }
@@ -522,9 +536,10 @@ export function workflowRoutes(deps: WorkflowRouteDeps) {
       task = assertActiveWorkflow(await tasks.getById(workflowId));
       const requesterUserId = await resolveRequesterId(parsed.data, task, deps.users);
       const dedupKey = parsed.data.source === "canvas" && parsed.data.dedupKey ? parsed.data.dedupKey : undefined;
-      const triggerData = buildTriggerData(parsed.data, requesterUserId);
+      const requestedAt = new Date().toISOString();
+      const triggerData = buildTriggerData(parsed.data, requesterUserId, requestedAt);
       if (dedupKey) {
-        const requestJson = JSON.stringify({ ...parsed.data, requesterUserId });
+        const requestJson = JSON.stringify({ ...parsed.data, requesterUserId, requestedAt });
         const { created } = await ingressDeduplication.createCanvasDelivery({ workflowId, dedupKey, requestJson });
         if (!created) {
           const response = { ok: true, workflowId, status: "deduplicated", deduplicated: true };
