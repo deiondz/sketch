@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WhatsAppReconnectQuarantine } from "../db/repositories/whatsapp-session-lease";
 import type { DB } from "../db/schema";
 import { createTestDb, createTestLogger } from "../test-utils";
-import { WhatsAppBot, type WhatsAppReconnectGuard } from "./bot";
+import { QUARANTINE_PAUSE_MS, WhatsAppBot, type WhatsAppReconnectGuard } from "./bot";
 import { TRANSIENT_FAILURE_THRESHOLD } from "./disconnect-classifier";
 
 const PAUSE_MS = 60_000;
@@ -80,7 +80,10 @@ describe("WhatsAppBot reconnect quarantine", () => {
 
   function createBot(
     guard: WhatsAppReconnectGuard,
-    overrides: { onConnectionOpen?: (generation: number) => Promise<void> } = {},
+    overrides: {
+      onConnectionOpen?: (generation: number) => Promise<void>;
+      authStateFactory?: () => Promise<never>;
+    } = {},
   ) {
     const bot = new WhatsAppBot({
       db,
@@ -88,7 +91,6 @@ describe("WhatsAppBot reconnect quarantine", () => {
       watchdogEnabled: false,
       reconnectGuard: guard,
       quarantinePauseMs: PAUSE_MS,
-      ...overrides,
       /** The probes force a version refresh, which is a real HTTP call — stubbed so nothing here is timing-dependent. */
       fetchWaVersion: async () => undefined,
       authStateFactory: async () =>
@@ -97,6 +99,7 @@ describe("WhatsAppBot reconnect quarantine", () => {
           saveCreds: vi.fn().mockResolvedValue(undefined),
           clearCreds: vi.fn().mockResolvedValue(undefined),
         }) as never,
+      ...overrides,
     });
     bots.push(bot);
     return bot;
@@ -464,5 +467,90 @@ describe("WhatsAppBot reconnect quarantine", () => {
 
     expect(guard.state.pausedUntil).toBeNull();
     expect(guard.state.consecutiveFailures).toBe(0);
+  });
+
+  /**
+   * The pause length is the whole point of the design — it is what turns a runaway loop into one
+   * attempt an hour. Nothing asserted it, so an edit could have quietly restored the old cadence.
+   */
+  it("pauses for exactly one hour", () => {
+    expect(QUARANTINE_PAUSE_MS).toBe(60 * 60_000);
+  });
+
+  /**
+   * A socket that will not construct never reaches a close, so it never touched the failure
+   * counter. It just re-armed a fixed probe — roughly twelve attempts an hour, forever, which is
+   * the runaway loop this whole change exists to stop.
+   */
+  it("quarantines when the socket cannot even be constructed", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard, {
+      authStateFactory: async () => {
+        throw new Error("database is locked");
+      },
+    });
+    const internals = bot as unknown as {
+      safeCreateSocket: () => Promise<void>;
+      reconnectTimer: ReturnType<typeof setTimeout> | null;
+    };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      internals.reconnectTimer = null;
+      await internals.safeCreateSocket();
+    }
+
+    expect(guard.state.consecutiveFailures).toBe(3);
+    expect(guard.state.pausedUntil).not.toBeNull();
+    expect(guard.state.lastError).toBe("socket-creation-failed");
+  });
+
+  /**
+   * The resume probe is the only thing that ends a quarantine — the watchdog is deliberately
+   * stopped while paused. A probe that threw used to drop its own timer and strand the tenant
+   * until someone restarted the process.
+   */
+  it("re-arms itself when a resume probe fails", async () => {
+    const guard = createGuard();
+    guard.recordProbe = async () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    await db
+      .insertInto("whatsapp_creds")
+      .values({ id: "probe", creds: JSON.stringify({ me: { id: "919876543210:12@s.whatsapp.net" } }) })
+      .execute()
+      .catch(() => undefined);
+    const bot = createBot(guard);
+    const internals = bot as unknown as {
+      runResumeProbe: () => Promise<void>;
+      reconnectTimer: ReturnType<typeof setTimeout> | null;
+    };
+
+    await internals.runResumeProbe();
+
+    expect(internals.reconnectTimer).not.toBeNull();
+  });
+
+  /**
+   * A pause we could not clear is void — the socket opened, which is the proof it is over.
+   * Obeying the row anyway blocked reconnects for the rest of the hour on a healthy tenant.
+   */
+  it("ignores a pause whose clear failed rather than blocking a healthy tenant", async () => {
+    const guard = createGuard();
+    guard.state.pausedUntil = new Date(Date.now() + PAUSE_MS).toISOString();
+    guard.clear = async () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    const bot = createBot(guard);
+    const connection = createConnectionSocket();
+    attach(bot, connection, 1);
+
+    await connection.emit({ connection: "open" });
+    expect(bot.isConnected).toBe(true);
+
+    await expect(
+      (bot as unknown as { blockedByQuarantine: (reason: string) => Promise<boolean> }).blockedByQuarantine(
+        "scheduled-reconnect",
+      ),
+    ).resolves.toBe(false);
   });
 });

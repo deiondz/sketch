@@ -59,7 +59,7 @@ const RECONNECT_BASE_MS = 2000;
  */
 const RECONNECT_MAX_MS = 300_000;
 /** Slow self-resume probe. Nothing here ever requires a human to clear it. */
-const QUARANTINE_PAUSE_MS = 60 * 60_000;
+export const QUARANTINE_PAUSE_MS = 60 * 60_000;
 const RECONNECT_FACTOR = 1.8;
 const RECONNECT_JITTER = 0.25;
 /** Matches the gateway's fast path so a protocol restart costs the same in either mode. */
@@ -234,6 +234,8 @@ export class WhatsAppBot {
   private consecutiveFailures = 0;
   /** False until the persisted failure count has been loaded, so a restart cannot reset progress. */
   private failureCountLoaded = false;
+  /** Set when clearing the persisted pause failed, so this process stops obeying a row it knows is void. */
+  private pauseClearFailed = false;
   private sock: WASocket | null = null;
   private handler: WhatsAppMessageHandler | null = null;
   private historyHandler: WhatsAppHistoryMessagesHandler | null = null;
@@ -507,6 +509,12 @@ export class WhatsAppBot {
    */
   private async readPause(now: number): Promise<{ paused: boolean; remainingMs: number; pausedUntil: string | null }> {
     if (!this.reconnectGuard) return { paused: false, remainingMs: 0, pausedUntil: null };
+    /**
+     * A pause whose clear failed is void, whatever the row still says. The socket opening is the
+     * proof the pause is over; trusting a row we already know is stale blocked reconnects for the
+     * rest of that hour on a tenant that had just proven itself healthy.
+     */
+    if (this.pauseClearFailed) return { paused: false, remainingMs: 0, pausedUntil: null };
     const state = await this.reconnectGuard.read();
     if (!state.pausedUntil) return { paused: false, remainingMs: 0, pausedUntil: null };
     const remainingMs = Date.parse(state.pausedUntil) - now;
@@ -603,6 +611,12 @@ export class WhatsAppBot {
     } catch (err) {
       if (this.stopping) return;
       this.logger.error({ err }, "WhatsApp resume probe failed");
+      /**
+       * This timer is the only thing that resumes a quarantined tenant — the watchdog is stopped
+       * while paused. Dropping it on a failed probe stranded the tenant until someone restarted the
+       * process, which is the one outcome this design promises never to require.
+       */
+      this.scheduleResumeProbe(this.quarantinePauseMs);
     }
   }
 
@@ -617,7 +631,7 @@ export class WhatsAppBot {
     } catch (err) {
       this.logger.error({ err }, "WhatsApp socket creation failed");
       if (this.stopping) return;
-      this.scheduleResumeProbe(Math.min(RECONNECT_MAX_MS, this.quarantinePauseMs));
+      await this.recordSocketCreationFailure();
     }
   }
 
@@ -652,25 +666,68 @@ export class WhatsAppBot {
     const lastError = statusCode === undefined ? "close-without-status" : `status-${statusCode}`;
 
     if (shouldQuarantine(disconnectClass, this.consecutiveFailures)) {
-      const pausedUntil = new Date(Date.now() + this.quarantinePauseMs).toISOString();
-      this.logger.warn(
-        { socketGeneration, statusCode, consecutiveFailures: this.consecutiveFailures, pausedUntil },
-        "WhatsApp quarantined after sustained reconnect failures — credentials preserved",
-      );
+      await this.enterQuarantine(lastError, { socketGeneration, statusCode });
+      return null;
+    }
+
+    await this.reconnectGuard?.recordFailure({ consecutiveFailures: this.consecutiveFailures, lastError });
+    return this.reconnectDelayMs?.(statusCode, this.reconnectAttempt + 1) ?? this.backoffDelay();
+  }
+
+  /**
+   * Pauses reconnects, stops the watchdog, and arms the self-resume probe.
+   *
+   * Shared by the close path and by socket-creation failures so both are accounted for identically.
+   * The pause write is allowed to fail: the armed probe still throttles this process, and letting
+   * the write propagate would abandon the caller with no probe scheduled at all.
+   */
+  private async enterQuarantine(lastError: string, context: Record<string, unknown> = {}): Promise<void> {
+    const pausedUntil = new Date(Date.now() + this.quarantinePauseMs).toISOString();
+    /** A fresh pause supersedes any earlier knowledge that a pause had been cleared. */
+    this.pauseClearFailed = false;
+    this.logger.warn(
+      { ...context, consecutiveFailures: this.consecutiveFailures, pausedUntil },
+      "WhatsApp quarantined after sustained reconnect failures — credentials preserved",
+    );
+    try {
       /** Written before the lease can be lost, so a racing release cannot leave the pause unrecorded. */
       await this.reconnectGuard?.pause({
         pausedUntil,
         lastError,
         consecutiveFailures: this.consecutiveFailures,
       });
-      /** Otherwise it keeps logging "forcing reconnect" every 30 minutes while reconnect is deliberately paused. */
-      this.stopWatchdog();
-      this.scheduleResumeProbe(this.quarantinePauseMs);
-      return null;
+    } catch (err) {
+      this.logger.error({ err }, "Could not persist the WhatsApp reconnect pause — pausing this process only");
+    }
+    /** Otherwise it keeps logging "forcing reconnect" every 30 minutes while reconnect is deliberately paused. */
+    this.stopWatchdog();
+    this.scheduleResumeProbe(this.quarantinePauseMs);
+  }
+
+  /**
+   * A socket that cannot even be constructed is a failure like any other.
+   *
+   * Scheduling a fixed probe without counting it let a persistent local fault — an auth-state read
+   * that keeps throwing, a lease that never arrives — retry roughly twelve times an hour forever,
+   * which is the runaway loop quarantine exists to stop. Counted as `suspect` because the fault is
+   * ours rather than a verdict from WhatsApp, so it reaches the pause after the shorter threshold.
+   */
+  private async recordSocketCreationFailure(): Promise<void> {
+    await this.loadPersistedFailureCount();
+    this.consecutiveFailures += 1;
+    const lastError = "socket-creation-failed";
+
+    if (shouldQuarantine("suspect", this.consecutiveFailures)) {
+      await this.enterQuarantine(lastError);
+      return;
     }
 
-    await this.reconnectGuard?.recordFailure({ consecutiveFailures: this.consecutiveFailures, lastError });
-    return this.reconnectDelayMs?.(statusCode, this.reconnectAttempt + 1) ?? this.backoffDelay();
+    try {
+      await this.reconnectGuard?.recordFailure({ consecutiveFailures: this.consecutiveFailures, lastError });
+    } catch (err) {
+      this.logger.warn({ err }, "Could not record a WhatsApp socket creation failure");
+    }
+    this.scheduleResumeProbe(this.backoffDelay());
   }
 
   /**
@@ -1079,14 +1136,17 @@ export class WhatsAppBot {
    * `SQLITE_BUSY` can outlast its retry budget. Letting that throw would skip the liveness
    * callback and the group sync that follow it, leaving the tenant connected but still reported as
    * down — the same dishonest state this class exists to remove, only inverted. A stale row is the
-   * cheaper failure: it self-heals on the next successful clear.
+   * cheaper failure: it self-heals on the next successful clear, and `pauseClearFailed` keeps this
+   * process from obeying a pause it already knows is void.
    */
   private async clearReconnectGuardSafely(reason: string): Promise<void> {
     if (!this.reconnectGuard) return;
     try {
       await this.reconnectGuard.clear();
+      this.pauseClearFailed = false;
     } catch (err) {
-      this.logger.warn({ err, reason }, "Could not clear the WhatsApp reconnect pause — continuing anyway");
+      this.pauseClearFailed = true;
+      this.logger.warn({ err, reason }, "Could not clear the WhatsApp reconnect pause — ignoring it in memory");
     }
   }
 
