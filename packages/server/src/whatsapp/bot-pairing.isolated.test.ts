@@ -289,10 +289,11 @@ describe("WhatsAppBot pairing socket ownership", () => {
   /**
    * Baileys does not await this listener, so a throw escaping it is an unhandled rejection and the
    * process exits — and the pairing path clears the reconnect pause against a SQLite file that a
-   * reconnect storm leaves busy, so this is reachable rather than theoretical. Settling matters as
-   * much as surviving: the SSE stream awaits this promise and would otherwise hang forever.
+   * reconnect storm leaves busy, so this is reachable rather than theoretical. Clearing the pause
+   * is bookkeeping: a tenant that just paired successfully must be told so, not handed a failure
+   * for a socket that is plainly open.
    */
-  it("survives a quarantine write failing at the moment pairing succeeds", async () => {
+  it("still completes pairing when the quarantine write fails", async () => {
     const pairingSocket = createFakeSocket();
     makeWASocketMock.mockReturnValue(pairingSocket);
     const bot = new WhatsAppBot({
@@ -311,17 +312,20 @@ describe("WhatsAppBot pairing socket ownership", () => {
       },
     });
     const onError = vi.fn().mockResolvedValue(undefined);
+    const onConnected = vi.fn().mockResolvedValue(undefined);
 
     const pairing = bot.startPairing({
       onQr: vi.fn().mockResolvedValue(undefined),
-      onConnected: vi.fn().mockResolvedValue(undefined),
+      onConnected,
       onError,
     });
     await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
 
     await expect(pairingSocket.emitConnectionUpdate({ connection: "open" })).resolves.toBeUndefined();
     await expect(pairing).resolves.toBeUndefined();
-    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(bot.isConnected).toBe(true);
   });
 
   it("settles once even when the socket closes repeatedly", async () => {

@@ -82,6 +82,7 @@ describe("WhatsAppBot reconnect quarantine", () => {
     guard: WhatsAppReconnectGuard,
     overrides: {
       onConnectionOpen?: (generation: number) => Promise<void>;
+      onConnectionClose?: (statusCode: number | undefined, generation: number) => Promise<void>;
       authStateFactory?: () => Promise<never>;
     } = {},
   ) {
@@ -583,6 +584,44 @@ describe("WhatsAppBot reconnect quarantine", () => {
     await internals.runResumeProbe();
 
     expect(internals.reconnectTimer).not.toBeNull();
+  });
+
+  /**
+   * The worst outcome in the whole design: a socket the bot no longer owns reporting a logout and
+   * deleting the credentials of the live session, forcing every user to re-scan a QR by hand. The
+   * generation can change while `onConnectionClose` is awaited, so entry-time ownership is not
+   * enough. A missed logout is self-correcting — a session that is really unlinked refuses the
+   * live socket too.
+   */
+  it("does not delete credentials when a superseded socket reports a logout", async () => {
+    const guard = createGuard();
+    const clearCreds = vi.fn().mockResolvedValue(undefined);
+    const bot = createBot(guard, {
+      onConnectionClose: async () => {
+        /** A newer socket lands while the close callback is in flight. */
+        (bot as unknown as { activeSocketGeneration: number }).activeSocketGeneration = 99;
+      },
+    });
+    const connection = createConnectionSocket();
+    const internals = bot as unknown as {
+      sock: unknown;
+      activeSocketGeneration: number;
+      setSocketState: (state: string, generation: number) => void;
+      registerConnectionHandler: (socket: unknown, authState: unknown, generation: number) => void;
+    };
+    internals.sock = connection.socket;
+    internals.activeSocketGeneration = 1;
+    internals.setSocketState("connecting", 1);
+    internals.registerConnectionHandler(connection.socket, { clearCreds }, 1);
+
+    await connection.emit({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
+    });
+
+    expect(clearCreds).not.toHaveBeenCalled();
+    const creds = await db.selectFrom("whatsapp_creds").selectAll().execute();
+    expect(creds).toHaveLength(1);
   });
 
   /**

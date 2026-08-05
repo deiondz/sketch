@@ -387,7 +387,18 @@ export class WhatsAppBot {
     const socketGeneration = this.activeSocketGeneration;
     this.setSocketState("connecting", socketGeneration);
 
-    socket.ev.on("creds.update", authState.saveCreds);
+    /**
+     * The last listener in this family that could still take the process down. Baileys does not
+     * await it either, and `saveCreds` writes to the same SQLite file a reconnect storm leaves
+     * busy — and it fires precisely at open and at pairing, which is when that storm peaks.
+     */
+    socket.ev.on("creds.update", async () => {
+      try {
+        await authState.saveCreds();
+      } catch (err) {
+        this.logger.error({ err, socketGeneration }, "Could not persist WhatsApp credentials");
+      }
+    });
     this.registerGroupEventHandlers(socket, socketGeneration);
 
     return new Promise<void>((resolve) => {
@@ -425,11 +436,17 @@ export class WhatsAppBot {
           this.logger.info({ socketGeneration }, "WhatsApp connected after pairing");
           this.reconnectAttempt = 0;
           this.consecutiveFailures = 0;
-          await this.reconnectGuard?.clear();
+          this.fastReconnects = 0;
+          /**
+           * Handlers first, and the pause cleared in a way that cannot throw. Clearing before
+           * registering meant a busy database left the socket open but deaf — no message handler,
+           * no watchdog — while the admin was told pairing had failed.
+           */
           this.registerMessageHandler(socket, socketGeneration);
           this.registerHistoryHandler(socket, socketGeneration);
           this.startWatchdog();
           void this.syncAllGroups();
+          await this.clearReconnectGuardSafely("paired");
           await this.onConnectionOpen?.(socketGeneration);
           await callbacks.onConnected(this.phoneNumber ?? "unknown");
           settle();
@@ -448,16 +465,42 @@ export class WhatsAppBot {
             if (reconnectDelayMs) {
               await new Promise((resolve) => setTimeout(resolve, reconnectDelayMs(statusCode, 1)));
             }
-            await this.createSocket();
+            try {
+              await this.createSocket();
+            } catch (err) {
+              /**
+               * `handedOff` tells the outer catch this branch owns settling, so a throw here would
+               * strand the SSE stream on a promise nobody resolves. Own it.
+               */
+              this.logger.error({ err, socketGeneration }, "WhatsApp reconnect after pairing failed");
+              await callbacks.onError("Connection failed after pairing");
+              settle();
+              return;
+            }
+            /**
+             * Superseded creation returns without installing a socket, so there is nothing left to
+             * wait on and the caller would wait forever.
+             */
+            if (!this.sock) {
+              await callbacks.onError("Connection failed after pairing");
+              settle();
+              return;
+            }
             // Wait for the reconnected socket to open before sending the connected event.
             // Without this, the SSE stream closes before the frontend receives "connected".
-            this.sock?.ev.on("connection.update", async (reconnectUpdate) => {
-              if (reconnectUpdate.connection === "open") {
-                await callbacks.onConnected(this.phoneNumber ?? "unknown");
-                settle();
-              }
-              if (reconnectUpdate.connection === "close") {
-                await callbacks.onError("Connection failed after pairing");
+            /** Separately registered, so the handler-level guard above does not cover it. */
+            this.sock.ev.on("connection.update", async (reconnectUpdate) => {
+              try {
+                if (reconnectUpdate.connection === "open") {
+                  await callbacks.onConnected(this.phoneNumber ?? "unknown");
+                  settle();
+                }
+                if (reconnectUpdate.connection === "close") {
+                  await callbacks.onError("Connection failed after pairing");
+                  settle();
+                }
+              } catch (err) {
+                this.logger.error({ err, socketGeneration }, "WhatsApp post-pairing handoff handler failed");
                 settle();
               }
             });
@@ -1152,7 +1195,18 @@ export class WhatsAppBot {
     this.sock = socket;
     this.intentionalCloseGeneration = null;
     this.setSocketState("connecting", socketGeneration);
-    socket.ev.on("creds.update", authState.saveCreds);
+    /**
+     * The last listener in this family that could still take the process down. Baileys does not
+     * await it either, and `saveCreds` writes to the same SQLite file a reconnect storm leaves
+     * busy — and it fires precisely at open and at pairing, which is when that storm peaks.
+     */
+    socket.ev.on("creds.update", async () => {
+      try {
+        await authState.saveCreds();
+      } catch (err) {
+        this.logger.error({ err, socketGeneration }, "Could not persist WhatsApp credentials");
+      }
+    });
     this.registerConnectionHandler(socket, authState, socketGeneration);
     this.registerMessageHandler(socket, socketGeneration);
     this.registerHistoryHandler(socket, socketGeneration);
@@ -1255,6 +1309,18 @@ export class WhatsAppBot {
       this.setSocketState("closed", socketGeneration, { statusCode });
       if (!this.stopping) await this.onConnectionClose?.(statusCode, socketGeneration);
 
+      /**
+       * Generation was checked on entry, but `onConnectionClose` is awaited above and a newer
+       * socket can be installed while it runs. Everything below mutates state shared with that
+       * successor — credentials most of all — so a superseded close must stop here. A missed
+       * logout is self-correcting, because a session that is really unlinked refuses the live
+       * socket too; deleting a working tenant's credentials is not.
+       */
+      if (socketGeneration !== this.activeSocketGeneration) {
+        this.logger.debug({ socketGeneration }, "Ignoring WhatsApp close from a superseded socket");
+        return;
+      }
+
       const disconnectClass = classifyWhatsAppDisconnect({ statusCode, intentional });
       this.logger.info({ socketGeneration, statusCode, disconnectClass, intentional }, "WhatsApp socket closed");
 
@@ -1275,17 +1341,6 @@ export class WhatsAppBot {
 
       if (this.stopping) {
         this.logger.info({ socketGeneration }, "WhatsApp socket closed during shutdown");
-        return;
-      }
-
-      /**
-       * Generation was checked on entry, but `onConnectionClose` is awaited above and a newer
-       * socket can be installed while it runs. Everything below writes shared quarantine state, so
-       * a superseded close could pause, or bank a failure against, a connection that is already up.
-       * Checked here rather than earlier so a genuine logout still clears its credentials.
-       */
-      if (socketGeneration !== this.activeSocketGeneration) {
-        this.logger.debug({ socketGeneration }, "Skipping WhatsApp disconnect accounting for a superseded socket");
         return;
       }
 
@@ -1739,9 +1794,13 @@ export class WhatsAppBot {
           /**
            * This timer was the only thing still trying. The watchdog cannot cover for it — it only
            * ends an existing socket, so it has nothing to end once a reconnect is lost, and the
-           * tenant would stay down until someone restarted the process.
+           * tenant would stay down until someone restarted the process. Routed through the failure
+           * accounting so a cause that never clears still reaches the pause instead of retrying at
+           * a fixed delay forever.
            */
-          this.scheduleResumeProbe(this.backoffDelay());
+          await this.recordConnectionFailure("scheduled-reconnect-failed").catch((accountingErr) =>
+            this.logger.error({ err: accountingErr, socketGeneration }, "WhatsApp reconnect accounting failed"),
+          );
         }
       })();
     }, delayMs);
