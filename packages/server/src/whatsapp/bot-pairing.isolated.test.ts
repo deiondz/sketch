@@ -286,6 +286,44 @@ describe("WhatsAppBot pairing socket ownership", () => {
     expect(authState.clearCreds).not.toHaveBeenCalled();
   });
 
+  /**
+   * Baileys does not await this listener, so a throw escaping it is an unhandled rejection and the
+   * process exits — and the pairing path clears the reconnect pause against a SQLite file that a
+   * reconnect storm leaves busy, so this is reachable rather than theoretical. Settling matters as
+   * much as surviving: the SSE stream awaits this promise and would otherwise hang forever.
+   */
+  it("survives a quarantine write failing at the moment pairing succeeds", async () => {
+    const pairingSocket = createFakeSocket();
+    makeWASocketMock.mockReturnValue(pairingSocket);
+    const bot = new WhatsAppBot({
+      db,
+      logger: createTestLogger(),
+      watchdogEnabled: false,
+      authStateFactory: async () => createAuthState() as never,
+      reconnectGuard: {
+        read: async () => ({ pausedUntil: null, lastError: null, consecutiveFailures: 0, lastProbeAt: null }),
+        pause: async () => {},
+        recordFailure: async () => {},
+        recordProbe: async () => {},
+        clear: async () => {
+          throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        },
+      },
+    });
+    const onError = vi.fn().mockResolvedValue(undefined);
+
+    const pairing = bot.startPairing({
+      onQr: vi.fn().mockResolvedValue(undefined),
+      onConnected: vi.fn().mockResolvedValue(undefined),
+      onError,
+    });
+    await vi.waitFor(() => expect(makeWASocketMock).toHaveBeenCalledOnce());
+
+    await expect(pairingSocket.emitConnectionUpdate({ connection: "open" })).resolves.toBeUndefined();
+    await expect(pairing).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
   it("settles once even when the socket closes repeatedly", async () => {
     const pairingSocket = createFakeSocket();
     makeWASocketMock.mockReturnValue(pairingSocket);

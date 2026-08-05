@@ -443,8 +443,17 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
        * during a transient outage. Both stacks are consulted because Wati and managed tenants are
        * configured through the runtime and never pair a Baileys socket.
        */
-      whatsappConnected: async () =>
-        Boolean(deps?.whatsappRuntime?.isConfigured()) || isWhatsAppPaired(await deps?.whatsapp?.pairing.status()),
+      whatsappConnected: async () => {
+        if (isWhatsAppPaired(await deps?.whatsapp?.pairing.status())) return true;
+        /**
+         * The Baileys provider is registered unconditionally and is the default, so "a provider is
+         * registered" is no evidence that anyone set WhatsApp up — only a paired number is. Asking
+         * the runtime alone told every default deployment that WhatsApp was connected before its
+         * owner had ever scanned a QR.
+         */
+        if (config.WHATSAPP_DM_PROVIDER === "baileys") return false;
+        return Boolean(deps?.whatsappRuntime?.isConfigured());
+      },
     }),
   );
   app.route("/api/settings", settingsRoutes(settings, db, deps?.logger, config));

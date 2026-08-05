@@ -494,14 +494,69 @@ describe("WhatsAppBot reconnect quarantine", () => {
       reconnectTimer: ReturnType<typeof setTimeout> | null;
     };
 
+    for (let attempt = 0; attempt < TRANSIENT_FAILURE_THRESHOLD; attempt += 1) {
+      internals.reconnectTimer = null;
+      await internals.safeCreateSocket();
+    }
+
+    expect(guard.state.consecutiveFailures).toBe(TRANSIENT_FAILURE_THRESHOLD);
+    expect(guard.state.pausedUntil).not.toBeNull();
+    expect(guard.state.lastError).toBe("socket-creation-failed");
+  });
+
+  /**
+   * The commonest reason a socket will not build is that another process still holds the lease —
+   * a rolling deploy. At the shorter threshold the incoming instance quarantined itself for an
+   * hour while the outgoing one drained, turning a routine deploy into an outage.
+   */
+  it("does not quarantine an incoming instance while a deploy drains", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard, {
+      authStateFactory: async () => {
+        throw new Error("timed out waiting for the WhatsApp session lease");
+      },
+    });
+    const internals = bot as unknown as {
+      safeCreateSocket: () => Promise<void>;
+      reconnectTimer: ReturnType<typeof setTimeout> | null;
+    };
+
     for (let attempt = 0; attempt < 3; attempt += 1) {
       internals.reconnectTimer = null;
       await internals.safeCreateSocket();
     }
 
-    expect(guard.state.consecutiveFailures).toBe(3);
-    expect(guard.state.pausedUntil).not.toBeNull();
-    expect(guard.state.lastError).toBe("socket-creation-failed");
+    expect(guard.state.pausedUntil).toBeNull();
+  });
+
+  /** Each retry must sit further out than the last; a flat delay is a storm with extra steps. */
+  it("grows the delay between failed socket builds", async () => {
+    const guard = createGuard();
+    const delays: number[] = [];
+    const bot = createBot(guard, {
+      authStateFactory: async () => {
+        throw new Error("nope");
+      },
+    });
+    const internals = bot as unknown as {
+      safeCreateSocket: () => Promise<void>;
+      reconnectTimer: ReturnType<typeof setTimeout> | null;
+      scheduleResumeProbe: (delayMs: number) => void;
+    };
+    const realSchedule = internals.scheduleResumeProbe.bind(bot);
+    internals.scheduleResumeProbe = (delayMs: number) => {
+      delays.push(delayMs);
+      realSchedule(delayMs);
+    };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      internals.reconnectTimer = null;
+      await internals.safeCreateSocket();
+    }
+
+    expect(delays).toHaveLength(3);
+    expect(delays[1]).toBeGreaterThan(delays[0]);
+    expect(delays[2]).toBeGreaterThan(delays[1]);
   });
 
   /**
@@ -528,6 +583,31 @@ describe("WhatsAppBot reconnect quarantine", () => {
     await internals.runResumeProbe();
 
     expect(internals.reconnectTimer).not.toBeNull();
+  });
+
+  /**
+   * A protocol restart is how pairing completes, so it is deliberately not a failure. Repeating
+   * forever is a fault, and the fixed one-second delay made that an attempt every second — a
+   * heavier storm than the incident this change exists to stop.
+   */
+  it("stops retrying a looping protocol restart every second", async () => {
+    const guard = createGuard();
+    const bot = createBot(guard);
+    const internals = bot as unknown as {
+      handleDisconnectClass: (
+        disconnectClass: string,
+        statusCode: number | undefined,
+        generation: number,
+      ) => Promise<number | null>;
+    };
+
+    const delays: (number | null)[] = [];
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      delays.push(await internals.handleDisconnectClass("fast", DisconnectReason.restartRequired, 1));
+    }
+
+    expect(delays.slice(0, 5).every((delay) => delay === 1_000)).toBe(true);
+    expect(delays[5]).toBeGreaterThan(1_000);
   });
 
   /**
