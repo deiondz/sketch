@@ -17,9 +17,12 @@ TypeScript, Node.js 24, pnpm monorepo, Hono, Kysely, Biome, pino, zod, tsdown, t
 ## Node Version Management
 
 - `.node-version` specifies Node 24
-- Local dev (macOS): **nvm** — auto-switches via `.node-version`
+- `package.json` pins pnpm 10.33.0 through Corepack
+- `scripts/with-node-version.sh` is the canonical launcher and supports fnm, nvm, and Homebrew's `node@24`
+- Local dev (macOS): use the canonical launcher; do not assume the shell loaded nvm
 - EC2 server: **fnm** — auto-switches via `.node-version` (still on Node 22, pending upgrade)
-- Claude Code's shell does NOT auto-load nvm/fnm, so it defaults to `/opt/homebrew/bin/node`. Currently this is also Node 24, so no prefix needed. If versions ever diverge again, prefix commands with: `. /Users/rnijhara/.nvm/nvm.sh && nvm use > /dev/null 2>&1 &&`
+- Codex/Claude shells do not reliably load version managers. Run `pnpm preflight` before development work; it reports the repo root, branch, dirty-file count, Node, pnpm, submodule, env, and data status.
+- Install dependencies with `bash scripts/install.sh --frozen-lockfile`; a plain install under the wrong Node version fails fast before native modules can be compiled for the wrong ABI.
 
 ## Project Structure
 
@@ -71,8 +74,9 @@ sketch/
 - Database code must stay compatible with both SQLite and Postgres. When writing queries, repository methods, migrations, constraints, or database error handling, prefer portable Kysely patterns; if dialect-specific behavior is unavoidable, handle both dialects and add coverage for the difference.
 - No inline comments. Use docstrings to explain decisions when the code isn't self-evident.
 - Vitest for testing — see **Testing** below for the unit/integration tier split and which suffix new test files get
-- Run `pnpm dev` from repo root — tsx watches `packages/server/src/index.ts`
-- At the end of every feature, run all quality checks: `pnpm biome check`, `pnpm typecheck`, `pnpm test`, `pnpm build`
+- Run `pnpm preflight` before `pnpm dev` from repo root — tsx watches `packages/server/src/index.ts`
+- Run `pnpm capabilities` when a task depends on a local CLI, browser, database, or auth tool; it reports versions and availability without probing credentials.
+- Use `pnpm verify:changed` during iteration and `pnpm verify:full` before handoff; the latter runs lint, typecheck, test, and build through the pinned runtime.
 - Do not use `npx tsc --noEmit` from the repo root. There is no root `tsconfig.json`, so use `pnpm typecheck` instead.
 - Release rule: only create release tags from commits that are already on `main`. Do not tag feature branches. If release prep is done on another branch, merge or cherry-pick it onto `main` first, then create the tag from `main`.
 - Deployment rule: only trigger release/deploy workflows from `main` (or tags created from `main`).
@@ -91,7 +95,7 @@ Vitest, three projects per package by filename suffix. Default to plain unit; th
 
 **Avoiding flaky tests:** drain streamed response bodies (`await res.text()`) before asserting on side effects (the work may run inside the stream body); prefer `vi.waitFor` over fixed `setTimeout` sleeps; restore timers in `afterEach` (`vi.useRealTimers()`) whenever a test uses fake timers under `isolate:false`; never assert on wall-clock ordering/duration or on unsorted DB/`readdir` order (use `>=`/`<=`, `ORDER BY`, or `.sort()`).
 
-**Commands:** `pnpm test:changed` (per-iteration, affected unit tests) · `pnpm test:unit` (full unit tier, no integration) · `pnpm test` (everything; enforced by the pre-push hook and CI).
+**Commands:** `pnpm test:changed` (per-iteration, affected unit tests) · `pnpm test:unit` (full unit tier, no integration) · `pnpm test` (everything; enforced by the pre-push hook and CI) · `pnpm verify:changed` (targeted lint/typecheck/tests).
 
 ## Key Design Decisions
 

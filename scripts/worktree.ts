@@ -6,23 +6,32 @@
  *   - Copies .env from main repo with worktree-local data paths, inits .planning submodule (skips if no access)
  *   - Installs dependencies
  *
- * Remove: pnpm worktree:remove <branch>
+ * Remove: pnpm worktree:remove <branch> [--force]
  *   - Removes the worktree and deletes the local branch
  *
  * List: pnpm worktree:list
  *   - Lists all active worktrees
  */
 
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MAIN_REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-function run(cmd: string, cwd?: string) {
-  console.log(`$ ${cmd}`);
-  execSync(cmd, { stdio: "inherit", cwd });
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function run(command: string, args: string[], cwd?: string) {
+  console.log(`$ ${[command, ...args].map(shellQuote).join(" ")}`);
+  execFileSync(command, args, { stdio: "inherit", cwd });
+}
+
+function worktreePath(branch: string): string {
+  const safeBranch = branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "worktree";
+  return resolve(MAIN_REPO, "..", `sketch-${safeBranch}`);
 }
 
 function envValue(value: string): string {
@@ -52,7 +61,7 @@ function createWorktreeEnv(worktreeDir: string) {
 }
 
 function create(branch: string) {
-  const worktreeDir = resolve(MAIN_REPO, "..", `sketch-${branch}`);
+  const worktreeDir = worktreePath(branch);
 
   if (existsSync(worktreeDir)) {
     console.error(`Error: ${worktreeDir} already exists`);
@@ -60,30 +69,40 @@ function create(branch: string) {
   }
 
   console.log(`Creating worktree at ${worktreeDir} on branch '${branch}'...\n`);
-  run(`git worktree add -b ${branch} ${worktreeDir} origin/main`);
+  run("git", ["worktree", "add", "-b", branch, worktreeDir, "origin/main"]);
 
   console.log("\nCreating worktree-local .env...");
   createWorktreeEnv(worktreeDir);
 
   console.log("Initializing .planning submodule...");
   try {
-    run("git submodule update --init .planning", worktreeDir);
-  } catch {
-    console.log("Skipping .planning (private repo, no access). Worktree will work without it.");
+    run("git", ["submodule", "update", "--init", ".planning"], worktreeDir);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.split("\n", 1)[0] : "unknown git error";
+    console.log(`Skipping .planning (${reason}). Worktree will work without it.`);
   }
 
   console.log("\nInstalling dependencies...");
-  run("pnpm install", worktreeDir);
+  run("bash", ["scripts/with-node-version.sh", "corepack", "pnpm", "install", "--frozen-lockfile"], worktreeDir);
 
   console.log(`\nDone! Worktree ready at ${worktreeDir}`);
   console.log(`  cd ${worktreeDir}`);
 }
 
-function remove(branch: string) {
-  const worktreeDir = resolve(MAIN_REPO, "..", `sketch-${branch}`);
+function remove(branch: string, force: boolean) {
+  const worktreeDir = worktreePath(branch);
 
   if (!existsSync(worktreeDir)) {
     console.error(`Error: ${worktreeDir} does not exist`);
+    process.exit(1);
+  }
+
+  const dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], {
+    cwd: worktreeDir,
+    encoding: "utf8",
+  }).trim();
+  if (dirty && !force) {
+    console.error(`Refusing to remove dirty worktree ${worktreeDir}. Re-run with --force to discard it.`);
     process.exit(1);
   }
 
@@ -91,33 +110,39 @@ function remove(branch: string) {
 
   console.log("Cleaning up submodule...");
   try {
-    run("git submodule deinit --force .planning", worktreeDir);
+    run("git", ["submodule", "deinit", ...(force ? ["--force"] : []), ".planning"], worktreeDir);
   } catch {
     // Submodule was never initialized, nothing to clean up
   }
 
-  run(`git worktree remove --force ${worktreeDir}`);
-  run(`git branch -d ${branch}`);
+  run("git", ["worktree", "remove", ...(force ? ["--force"] : []), worktreeDir]);
+  run("git", ["branch", "-d", branch]);
 
   console.log("\nDone!");
 }
 
 function list() {
-  run("git worktree list");
+  run("git", ["worktree", "list"]);
 }
 
 const action = process.argv[2];
 const branch = process.argv[3];
+const force = process.argv[4] === "--force";
+
+if (process.argv[4] && !(action === "remove" && force)) {
+  console.error("Usage: pnpm worktree:remove <branch> [--force]");
+  process.exit(1);
+}
 
 if (action === "list") {
   list();
 } else if (action === "create" || action === "remove") {
   if (!branch) {
-    console.error(`Usage: pnpm worktree:${action} <branch>`);
+    console.error(`Usage: pnpm worktree:${action} <branch>${action === "remove" ? " [--force]" : ""}`);
     process.exit(1);
   }
-  action === "create" ? create(branch) : remove(branch);
+  action === "create" ? create(branch) : remove(branch, force);
 } else {
-  console.error("Usage: pnpm worktree:create <branch> | pnpm worktree:remove <branch> | pnpm worktree:list");
+  console.error("Usage: pnpm worktree:create <branch> | pnpm worktree:remove <branch> [--force] | pnpm worktree:list");
   process.exit(1);
 }

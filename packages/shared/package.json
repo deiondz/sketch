@@ -6,14 +6,14 @@
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
-    "build": "tsdown src/index.ts --format esm --out-dir dist --dts",
-    "typecheck": "tsc --noEmit"
+    "build": "bash ../../scripts/with-node-version.sh tsdown src/index.ts --format esm --out-dir dist --dts",
+    "typecheck": "bash ../../scripts/with-node-version.sh tsc --noEmit"
   },
   "dependencies": {
     "libphonenumber-js": "^1.13.2",
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "tsdown": "^0.14.0"
+    "tsdown": "^0.22.14"
   }
 }

@@ -7,7 +7,7 @@ FROM node:24-slim AS build
 ENV PUPPETEER_SKIP_DOWNLOAD=true
 
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 make g++ ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+RUN corepack enable && corepack install --global pnpm@10.33.0
 
 WORKDIR /app
 

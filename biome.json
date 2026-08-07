@@ -1,7 +1,15 @@
 {
   "$schema": "https://biomejs.dev/schemas/1.9.0/schema.json",
   "files": {
-    "ignore": ["**/data/**", "**/tmp/**", "**/dist/**", "**/.codex/**", "**/.build/**"]
+    "ignore": [
+      "**/data/**",
+      "**/tmp/**",
+      "**/dist/**",
+      "**/.codex/**",
+      "**/.build/**",
+      "**/.pi-subagents/**",
+      "**/.scratch/**"
+    ]
   },
   "organizeImports": { "enabled": true },
   "linter": {

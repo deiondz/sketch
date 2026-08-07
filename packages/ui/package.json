@@ -14,8 +14,8 @@
     "./hooks/*": "./src/hooks/*"
   },
   "scripts": {
-    "build": "tsdown src/index.ts --format esm --out-dir dist --dts",
-    "typecheck": "tsc --noEmit"
+    "build": "bash ../../scripts/with-node-version.sh tsdown src/index.ts --format esm --out-dir dist --dts",
+    "typecheck": "bash ../../scripts/with-node-version.sh tsc --noEmit"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
@@ -27,7 +27,7 @@
   },
   "devDependencies": {
     "@types/react": "^19.2.14",
-    "tsdown": "^0.14.0",
+    "tsdown": "^0.22.14",
     "typescript": "^5.9.3"
   },
   "peerDependencies": {

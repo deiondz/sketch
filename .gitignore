@@ -12,6 +12,9 @@ tmp/
 /skills/
 /skills-lock.json
 .worktrees/
+.DS_Store
+.pi-subagents/
+.scratch/
 apps/macos/.build/
 apps/macos/.dist/
 

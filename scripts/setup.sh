@@ -23,6 +23,7 @@ REPO_URL="https://github.com/canvasxai/sketch.git"
 INSTALL_DIR="$HOME/sketch"
 DATA_DIR="$HOME/.sketch/data"
 NODE_MAJOR=24
+PNPM_VERSION=10.33.0
 PORT=3000
 
 # ---------------------------------------------------------------------------
@@ -48,7 +49,16 @@ node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
   ver=$(node -v | sed 's/^v//' | cut -d. -f1)
-  [ "$ver" -ge "$NODE_MAJOR" ] 2>/dev/null
+  [ "$ver" = "$NODE_MAJOR" ]
+}
+
+setup_pnpm() {
+  if ! command_exists corepack; then
+    fail "Corepack is required to install pnpm $PNPM_VERSION"
+  fi
+  corepack enable
+  corepack install --global "pnpm@$PNPM_VERSION" >/dev/null
+  ok "pnpm $(corepack pnpm --version)"
 }
 
 # ---------------------------------------------------------------------------
@@ -84,17 +94,12 @@ install_macos() {
   fi
   ok "Node.js $(node -v)"
 
-  # pnpm
-  if ! command_exists pnpm; then
-    info "Installing pnpm..."
-    npm install -g pnpm
-  fi
-  ok "pnpm $(pnpm -v)"
+  setup_pnpm
 
   # pm2 (process manager for macOS)
   if ! command_exists pm2; then
     info "Installing pm2..."
-    npm install -g pm2
+    npm --userconfig=/dev/null install -g pm2
   fi
   ok "pm2 $(pm2 -v)"
 }
@@ -119,12 +124,7 @@ install_linux() {
   fi
   ok "Node.js $(node -v)"
 
-  # pnpm
-  if ! command_exists pnpm; then
-    info "Installing pnpm..."
-    npm install -g pnpm
-  fi
-  ok "pnpm $(pnpm -v)"
+  setup_pnpm
 }
 
 # ---------------------------------------------------------------------------
@@ -134,6 +134,9 @@ install_linux() {
 setup_repo() {
   if [ -d "$INSTALL_DIR/.git" ]; then
     info "Updating existing repo at $INSTALL_DIR..."
+    if git -C "$INSTALL_DIR" status --porcelain --untracked-files=all | grep -q .; then
+      fail "Refusing to pull into a dirty checkout at $INSTALL_DIR. Commit, stash, or remove local changes first."
+    fi
     git -C "$INSTALL_DIR" pull --ff-only
   else
     info "Cloning Sketch to $INSTALL_DIR..."
@@ -148,10 +151,10 @@ setup_repo() {
 build() {
   info "Installing dependencies..."
   cd "$INSTALL_DIR"
-  pnpm install
+  bash scripts/with-node-version.sh corepack pnpm install --frozen-lockfile
 
   info "Building..."
-  pnpm build
+  bash scripts/with-node-version.sh corepack pnpm build
   ok "Build complete"
 }
 

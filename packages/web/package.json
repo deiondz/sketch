@@ -5,15 +5,15 @@
   "license": "Elastic-2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsc --noEmit",
-    "preview": "vite preview",
-    "test": "vitest run --passWithNoTests",
-    "test:unit": "vitest run --project unit --project unit-isolated --passWithNoTests",
-    "test:integration": "vitest run --project integration --passWithNoTests",
-    "test:changed": "vitest run --changed --project unit --project unit-isolated --passWithNoTests",
-    "test:watch": "vitest --project unit --project unit-isolated"
+    "dev": "bash ../../scripts/with-node-version.sh vite",
+    "build": "bash ../../scripts/with-node-version.sh vite build",
+    "typecheck": "bash ../../scripts/with-node-version.sh tsc --noEmit",
+    "preview": "bash ../../scripts/with-node-version.sh vite preview",
+    "test": "bash ../../scripts/with-node-version.sh vitest run --passWithNoTests",
+    "test:unit": "bash ../../scripts/with-node-version.sh vitest run --project unit --project unit-isolated --passWithNoTests",
+    "test:integration": "bash ../../scripts/with-node-version.sh vitest run --project integration --passWithNoTests",
+    "test:changed": "bash ../../scripts/test-changed.sh web",
+    "test:watch": "bash ../../scripts/with-node-version.sh vitest --project unit --project unit-isolated"
   },
   "dependencies": {
     "@ai-sdk/react": "^3.0.193",

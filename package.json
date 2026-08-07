@@ -1,25 +1,35 @@
 {
   "private": true,
   "license": "Elastic-2.0",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": "24.x",
+    "pnpm": "10.33.0"
+  },
   "scripts": {
-    "dev": "bash scripts/with-node-version.sh pnpm exec concurrently -n server,web -c blue,magenta \"DOTENV_CONFIG_PATH=$PWD/.env pnpm --filter @sketch/server dev\" \"pnpm --filter @sketch/web dev\"",
+    "preinstall": "bash scripts/require-node-version.sh",
+    "dev": "bash scripts/with-node-version.sh corepack pnpm exec concurrently -n server,web -c blue,magenta \"DOTENV_CONFIG_PATH=$PWD/.env corepack pnpm --filter @sketch/server dev\" \"corepack pnpm --filter @sketch/web dev\"",
     "dev:branch": "bash scripts/dev-branch-db.sh",
     "dev:followup-review-qa": "DOTENV_CONFIG_PATH=$PWD/.env bash scripts/with-node-version.sh tsx packages/server/src/scripts/followup-review-qa-server.ts",
-    "build": "pnpm -r build && cp -r packages/web/dist packages/server/dist/public",
-    "lint": "biome check .",
-    "format": "biome format . --write",
-    "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r --workspace-concurrency=1 test",
-    "test:unit": "pnpm -r test:unit",
-    "test:integration": "pnpm -r --workspace-concurrency=1 test:integration",
-    "test:changed": "pnpm -r test:changed",
+    "build": "bash scripts/with-node-version.sh corepack pnpm -r build && cp -r packages/web/dist packages/server/dist/public",
+    "lint": "bash scripts/with-node-version.sh corepack pnpm exec biome check .",
+    "format": "bash scripts/with-node-version.sh corepack pnpm exec biome format . --write",
+    "typecheck": "bash scripts/with-node-version.sh corepack pnpm -r typecheck",
+    "test": "bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test",
+    "test:unit": "bash scripts/with-node-version.sh corepack pnpm -r test:unit",
+    "test:integration": "bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test:integration",
+    "test:changed": "bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test:changed",
+    "verify:changed": "bash scripts/verify.sh changed",
+    "verify:full": "bash scripts/verify.sh full",
+    "preflight": "bash scripts/with-node-version.sh bash scripts/preflight.sh --strict",
+    "capabilities": "bash scripts/with-node-version.sh bash scripts/capabilities.sh",
     "fixture:followup-review": "bash scripts/with-node-version.sh tsx packages/server/src/scripts/inline-followup-review-fixture.ts",
     "fixture:inline-followup-review": "bash scripts/with-node-version.sh tsx packages/server/src/scripts/inline-followup-review-fixture.ts",
-    "otter:check": "tsx scripts/otter-check.ts",
-    "recompute:entity-hotness": "tsx scripts/recompute-entity-hotness.ts",
-    "worktree:create": "tsx scripts/worktree.ts create",
-    "worktree:remove": "tsx scripts/worktree.ts remove",
-    "worktree:list": "tsx scripts/worktree.ts list",
+    "otter:check": "bash scripts/with-node-version.sh tsx scripts/otter-check.ts",
+    "recompute:entity-hotness": "bash scripts/with-node-version.sh tsx scripts/recompute-entity-hotness.ts",
+    "worktree:create": "bash scripts/with-node-version.sh tsx scripts/worktree.ts create",
+    "worktree:remove": "bash scripts/with-node-version.sh tsx scripts/worktree.ts remove",
+    "worktree:list": "bash scripts/with-node-version.sh tsx scripts/worktree.ts list",
     "prepare": "husky"
   },
   "devDependencies": {
@@ -28,9 +38,6 @@
     "husky": "^9.1.7",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": ["better-sqlite3", "@biomejs/biome", "esbuild"]
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.0"
