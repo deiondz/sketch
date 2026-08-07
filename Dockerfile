@@ -12,7 +12,7 @@ RUN corepack enable && corepack install --global pnpm@10.33.0
 WORKDIR /app
 
 # Copy workspace config first for better layer caching
-COPY pnpm-workspace.yaml pnpm-lock.yaml package.json .npmrc ./
+COPY pnpm-workspace.yaml pnpm-lock.yaml package.json .npmrc .node-version ./
 COPY packages/server/package.json packages/server/
 COPY packages/web/package.json packages/web/
 COPY packages/shared/package.json packages/shared/
