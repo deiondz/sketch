@@ -8,6 +8,8 @@ data
 !packages/*/README.md
 .github
 .husky
-scripts
+scripts/*
+!scripts/require-node-version.sh
+!scripts/with-node-version.sh
 *.test.ts
 *.test.js
