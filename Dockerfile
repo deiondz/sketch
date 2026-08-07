@@ -17,6 +17,7 @@ COPY packages/server/package.json packages/server/
 COPY packages/web/package.json packages/web/
 COPY packages/shared/package.json packages/shared/
 COPY packages/ui/package.json packages/ui/
+COPY scripts/require-node-version.sh scripts/with-node-version.sh scripts/
 
 RUN pnpm install --frozen-lockfile
 
