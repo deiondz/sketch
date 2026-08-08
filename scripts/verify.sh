@@ -34,8 +34,8 @@ while IFS= read -r path; do
   [[ -n "$path" ]] && changed_files+=("$path")
 done < <(
   {
-    git diff --name-only --diff-filter=ACMR
-    git diff --cached --name-only --diff-filter=ACMR
+    git diff --name-only --diff-filter=ACMRD
+    git diff --cached --name-only --diff-filter=ACMRD
     git ls-files --others --exclude-standard
   } | sort -u
 )
@@ -67,18 +67,20 @@ for path in "${changed_files[@]}"; do
 
   case "$path" in
     *.ts|*.tsx|*.js|*.jsx|*.json|*.css)
-      lint_targets+=("$path")
+      if [[ -f "$path" ]]; then
+        lint_targets+=("$path")
+      fi
       ;;
   esac
 
   case "$path" in
-    packages/*/src/*|packages/*/package.json|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig*.json|scripts/*|.husky/*|.github/workflows/*)
+    packages/*/src/*|packages/*/package.json|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig*.json|packages/*/tsconfig*.json|packages/*/*.config.*|*.config.*|scripts/*|.node-version|.npmrc|.husky/*|.github/workflows/*)
       code_changed=1
       ;;
   esac
 
   case "$path" in
-    packages/*/src/*|packages/*/package.json|package.json|pnpm-lock.yaml|scripts/*)
+    packages/*/src/*|packages/*/package.json|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig*.json|packages/*/tsconfig*.json|packages/*/*.config.*|*.config.*|scripts/*|.node-version|.npmrc|.husky/*)
       test_or_source_changed=1
       ;;
   esac

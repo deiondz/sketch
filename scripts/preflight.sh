@@ -19,9 +19,33 @@ while [[ $# -gt 0 ]]; do
 done
 
 required_node="$(tr -d 'v[:space:]' < "$repo_root/.node-version")"
+required_major="${required_node%%.*}"
 current_node="$(node -p 'process.versions.node' 2>/dev/null || true)"
 node_status="ok"
-if [[ "$current_node" != "$required_node" && "$current_node" != "$required_node".* ]]; then
+version_at_least_required() {
+  local current="$1"
+  local current_major current_minor current_patch required_minor required_patch
+
+  IFS=. read -r current_major current_minor current_patch <<< "${current%%-*}"
+  IFS=. read -r _ required_minor required_patch <<< "$required_node"
+  current_patch="${current_patch:-0}"
+  required_patch="${required_patch:-0}"
+
+  [[ "$current_major" =~ ^[0-9]+$ ]] || return 1
+  [[ "$current_minor" =~ ^[0-9]+$ ]] || return 1
+  [[ "$current_patch" =~ ^[0-9]+$ ]] || return 1
+  [[ "$required_major" =~ ^[0-9]+$ ]] || return 1
+  [[ "$required_minor" =~ ^[0-9]+$ ]] || return 1
+  [[ "$required_patch" =~ ^[0-9]+$ ]] || return 1
+
+  ((
+    10#$current_major == 10#$required_major &&
+    (10#$current_minor > 10#$required_minor ||
+      (10#$current_minor == 10#$required_minor && 10#$current_patch >= 10#$required_patch))
+  ))
+}
+
+if ! version_at_least_required "$current_node"; then
   node_status="mismatch"
 fi
 

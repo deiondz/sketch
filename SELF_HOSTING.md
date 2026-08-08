@@ -4,8 +4,8 @@ Sketch runs as a single Node.js process — the API server and web UI are served
 
 ## Prerequisites
 
-- **Node.js 24+** (LTS)
-- **pnpm** (`npm install -g pnpm`)
+- **Node.js 24.11.0 through 24.x**
+- **Corepack** (included with Node.js; provides pnpm 10.33.0)
 - **build-essential** (Linux) or Xcode CLI tools (macOS) — needed for native modules
 
 ## Quick Start
@@ -14,9 +14,10 @@ Sketch runs as a single Node.js process — the API server and web UI are served
 git clone https://github.com/canvasxai/sketch.git
 cd sketch
 cp .env.example .env
-pnpm install
-pnpm build
-node packages/server/dist/index.js
+bash scripts/install.sh --frozen-lockfile
+bash scripts/with-node-version.sh corepack pnpm preflight
+bash scripts/with-node-version.sh corepack pnpm build
+bash scripts/with-node-version.sh node packages/server/dist/index.js
 ```
 
 Open `http://localhost:3000` — the onboarding wizard will walk you through creating an admin account, naming your bot, connecting channels, and configuring an LLM provider.
@@ -40,7 +41,7 @@ LLM credentials, Slack tokens, and WhatsApp pairing are configured through the w
 
 ## Production Deployment
 
-The agent runtime's Grep and Glob tools use the ripgrep binary vendored through npm via `@vscode/ripgrep`. `pnpm install` selects the right platform build automatically, and `node_modules` must remain on disk next to the built `dist/`; do not deploy `dist/` alone.
+The agent runtime's Grep and Glob tools use the ripgrep binary vendored through npm via `@vscode/ripgrep`. `bash scripts/install.sh --frozen-lockfile` selects the right platform build automatically, and `node_modules` must remain on disk next to the built `dist/`; do not deploy `dist/` alone.
 
 ### systemd Service
 
@@ -95,8 +96,8 @@ Caddy will automatically obtain and renew TLS certificates via Let's Encrypt. Ma
 ```bash
 cd /opt/sketch
 git pull
-pnpm install
-pnpm build
+bash scripts/install.sh --frozen-lockfile
+bash scripts/with-node-version.sh corepack pnpm build
 sudo systemctl restart sketch
 ```
 

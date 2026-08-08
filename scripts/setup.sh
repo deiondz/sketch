@@ -23,6 +23,8 @@ REPO_URL="https://github.com/canvasxai/sketch.git"
 INSTALL_DIR="$HOME/sketch"
 DATA_DIR="$HOME/.sketch/data"
 NODE_MAJOR=24
+NODE_MIN_MINOR=11
+NODE_MIN_PATCH=0
 PNPM_VERSION=10.33.0
 PORT=3000
 
@@ -47,9 +49,23 @@ detect_os() {
 
 node_version_ok() {
   if ! command_exists node; then return 1; fi
-  local ver
-  ver=$(node -v | sed 's/^v//' | cut -d. -f1)
-  [ "$ver" = "$NODE_MAJOR" ]
+  local ver major minor patch
+  ver=$(node -p 'process.versions.node' 2>/dev/null || true)
+  IFS=. read -r major minor patch <<< "${ver%%-*}"
+  patch="${patch:-0}"
+  [[ "$major" == "$NODE_MAJOR" ]] || return 1
+  [[ "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]] || return 1
+  (( minor > NODE_MIN_MINOR || (minor == NODE_MIN_MINOR && patch >= NODE_MIN_PATCH) ))
+}
+
+activate_homebrew_node() {
+  local prefix
+  prefix="$(brew --prefix "node@$NODE_MAJOR" 2>/dev/null || true)"
+  if [ -z "$prefix" ] || [ ! -x "$prefix/bin/node" ]; then
+    fail "Homebrew node@$NODE_MAJOR is not installed"
+  fi
+  export PATH="$prefix/bin:$PATH"
+  hash -r 2>/dev/null || true
 }
 
 setup_pnpm() {
@@ -87,10 +103,13 @@ install_macos() {
   fi
 
   # Node.js
-  if ! node_version_ok; then
+  if ! brew list --versions "node@$NODE_MAJOR" >/dev/null 2>&1; then
     info "Installing Node.js $NODE_MAJOR via Homebrew..."
     brew install "node@$NODE_MAJOR"
-    brew link --overwrite "node@$NODE_MAJOR" 2>/dev/null || true
+  fi
+  activate_homebrew_node
+  if ! node_version_ok; then
+    fail "Homebrew node@$NODE_MAJOR is not Node.js ${NODE_MAJOR}.${NODE_MIN_MINOR} or newer"
   fi
   ok "Node.js $(node -v)"
 
@@ -122,6 +141,9 @@ install_linux() {
     fnm default "$NODE_MAJOR"
     eval "$(fnm env)"
   fi
+  if ! node_version_ok; then
+    fail "Node.js $NODE_MAJOR.$NODE_MIN_MINOR or newer is required"
+  fi
   ok "Node.js $(node -v)"
 
   setup_pnpm
@@ -151,7 +173,7 @@ setup_repo() {
 build() {
   info "Installing dependencies..."
   cd "$INSTALL_DIR"
-  bash scripts/with-node-version.sh corepack pnpm install --frozen-lockfile
+  bash scripts/install.sh --frozen-lockfile
 
   info "Building..."
   bash scripts/with-node-version.sh corepack pnpm build
@@ -254,12 +276,14 @@ start_systemd() {
 
 setup_pm2() {
   cd "$INSTALL_DIR"
+  local node_path
+  node_path="$(command -v node)"
 
   # Stop existing instance if running
   pm2 delete sketch 2>/dev/null || true
 
   info "Starting Sketch via pm2..."
-  pm2 start packages/server/dist/index.js --name sketch
+  pm2 start packages/server/dist/index.js --name sketch --interpreter "$node_path"
 
   # Configure pm2 to start on boot
   pm2 save

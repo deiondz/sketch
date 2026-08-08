@@ -3,7 +3,7 @@
   "license": "Elastic-2.0",
   "packageManager": "pnpm@10.33.0",
   "engines": {
-    "node": "24.x",
+    "node": ">=24.11.0 <25",
     "pnpm": "10.33.0"
   },
   "scripts": {
@@ -15,7 +15,7 @@
     "lint": "bash scripts/with-node-version.sh corepack pnpm exec biome check .",
     "format": "bash scripts/with-node-version.sh corepack pnpm exec biome format . --write",
     "typecheck": "bash scripts/with-node-version.sh corepack pnpm -r typecheck",
-    "test": "bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test",
+    "test": "bash scripts/with-node-version.sh corepack pnpm exec tsx --test scripts/workflow.test.ts && bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test",
     "test:unit": "bash scripts/with-node-version.sh corepack pnpm -r test:unit",
     "test:integration": "bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test:integration",
     "test:changed": "bash scripts/with-node-version.sh corepack pnpm -r --workspace-concurrency=1 test:changed",

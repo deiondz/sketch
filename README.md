@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-blue?style=for-the-badge" alt="Elastic License 2.0" /></a>
   <img src="https://img.shields.io/github/v/tag/canvasxai/sketch?style=for-the-badge&label=version&color=green" alt="version" />
-  <img src="https://img.shields.io/badge/node-24%2B-brightgreen?style=for-the-badge" alt="Node 24+" />
+  <img src="https://img.shields.io/badge/node-24.11%2B-brightgreen?style=for-the-badge" alt="Node 24.11+" />
   <a href="https://github.com/canvasxai/sketch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/canvasxai/sketch/ci.yml?style=for-the-badge&label=CI" alt="CI" /></a>
   <a href="https://github.com/canvasxai/sketch/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen?style=for-the-badge" alt="PRs Welcome" /></a>
   <a href="https://getsketch.ai/discord"><img src="https://img.shields.io/badge/Discord-Join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" /></a>
@@ -49,14 +49,15 @@ Think of it as giving your entire org a shared AI teammate — one that remember
 
 ## Quick Start
 
-Requires **Node.js 24+** and **pnpm**. That's it.
+Requires **Node.js 24.11.0 through 24.x**. pnpm 10.33.0 is supplied by Corepack; do not install pnpm globally.
 
 ```bash
 git clone https://github.com/canvasxai/sketch.git
 cd sketch
-pnpm install
+bash scripts/install.sh --frozen-lockfile
 cp .env.example .env
-pnpm dev
+bash scripts/with-node-version.sh corepack pnpm preflight
+bash scripts/with-node-version.sh corepack pnpm dev
 ```
 
 Open `http://localhost:3000` — the onboarding wizard walks you through Slack/WhatsApp setup, API keys, and your first conversation.
@@ -100,7 +101,7 @@ See the full [Self-Hosting Guide](SELF_HOSTING.md) for production deployment wit
 
 | What           | How                            |
 |----------------|--------------------------------|
-| Runtime        | Node.js 24, TypeScript         |
+| Runtime        | Node.js 24.11+, TypeScript     |
 | Agent brain    | Claude                         |
 | Database       | SQLite (Kysely query builder)  |
 | HTTP           | Hono                           |

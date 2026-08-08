@@ -4,17 +4,18 @@ Thanks for your interest in contributing to Sketch! This guide will help you get
 
 ## Prerequisites
 
-- **Node.js 24+** (LTS)
-- **pnpm** (`npm install -g pnpm`)
+- **Node.js 24.11.0 through 24.x**
+- **Corepack** (included with Node.js; provides pnpm 10.33.0)
 
 ## Dev Setup
 
 ```bash
 git clone https://github.com/canvasxai/sketch.git
 cd sketch
-pnpm install
+bash scripts/install.sh --frozen-lockfile
 cp .env.example .env
-pnpm dev
+bash scripts/with-node-version.sh corepack pnpm preflight
+bash scripts/with-node-version.sh corepack pnpm dev
 ```
 
 Open `http://localhost:3000` — the onboarding wizard will walk you through initial setup.
@@ -52,7 +53,7 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 We use [Vitest](https://vitest.dev/). Run the full suite with:
 
 ```bash
-pnpm test
+bash scripts/with-node-version.sh corepack pnpm test
 ```
 
 ## Quality Checks
@@ -60,10 +61,10 @@ pnpm test
 Before submitting a PR, make sure everything passes:
 
 ```bash
-pnpm lint          # Biome check
-pnpm typecheck     # TypeScript strict mode
-pnpm test          # Vitest
-pnpm build         # Production build
+bash scripts/with-node-version.sh corepack pnpm lint
+bash scripts/with-node-version.sh corepack pnpm typecheck
+bash scripts/with-node-version.sh corepack pnpm test
+bash scripts/with-node-version.sh corepack pnpm build
 ```
 
 ## Pull Request Process
