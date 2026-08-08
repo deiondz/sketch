@@ -72,6 +72,7 @@ import type { QueueManager } from "../queue";
 import type { TaskScheduler } from "../scheduler/service";
 import { transcribeEagerAttachments } from "../transcription/service";
 import { resolveVisionConfigFromAppConfig } from "../vision/service";
+import type { SlackAclEventService } from "./acl-events";
 import { slackApiCall } from "./api";
 import { SlackBot, type SlackFile, type SlackMessage, type SlackMessageHandler } from "./bot";
 import type { SlackEntitySyncService } from "./entity-sync";
@@ -182,6 +183,7 @@ export interface SlackAdapterDeps {
   automationRunsRepo?: ReturnType<typeof createAutomationRunsRepository>;
   inboxMessagesRepo?: InboxMessagesRepository;
   slackEntitySync?: SlackEntitySyncService;
+  slackAclEvents?: SlackAclEventService;
   isInternalSlackUser?: (slackUserId: string, email: string | null) => Promise<boolean>;
   onSlackChannelDiscovered?: () => void;
   recordSlackChannelParticipantJoined?: (channelId: string, slackUserId: string) => Promise<void>;
@@ -373,6 +375,11 @@ export function createConfiguredSlackBot(tokens: { botToken: string; appToken?: 
   });
   slackBot.onMemberLeftChannel(async ({ channelId, slackUserId, teamId }) => {
     await recordSlackChannelParticipantLeft(channelId, slackUserId);
+    try {
+      await deps.slackAclEvents?.handleMemberLeftChannel({ channelId, slackUserId });
+    } catch (error) {
+      logger.warn({ error, channelId, slackUserId }, "Slack ACL revocation on member leave failed");
+    }
     await deps.slackEntitySync?.handleMemberLeftChannel({
       channelId,
       slackUserId,

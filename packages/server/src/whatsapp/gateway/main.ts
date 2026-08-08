@@ -6,6 +6,10 @@ import { serve } from "@hono/node-server";
 import type { proto } from "@whiskeysockets/baileys";
 import { z } from "zod";
 import { loadConfig, validateConfig } from "../../config";
+import {
+  createWhatsAppGroupAclChangeHandler,
+  reconcileActiveWhatsAppGroupAcls,
+} from "../../connectors/whatsapp-salience";
 import { createWhatsAppGroupRepository } from "../../db/repositories/whatsapp-groups";
 import {
   WhatsAppLeaseFenceError,
@@ -88,6 +92,10 @@ export async function runWhatsAppGateway(): Promise<void> {
   let bot: WhatsAppBot | null = null;
   let lastDisconnectStatusCode: number | undefined;
   let lastSocketStatePublication: WhatsAppSocketStatePublication | null = null;
+  const whatsappGroupAclChangeHandler = createWhatsAppGroupAclChangeHandler({ db, logger });
+  void reconcileActiveWhatsAppGroupAcls({ db, logger }).catch((err) =>
+    logger.warn({ err }, "Startup WhatsApp gateway ACL reconciliation failed"),
+  );
   const appNotifier = new WhatsAppGatewayAppNotifier({
     baseUrl: `http://${WHATSAPP_GATEWAY_HOST}:${config.PORT}`,
     token: gatewayHttpToken,
@@ -121,6 +129,7 @@ export async function runWhatsAppGateway(): Promise<void> {
     terminating = true;
     heartbeat?.stop();
     logger.info({ code, reason }, "WhatsApp gateway stopping");
+    await whatsappGroupAclChangeHandler.stop();
     try {
       await bot?.stop();
     } catch (error) {
@@ -154,6 +163,7 @@ export async function runWhatsAppGateway(): Promise<void> {
     db,
     logger,
     groupMetadataStore: groupRepository,
+    onGroupParticipantsChanged: whatsappGroupAclChangeHandler.onGroupParticipantsChanged,
     watchdogEnabled: false,
     authStateFactory: () =>
       createDbAuthState(db, logger, {

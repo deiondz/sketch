@@ -25,8 +25,9 @@ import { createChatAutomationAuthoring } from "./automation/chat-authoring";
 import type { Config } from "./config";
 import { migrateManagedConnectorCredentialsToCanvas } from "./connectors/managed-credential-migration";
 import { ensureSlackConnectorConfig } from "./connectors/slack-provisioning";
-import { archiveAllSlackChannelFiles } from "./connectors/slack-salience";
+import { archiveAllSlackChannelFiles, reconcileSlackChannelAcls } from "./connectors/slack-salience";
 import { startSyncScheduler } from "./connectors/sync";
+import { createWhatsAppGroupAclChangeHandler, reconcileActiveWhatsAppGroupAcls } from "./connectors/whatsapp-salience";
 import { createPricingService } from "./cost/cost-pricing";
 import { OpenRouterPriceMap } from "./cost/openrouter-price-map";
 import { backfillFilesConnectorCredentialEncryption } from "./db/credential-encryption-backfill";
@@ -72,6 +73,7 @@ import { OperationalAlertWorker } from "./operational-alerts/worker";
 import { QueueManager } from "./queue";
 import { TaskScheduler } from "./scheduler/service";
 import { syncFeaturedSkills } from "./skills/sync";
+import { createSlackAclEventService } from "./slack/acl-events";
 import { createConfiguredSlackBot, validateSlackTokens } from "./slack/adapter";
 import type { SlackBot } from "./slack/bot";
 import { createSlackEntitySync } from "./slack/entity-sync";
@@ -388,6 +390,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
   let whatsappSupervisor: WhatsAppGatewaySupervisor | null = null;
   let inProcessWhatsAppLease: InProcessWhatsAppLease | null = null;
   let whatsappBot: WhatsAppBot | null = null;
+  let whatsappGroupAclChangeHandler: ReturnType<typeof createWhatsAppGroupAclChangeHandler> | null = null;
   let whatsapp: WhatsAppSocketFacade;
   const observeInProcessBaileysSocketState = async (
     socketState: "connected" | "disconnected" | "logged-out",
@@ -433,6 +436,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
     if (connect) await whatsappSupervisor.start();
     whatsapp = await createGatewayFacade();
   } else {
+    whatsappGroupAclChangeHandler = createWhatsAppGroupAclChangeHandler({ db, logger });
     inProcessWhatsAppLease = new InProcessWhatsAppLease({
       db,
       config,
@@ -445,6 +449,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
       db,
       logger,
       groupMetadataStore: whatsappGroupsRepo,
+      onGroupParticipantsChanged: whatsappGroupAclChangeHandler.onGroupParticipantsChanged,
       beforeSocketOpen: usesBaileys
         ? async () => {
             await inProcessWhatsAppLease?.acquire();
@@ -811,6 +816,38 @@ export async function createServer(config: Config, options?: CreateServerOptions
   if (backgroundWork && (await settingsRepo.get())?.slack_bot_token) {
     await ensureSlackConnectorConfig({ db, encryptionKey: config.ENCRYPTION_KEY, logger });
   }
+  if (config.SLACK_ENTITY_SYNC && backgroundWork && externalStartup) {
+    void (async () => {
+      const slackConfigs = await db
+        .selectFrom("connector_configs")
+        .select("id")
+        .where("connector_type", "=", "slack")
+        .where("sync_status", "!=", "disabled")
+        .execute();
+      await Promise.all(
+        slackConfigs.map((connector) =>
+          reconcileSlackChannelAcls({
+            db,
+            logger,
+            facade: slackIndexingFacade,
+            connectorConfigId: connector.id,
+            slackEntitySyncEnabled: config.SLACK_ENTITY_SYNC,
+          }),
+        ),
+      );
+    })().catch((err) => logger.warn({ err }, "Startup Slack ACL reconciliation failed"));
+  }
+  if (backgroundWork && externalStartup && !(config.WHATSAPP_RUNTIME_MODE === "gateway" && usesBaileys)) {
+    void reconcileActiveWhatsAppGroupAcls({ db, logger }).catch((err) =>
+      logger.warn({ err }, "Startup WhatsApp ACL reconciliation failed"),
+    );
+  }
+  const slackAclEvents = createSlackAclEventService({
+    db,
+    users,
+    logger,
+    enabled: config.SLACK_ENTITY_SYNC && backgroundWork && externalStartup,
+  });
 
   // 8.7. Fix 2b normalization backfill — populates indexed corroboration columns
   // for pre-migration rows in the background; readers stay on the legacy path
@@ -872,6 +909,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
     inboxMessagesRepo,
     sendDm: sendDirectMessage,
     slackEntitySync,
+    slackAclEvents,
     recordSlackChannelParticipantJoined: (channelId: string, slackUserId: string) =>
       slackMembershipReconciler.recordParticipantJoined(channelId, slackUserId),
     recordSlackChannelParticipantObserved: (channelId: string, slackUserId: string) =>
@@ -1181,6 +1219,7 @@ export async function createServer(config: Config, options?: CreateServerOptions
     }
     await slackMembershipReconciler.stop();
     if (slack) await slack.stop();
+    await whatsappGroupAclChangeHandler?.stop();
     if (whatsappSupervisor) {
       await whatsappSupervisor.shutdown();
     } else {

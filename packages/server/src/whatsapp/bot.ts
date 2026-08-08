@@ -140,6 +140,7 @@ export interface WhatsAppBotConfig {
   onConnectionOpen?: (socketGeneration: number) => Promise<void> | void;
   onConnectionClose?: (statusCode: number | undefined, socketGeneration: number) => Promise<void> | void;
   onLoggedOut?: (socketGeneration: number) => Promise<void> | void;
+  onGroupParticipantsChanged?: () => void;
   watchdogEnabled?: boolean;
   beforeSocketOpen?: () => Promise<void>;
 }
@@ -154,6 +155,7 @@ export class WhatsAppBot {
   private onConnectionOpen?: WhatsAppBotConfig["onConnectionOpen"];
   private onConnectionClose?: WhatsAppBotConfig["onConnectionClose"];
   private onLoggedOut?: WhatsAppBotConfig["onLoggedOut"];
+  private onGroupParticipantsChanged?: WhatsAppBotConfig["onGroupParticipantsChanged"];
   private watchdogEnabled: boolean;
   private beforeSocketOpen?: () => Promise<void>;
   private sock: WASocket | null = null;
@@ -186,6 +188,7 @@ export class WhatsAppBot {
     this.onConnectionOpen = config.onConnectionOpen;
     this.onConnectionClose = config.onConnectionClose;
     this.onLoggedOut = config.onLoggedOut;
+    this.onGroupParticipantsChanged = config.onGroupParticipantsChanged;
     this.watchdogEnabled = config.watchdogEnabled ?? true;
     this.beforeSocketOpen = config.beforeSocketOpen;
   }
@@ -961,7 +964,7 @@ export class WhatsAppBot {
         return;
       }
 
-      await this.refreshGroupMetadata(event.id);
+      if (await this.refreshGroupMetadata(event.id)) this.onGroupParticipantsChanged?.();
     });
   }
 

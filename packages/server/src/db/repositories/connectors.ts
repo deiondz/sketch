@@ -209,6 +209,42 @@ const browseVisibilityPredicate = sql<boolean>`(
 )`;
 
 export function createConnectorRepository(db: Kysely<DB>, encryptionKey?: string) {
+  async function insertAccessScopeMembers(scopeId: string, principals: AccessPrincipalInput[]): Promise<void> {
+    const uniqueMembers = normalizeAccessPrincipals(principals);
+    if (uniqueMembers.length === 0) return;
+    await db
+      .insertInto("access_scope_members")
+      .values(
+        uniqueMembers.map((principal) => ({
+          access_scope_id: scopeId,
+          principal_type: principal.type,
+          principal_value: principal.value,
+        })),
+      )
+      .onConflict((oc) => oc.columns(["access_scope_id", "principal_type", "principal_value"]).doNothing())
+      .execute();
+  }
+
+  async function deleteAccessScopeMembers(
+    scopeId: string,
+    principals: AccessPrincipalInput[],
+  ): Promise<Record<AccessPrincipal["type"], number>> {
+    const deleted = { email: 0, phone: 0, slack_user: 0, whatsapp_lid: 0 };
+    const uniqueMembers = normalizeAccessPrincipals(principals);
+    for (const type of ["email", "phone", "slack_user", "whatsapp_lid"] as const) {
+      const values = uniqueMembers.filter((principal) => principal.type === type).map((principal) => principal.value);
+      if (values.length === 0) continue;
+      const result = await db
+        .deleteFrom("access_scope_members")
+        .where("access_scope_id", "=", scopeId)
+        .where("principal_type", "=", type)
+        .where("principal_value", "in", values)
+        .executeTakeFirst();
+      deleted[type] = Number(result.numDeletedRows);
+    }
+    return deleted;
+  }
+
   return {
     /** List all connector configs. */
     async listConfigs() {
@@ -603,52 +639,61 @@ export function createConnectorRepository(db: Kysely<DB>, encryptionKey?: string
       connectorConfigId: string,
       scope: { scopeType: string; providerScopeId: string; label: string; members: AccessPrincipalInput[] },
     ): Promise<string> {
-      const existing = await db
+      const upsert = async (trx: Kysely<DB>): Promise<string> => {
+        const existing = await trx
+          .selectFrom("access_scopes")
+          .select("id")
+          .where("connector_config_id", "=", connectorConfigId)
+          .where("provider_scope_id", "=", scope.providerScopeId)
+          .executeTakeFirst();
+
+        let scopeId: string;
+        if (existing) {
+          scopeId = existing.id;
+          await trx
+            .updateTable("access_scopes")
+            .set({ scope_type: scope.scopeType, label: scope.label })
+            .where("id", "=", scopeId)
+            .execute();
+        } else {
+          scopeId = randomUUID();
+          await trx
+            .insertInto("access_scopes")
+            .values({
+              id: scopeId,
+              connector_config_id: connectorConfigId,
+              scope_type: scope.scopeType,
+              provider_scope_id: scope.providerScopeId,
+              label: scope.label,
+            })
+            .execute();
+        }
+
+        await trx.deleteFrom("access_scope_members").where("access_scope_id", "=", scopeId).execute();
+        await createConnectorRepository(trx, encryptionKey).insertAccessScopeMembers(scopeId, scope.members);
+        return scopeId;
+      };
+      return db.isTransaction ? upsert(db) : db.transaction().execute(upsert);
+    },
+
+    async findAccessScopeByProvider(connectorType: string, scopeType: string, providerScopeId: string) {
+      return db
         .selectFrom("access_scopes")
-        .select("id")
-        .where("connector_config_id", "=", connectorConfigId)
-        .where("provider_scope_id", "=", scope.providerScopeId)
+        .innerJoin("connector_configs", "connector_configs.id", "access_scopes.connector_config_id")
+        .select(["access_scopes.id", "access_scopes.connector_config_id as connectorConfigId"])
+        .where("connector_configs.connector_type", "=", connectorType)
+        .where("connector_configs.sync_status", "!=", "disabled")
+        .where("access_scopes.scope_type", "=", scopeType)
+        .where("access_scopes.provider_scope_id", "=", providerScopeId)
         .executeTakeFirst();
+    },
 
-      let scopeId: string;
-      if (existing) {
-        scopeId = existing.id;
-        await db
-          .updateTable("access_scopes")
-          .set({ scope_type: scope.scopeType, label: scope.label })
-          .where("id", "=", scopeId)
-          .execute();
-      } else {
-        scopeId = randomUUID();
-        await db
-          .insertInto("access_scopes")
-          .values({
-            id: scopeId,
-            connector_config_id: connectorConfigId,
-            scope_type: scope.scopeType,
-            provider_scope_id: scope.providerScopeId,
-            label: scope.label,
-          })
-          .execute();
-      }
+    async deleteAccessScopeMembers(scopeId: string, principals: AccessPrincipalInput[]) {
+      return deleteAccessScopeMembers(scopeId, principals);
+    },
 
-      // Replace members
-      await db.deleteFrom("access_scope_members").where("access_scope_id", "=", scopeId).execute();
-      const uniqueMembers = normalizeAccessPrincipals(scope.members);
-      if (uniqueMembers.length > 0) {
-        await db
-          .insertInto("access_scope_members")
-          .values(
-            uniqueMembers.map((principal) => ({
-              access_scope_id: scopeId,
-              principal_type: principal.type,
-              principal_value: principal.value,
-            })),
-          )
-          .execute();
-      }
-
-      return scopeId;
+    async insertAccessScopeMembers(scopeId: string, principals: AccessPrincipalInput[]) {
+      return insertAccessScopeMembers(scopeId, principals);
     },
 
     /** Set the access scope FK on an indexed file. */

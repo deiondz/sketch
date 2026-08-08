@@ -401,7 +401,8 @@ describe("slack/adapter", () => {
         handleMemberLeftChannel: vi.fn().mockResolvedValue(undefined),
         observeMessage: vi.fn().mockResolvedValue(undefined),
       };
-      const deps = { ...makeDeps(), slackEntitySync: entitySync } as unknown as SlackAdapterDeps;
+      const slackAclEvents = { handleMemberLeftChannel: vi.fn().mockResolvedValue(undefined) };
+      const deps = { ...makeDeps(), slackEntitySync: entitySync, slackAclEvents } as unknown as SlackAdapterDeps;
       createConfiguredSlackBot({ botToken: "xoxb-test", appToken: "xapp-test" }, deps);
 
       const teamJoin = mockBotInstance.onTeamJoin.mock.calls[0]?.[0] as (event: unknown) => Promise<void>;
@@ -446,6 +447,7 @@ describe("slack/adapter", () => {
         channelId: "C1",
         slackUserId: "U1",
       });
+      expect(slackAclEvents.handleMemberLeftChannel).toHaveBeenCalledWith({ channelId: "C1", slackUserId: "U1" });
     });
 
     it("does not hold the Slack event handler open for a full bot-join crawl", async () => {

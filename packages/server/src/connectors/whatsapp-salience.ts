@@ -27,6 +27,7 @@ import {
 
 export const DEFAULT_WHATSAPP_SALIENCE_BATCH_LIMIT = 50;
 export const WHATSAPP_EMISSION_REFRESH_DAYS = 7;
+const WHATSAPP_ACL_EVENT_DEBOUNCE_MS = 250;
 
 const PROMPT_VERSION = "whatsapp-salience-v1";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -765,4 +766,47 @@ export async function reconcileWhatsAppGroupAcls(options: {
 
   options.logger.info({ scopesRefreshed, scopesArchived, filesArchived }, "Reconciled WhatsApp group ACLs");
   return { scopesRefreshed, scopesArchived, filesArchived };
+}
+
+export async function reconcileActiveWhatsAppGroupAcls(options: { db: Kysely<DB>; logger: Logger }): Promise<void> {
+  const config = await options.db
+    .selectFrom("connector_configs")
+    .select("id")
+    .where("connector_type", "=", "whatsapp")
+    .where("sync_status", "!=", "disabled")
+    .executeTakeFirst();
+  if (config) await reconcileWhatsAppGroupAcls({ ...options, connectorConfigId: config.id });
+}
+
+export function createWhatsAppGroupAclChangeHandler(options: {
+  db: Kysely<DB>;
+  logger: Logger;
+}): { onGroupParticipantsChanged: () => void; stop: () => Promise<void> } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight = Promise.resolve();
+  let stopped = false;
+
+  const onGroupParticipantsChanged = () => {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      if (stopped) return;
+      inFlight = inFlight
+        .then(() => reconcileActiveWhatsAppGroupAcls(options))
+        .catch((err) => {
+          options.logger.warn({ err }, "WhatsApp ACL reconciliation after participant change failed");
+        });
+    }, WHATSAPP_ACL_EVENT_DEBOUNCE_MS);
+  };
+
+  return {
+    onGroupParticipantsChanged,
+    async stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      await inFlight;
+    },
+  };
 }

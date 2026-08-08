@@ -49,6 +49,11 @@ vi.mock("./connectors/managed-credential-migration", () => ({
   migrateManagedConnectorCredentialsToCanvas: vi.fn(),
 }));
 
+vi.mock("./connectors/slack-salience", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./connectors/slack-salience")>();
+  return { ...actual, reconcileSlackChannelAcls: vi.fn() };
+});
+
 vi.mock("./managed-members", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./managed-members")>();
   return {
@@ -127,6 +132,19 @@ describe("bootstrap", () => {
     await vi.waitFor(async () => {
       await expect(h.db.selectFrom("user_entity_link_sweep_runs").selectAll().execute()).resolves.toHaveLength(1);
     });
+  });
+
+  it("reconciles Slack ACLs once during startup", async () => {
+    const { reconcileSlackChannelAcls } = await import("./connectors/slack-salience");
+
+    await boot({
+      BOOTSTRAP_ADMIN_EMAIL: "admin@example.com",
+      BOOTSTRAP_ADMIN_PASSWORD_HASH: "password-hash",
+      BOOTSTRAP_SLACK_BOT_TOKEN: "xoxb-test",
+      SLACK_ENTITY_SYNC: true,
+    });
+
+    await vi.waitFor(() => expect(reconcileSlackChannelAcls).toHaveBeenCalledOnce());
   });
 
   it("seeds the bootstrap admin domain before Slack classification on first boot", async () => {

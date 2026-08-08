@@ -769,6 +769,38 @@ describe("WhatsAppBot group metadata persistence", () => {
     expect(stored?.description).toBe("Updated desc");
   });
 
+  it("notifies ACL reconciliation after participant metadata is persisted", async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+    const onGroupParticipantsChanged = vi.fn();
+    const bot = new WhatsAppBot({
+      db,
+      logger: createTestLogger(),
+      groupMetadataStore: createWhatsAppGroupRepository(db),
+      onGroupParticipantsChanged,
+    });
+    const groupMetadata = vi.fn().mockResolvedValue({ subject: "Changed Group", desc: null, participants: [] });
+    (
+      bot as unknown as {
+        sock: {
+          groupMetadata: typeof groupMetadata;
+          ev: { on: (event: string, handler: (...args: unknown[]) => void) => void };
+        };
+      }
+    ).sock = {
+      groupMetadata,
+      ev: {
+        on: (event, handler) => {
+          handlers.set(event, handler as (...args: unknown[]) => Promise<void>);
+        },
+      },
+    };
+
+    (bot as unknown as { registerGroupEventHandlers: () => void }).registerGroupEventHandlers();
+    await handlers.get("group-participants.update")?.({ id: "group@g.us" });
+
+    expect(onGroupParticipantsChanged).toHaveBeenCalledOnce();
+  });
+
   it("does not throw when group metadata refresh fails during event handling", async () => {
     const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
     const bot = new WhatsAppBot({

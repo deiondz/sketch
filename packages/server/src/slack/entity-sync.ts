@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type Kysely, type Selectable, sql } from "kysely";
+import { createConnectorRepository } from "../db/repositories/connectors";
 import {
   type SlackRosterProof,
   type SlackUserProfile,
@@ -8,6 +9,7 @@ import {
 } from "../db/repositories/slack-entity-sync";
 import type { DB, SlackSyncRunsTable, SlackUserSyncStateTable } from "../db/schema";
 import type { Logger } from "../logger";
+import { accessPrincipalsFromRoster } from "./identity-resolution";
 import type { SlackIndexingChannel, SlackIndexingPage, SlackIndexingUser } from "./indexing-facade";
 
 const BACKFILL_RUN_TYPE = "backfill";
@@ -48,6 +50,7 @@ export type SlackEntityChannelJoinEvent = {
 
 export type SlackEntityMemberJoinEvent = SlackEntityChannelJoinEvent & {
   slackUserId: string;
+  isBot?: boolean;
 };
 
 export type SlackEntityMessageObservation = {
@@ -574,13 +577,19 @@ export function createSlackEntitySync(deps: SlackEntitySyncDeps): SlackEntitySyn
     connection: SlackEntitySyncConnection,
     slackUserId: string,
     facade: SlackEntitySyncFacade,
-  ): Promise<void> {
+  ): Promise<SlackUserProfile | null> {
     const fetchedAt = now();
-    const user = await facade.getUserInfo(slackUserId, { fresh: true });
+    let user: SlackIndexingUser;
+    try {
+      user = await facade.getUserInfo(slackUserId, { fresh: true });
+    } catch {
+      return null;
+    }
     await assertActiveConnection(connection);
     const profile = profileFromUser(user, connection.teamId, fetchedAt);
-    if (!profile || profile.isBot) return;
+    if (!profile || profile.isBot) return profile;
     await upsertSlackPersonEntity(deps.db, profile, { logger: deps.logger });
+    return profile;
   }
 
   async function assertActiveConnection(connection: SlackEntitySyncConnection): Promise<void> {
@@ -685,7 +694,7 @@ export function createSlackEntitySync(deps: SlackEntitySyncDeps): SlackEntitySyn
   }
 
   async function handleMemberJoinedChannel(event: SlackEntityMemberJoinEvent): Promise<void> {
-    if (!deps.enabled) return;
+    if (!deps.enabled || event.isBot) return;
     const connection = await resolveEventConnection(event.teamId);
     if (!connection) return;
     try {
@@ -693,7 +702,52 @@ export function createSlackEntitySync(deps: SlackEntitySyncDeps): SlackEntitySyn
       await deps.db.transaction().execute(async (trx) => {
         await markRosterSeenInTransaction(trx, connection.teamId, event.slackUserId, seenAt);
       });
-      await upsertFetchedUser(connection, event.slackUserId, facadeForConnection(connection));
+      const profile = await upsertFetchedUser(connection, event.slackUserId, facadeForConnection(connection));
+      const scope = await createConnectorRepository(deps.db).findAccessScopeByProvider(
+        "slack",
+        "slack_channel",
+        event.channelId,
+      );
+      if (scope) {
+        let accessPrincipals = profile
+          ? profile.isBot || profile.deleted
+            ? []
+            : accessPrincipalsFromRoster({
+                channelId: event.channelId,
+                channelName: "",
+                participants: [
+                  {
+                    slackUserId: event.slackUserId,
+                    displayName: profile.name,
+                    kind: "external",
+                    email: null,
+                  },
+                ],
+              })
+          : [{ type: "slack_user" as const, value: event.slackUserId }];
+        if (profile && !profile.isBot && !profile.deleted) {
+          const user = await deps.db
+            .selectFrom("users")
+            .select(["email"])
+            .where("slack_user_id", "=", event.slackUserId)
+            .executeTakeFirst();
+          if (user?.email) {
+            accessPrincipals = accessPrincipalsFromRoster({
+              channelId: event.channelId,
+              channelName: "",
+              participants: [
+                {
+                  slackUserId: event.slackUserId,
+                  displayName: profile.name,
+                  kind: "teammate",
+                  email: user.email,
+                },
+              ],
+            });
+          }
+        }
+        await createConnectorRepository(deps.db).insertAccessScopeMembers(scope.id, accessPrincipals);
+      }
       deps.logger.info(
         { teamId: connection.teamId, channelId: event.channelId, slackUserId: event.slackUserId },
         "Applied Slack member join entity refresh",
