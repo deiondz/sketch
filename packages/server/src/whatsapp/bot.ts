@@ -300,6 +300,8 @@ export class WhatsAppBot {
         if (connection === "close") {
           const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
           const errorMsg = lastDisconnect?.error?.message ?? "";
+          /** Pairing sockets close through here, not the reconnect handler, so liveness must drop here too. */
+          this.socketLive = false;
           if (!this.stopping) await this.onConnectionClose?.(statusCode, this.activeSocketGeneration);
 
           if (statusCode === DisconnectReason.restartRequired) {
@@ -701,6 +703,11 @@ export class WhatsAppBot {
           );
           /** Otherwise it logs "forcing reconnect" every 30 minutes while reconnect is deliberately paused. */
           this.stopWatchdog();
+          /**
+           * A shorter attempt already in flight would fire long before the hour is up, so the pause
+           * has to replace it rather than queue behind it.
+           */
+          this.clearReconnectTimer();
           this.scheduleReconnect(QUARANTINE_PAUSE_MS, socketGeneration, this.reconnectAttempt + 1);
           return;
         }

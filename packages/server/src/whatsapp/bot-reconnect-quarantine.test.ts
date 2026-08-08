@@ -185,6 +185,21 @@ describe("WhatsApp reconnect backoff and quarantine", () => {
     expect(bot.isConnected).toBe(false);
   });
 
+  /**
+   * Pairing sockets close through the pairing listener rather than the reconnect handler. Missing
+   * that path left liveness stuck true after a drop — the same dishonest state, reintroduced by
+   * the very change meant to remove it.
+   */
+  it("drops liveness when a paired socket closes", async () => {
+    const bot = createBot();
+    const internals = bot as unknown as { socketLive: boolean };
+    internals.socketLive = true;
+
+    await bot.stop();
+
+    expect(bot.isConnected).toBe(false);
+  });
+
   /** A real logout is the one case where the credentials genuinely have to go. */
   it("still clears credentials on a real logout", async () => {
     const bot = createBot();
