@@ -273,6 +273,46 @@ describe("createWhatsAppGroupRepository", () => {
     await expect(repo.getMemberLabel("123@g.us", "+15551234567")).resolves.toBeUndefined();
   });
 
+  /**
+   * A caller whose socket died mid-resolution can resume after a newer roster
+   * has committed. Rejecting the older payload inside the transaction is the
+   * only guard that is atomic with the delete.
+   */
+  it("refuses a participant refresh older than the stored roster", async () => {
+    const groupJid = "123@g.us";
+    const logger = { warn: vi.fn() };
+    await repo.upsert({
+      jid: groupJid,
+      name: "Founders",
+      description: null,
+      updated_at: "2026-03-13T10:00:00.000Z",
+    });
+    await repo.refreshParticipants(
+      groupJid,
+      [
+        { participantJid: "15551234567@s.whatsapp.net", phoneE164: "+15551234567", adminRole: null },
+        { participantJid: "15557654321@s.whatsapp.net", phoneE164: "+15557654321", adminRole: null },
+      ],
+      "2026-03-13T12:00:00.000Z",
+    );
+
+    const stale = await repo.refreshParticipants(
+      groupJid,
+      [{ participantJid: "15551234567@s.whatsapp.net", phoneE164: "+15551234567", adminRole: null }],
+      "2026-03-13T11:00:00.000Z",
+      logger,
+    );
+
+    expect(stale.map((row) => row.participant_jid)).toEqual([
+      "15551234567@s.whatsapp.net",
+      "15557654321@s.whatsapp.net",
+    ]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ groupJid }),
+      "Skipped stale WhatsApp group participant refresh",
+    );
+  });
+
   it("keeps an existing participant roster when an empty refresh arrives", async () => {
     const groupJid = "123@g.us";
     const logger = { warn: vi.fn() };

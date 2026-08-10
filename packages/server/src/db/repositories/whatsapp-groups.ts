@@ -359,6 +359,28 @@ export function createWhatsAppGroupRepository(db: Kysely<DB>) {
           return;
         }
 
+        /**
+         * Rejects a payload older than what is already stored, inside the same
+         * transaction that does the delete — the only place the check is
+         * actually atomic with the write. A caller that resolved participants
+         * against a socket which then died can otherwise resume here and
+         * delete members a newer roster already committed. Checking in the
+         * caller narrows that window but cannot close it, and this roster
+         * feeds access decisions, so a lost member is a real access bug.
+         */
+        const newest = await trx
+          .selectFrom("whatsapp_group_participants")
+          .select((eb) => eb.fn.max("last_seen_at").as("last_seen_at"))
+          .where("group_jid", "=", groupJid)
+          .executeTakeFirst();
+        if (newest?.last_seen_at && newest.last_seen_at > lastSeenAt) {
+          logger?.warn(
+            { groupJid, storedCount: participantJids.length, incomingCount: participants.length },
+            "Skipped stale WhatsApp group participant refresh",
+          );
+          return;
+        }
+
         await trx
           .deleteFrom("whatsapp_group_participants")
           .where("group_jid", "=", groupJid)
