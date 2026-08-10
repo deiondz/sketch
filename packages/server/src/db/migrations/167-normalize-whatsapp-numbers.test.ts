@@ -81,6 +81,52 @@ describe("167-normalize-whatsapp-numbers migration", () => {
     expect(await numbers(db)).toEqual({ junk: "not a number", absent: null });
   });
 
+  it("leaves both rows alone when two noncanonical spellings claim one free number", async () => {
+    const db = await seed([
+      { id: "spaced", whatsapp_number: "+91 9101299347" },
+      { id: "dashed", whatsapp_number: "+91-9101299347" },
+    ]);
+
+    await up(db as never);
+
+    expect(await numbers(db)).toEqual({
+      spaced: "+91 9101299347",
+      dashed: "+91-9101299347",
+    });
+  });
+
+  it("picks no winner regardless of row order", async () => {
+    const forward = await seed([
+      { id: "a", whatsapp_number: "+91 9101299347" },
+      { id: "b", whatsapp_number: "+91-9101299347" },
+    ]);
+    const reversed = await seed([
+      { id: "b", whatsapp_number: "+91-9101299347" },
+      { id: "a", whatsapp_number: "+91 9101299347" },
+    ]);
+
+    await up(forward as never);
+    await up(reversed as never);
+
+    expect(await numbers(forward)).toEqual(await numbers(reversed));
+  });
+
+  it("still normalises uncontested numbers alongside a contested pair", async () => {
+    const db = await seed([
+      { id: "spaced", whatsapp_number: "+91 9101299347" },
+      { id: "dashed", whatsapp_number: "+91-9101299347" },
+      { id: "lonely", whatsapp_number: "+91 9667704669" },
+    ]);
+
+    await up(db as never);
+
+    expect(await numbers(db)).toEqual({
+      spaced: "+91 9101299347",
+      dashed: "+91-9101299347",
+      lonely: "+919667704669",
+    });
+  });
+
   it("is safe to run twice", async () => {
     const db = await seed([{ id: "spaced", whatsapp_number: "+91 9101299347" }]);
 

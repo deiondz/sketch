@@ -124,11 +124,19 @@ function createUserRepositoryWithContext(
     },
 
     async findByWhatsappNumber(whatsappNumber: string) {
-      return db
-        .selectFrom("users")
-        .selectAll()
-        .where("whatsapp_number", "in", whatsappNumberLookupValues(whatsappNumber))
-        .executeTakeFirst();
+      /**
+       * Exact match wins before the normalised fallback. A single `in` over both
+       * spellings has no ordering, so with a canonical row and a legacy row both
+       * present it could return either — enough to reject an unrelated edit as a
+       * duplicate of a row the caller never named.
+       */
+      const asGiven = whatsappNumber.trim();
+      const exact = await db.selectFrom("users").selectAll().where("whatsapp_number", "=", asGiven).executeTakeFirst();
+      if (exact) return exact;
+
+      const fallbacks = whatsappNumberLookupValues(whatsappNumber).filter((value) => value !== asGiven);
+      if (fallbacks.length === 0) return undefined;
+      return db.selectFrom("users").selectAll().where("whatsapp_number", "in", fallbacks).executeTakeFirst();
     },
 
     async findByEmail(email: string) {
