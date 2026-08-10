@@ -21,6 +21,7 @@ import { ensureSlackConnectorConfig } from "../connectors/slack-provisioning";
 import type { createChannelRepository } from "../db/repositories/channels";
 import { createConnectorRepository } from "../db/repositories/connectors";
 import type { createSettingsRepository } from "../db/repositories/settings";
+import { isUniqueConstraintError } from "../db/repositories/sub-entities";
 import type { createUserRepository } from "../db/repositories/users";
 import type { createWhatsAppGroupRepository } from "../db/repositories/whatsapp-groups";
 import type { DB } from "../db/schema";
@@ -53,20 +54,6 @@ interface UserRoutesDeps {
   registerManagedMember?: (input: ManagedMemberRegistrationInput) => Promise<unknown>;
   syncManagedMemberMapping?: (input: ManagedMemberRegistrationInput) => Promise<ManagedMemberRegistrationResult>;
   removeManagedMember?: (input: ManagedMemberRemovalInput) => Promise<unknown>;
-}
-
-/**
- * Detects a unique-constraint violation on either dialect.
- *
- * SQLite reports it in the message; Postgres reports SQLSTATE 23505 on the error
- * object. Matching only the SQLite text let a Postgres duplicate escape as a 500
- * instead of the intended 409.
- */
-function isUniqueViolation(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.message.includes("UNIQUE constraint failed")) return true;
-  const code = (err as { code?: unknown }).code;
-  return code === "23505";
 }
 
 const allowedToolsSchema = z.array(z.string().refine(isKnownAgentToolName, "Unknown tool name")).nullable().optional();
@@ -516,7 +503,7 @@ export function userRoutes(users: UserRepo, deps: UserRoutesDeps) {
         201,
       );
     } catch (err: unknown) {
-      if (isUniqueViolation(err)) {
+      if (isUniqueConstraintError(err)) {
         return c.json(
           { error: { code: "CONFLICT", message: "This email or number is already linked to another member" } },
           409,
@@ -754,7 +741,7 @@ export function userRoutes(users: UserRepo, deps: UserRoutesDeps) {
         ...(managedWhatsappMappingStatus ? { managedWhatsappMappingStatus } : {}),
       });
     } catch (err: unknown) {
-      if (isUniqueViolation(err)) {
+      if (isUniqueConstraintError(err)) {
         return c.json(
           { error: { code: "CONFLICT", message: "This email or number is already linked to another member" } },
           409,

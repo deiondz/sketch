@@ -5,7 +5,11 @@ import { isUniqueConstraintError } from "../db/repositories/sub-entities";
 import { createUserRepository } from "../db/repositories/users";
 import { createWhatsAppGroupRepository } from "../db/repositories/whatsapp-groups";
 import type { DB } from "../db/schema";
-import { normalizeWhatsAppIdentityLid, normalizeWhatsAppIdentityPhone } from "../identity-normalization";
+import {
+  normalizeWhatsAppIdentityLid,
+  normalizeWhatsAppIdentityPhone,
+  whatsappNumberLookupValues,
+} from "../identity-normalization";
 import { sanitizeWhatsAppDisplayText } from "./privacy";
 import { phoneE164ToWhatsAppJid } from "./provider";
 
@@ -91,7 +95,7 @@ export async function captureWhatsAppLidForPhone(
       const user = await trx
         .selectFrom("users")
         .select(["id", "whatsapp_lid"])
-        .where("whatsapp_number", "=", phone)
+        .where("whatsapp_number", "in", whatsappNumberLookupValues(phone))
         .executeTakeFirst();
       if (!user || user.whatsapp_lid === normalizedLid) return;
 
@@ -270,7 +274,11 @@ export function createWhatsAppIdentityResolutionService(db: Kysely<DB>) {
     const rows = await db
       .selectFrom("users")
       .select(["id", "name", "whatsapp_number"])
-      .where("whatsapp_number", "in", phones)
+      .where(
+        "whatsapp_number",
+        "in",
+        phones.flatMap((value) => whatsappNumberLookupValues(value)),
+      )
       .orderBy("name", "asc")
       .orderBy("id", "asc")
       .execute();
