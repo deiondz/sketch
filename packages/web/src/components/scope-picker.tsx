@@ -349,6 +349,7 @@ export function GenericScopeEditor({
   connectorId,
   scopeConfig,
   scopeConfigKey,
+  flatScopeShape = "list",
   noun = "items",
   allowEmptySelection = false,
   onBrowsingChange,
@@ -356,6 +357,7 @@ export function GenericScopeEditor({
   connectorId: string;
   scopeConfig: Record<string, unknown>;
   scopeConfigKey?: string;
+  flatScopeShape?: "list" | "map";
   noun?: string;
   allowEmptySelection?: boolean;
   onBrowsingChange?: (browsing: boolean) => void;
@@ -390,8 +392,8 @@ export function GenericScopeEditor({
   const initialSelectedIds = useCallback((): Set<string> => {
     if (!browseData || browseData.type === "async") return new Set();
     const stored = browseData.scopeConfig ?? scopeConfig;
-    return computeSelectedFromScope(browseData, stored, scopeConfigKey);
-  }, [browseData, scopeConfig, scopeConfigKey]);
+    return computeSelectedFromScope(browseData, stored, scopeConfigKey, flatScopeShape);
+  }, [browseData, scopeConfig, scopeConfigKey, flatScopeShape]);
 
   const [selectedIds, setSelectedIds] = useState<Set<string> | null>(null);
   const effectiveIds = selectedIds ?? initialSelectedIds();
@@ -413,7 +415,7 @@ export function GenericScopeEditor({
   const saveMutation = useMutation({
     mutationFn: () => {
       if (!browseData || browseData.type === "async") throw new Error("No browse data");
-      const newScope = buildScopeFromSelection(browseData, effectiveIds, scopeConfigKey);
+      const newScope = buildScopeFromSelection(browseData, effectiveIds, scopeConfigKey, flatScopeShape);
       return api.integrations.updateScope(connectorId, newScope);
     },
     onSuccess: () => {
@@ -455,7 +457,10 @@ export function GenericScopeEditor({
   }
   const storedScope = browseData.scopeConfig ?? scopeConfig;
   const hasNoSavedSelection =
-    !!scopeConfigKey && Object.prototype.hasOwnProperty.call(storedScope, scopeConfigKey) && initIds.size === 0;
+    !allowEmptySelection &&
+    !!scopeConfigKey &&
+    Object.prototype.hasOwnProperty.call(storedScope, scopeConfigKey) &&
+    initIds.size === 0;
 
   return (
     <div className="space-y-4">
@@ -519,11 +524,20 @@ export function computeSelectedFromScope(
   data: BrowseResult,
   scope: Record<string, unknown>,
   flatScopeKey?: string,
+  flatScopeShape: "list" | "map" = "list",
 ): Set<string> {
   const ids = new Set<string>();
 
   if (data.type === "flat" && flatScopeKey && Object.prototype.hasOwnProperty.call(scope, flatScopeKey)) {
-    const scopedIds = new Set((Array.isArray(scope[flatScopeKey]) ? scope[flatScopeKey] : []).filter(isString));
+    const value = scope[flatScopeKey];
+    const scopedIds =
+      flatScopeShape === "map" && value && typeof value === "object" && !Array.isArray(value)
+        ? new Set(
+            Object.entries(value as Record<string, unknown>)
+              .filter(([, enabled]) => enabled === true)
+              .map(([id]) => id),
+          )
+        : new Set((Array.isArray(value) ? value : []).filter(isString));
     for (const id of getAllItemIds(data)) {
       if (scopedIds.has(id)) ids.add(id);
     }
@@ -558,18 +572,21 @@ function isString(value: unknown): value is string {
   return typeof value === "string";
 }
 
-/**
- * Build scope config from selected IDs + browse result shape.
- * Preserves the key names expected by each connector's sync().
- */
+/** Builds a scope-update payload from selected IDs and the browse result shape. */
 export function buildScopeFromSelection(
   data: BrowseResult,
   selectedIds: Set<string>,
   flatScopeKey = "rootPages",
+  flatScopeShape: "list" | "map" = "list",
 ): Record<string, unknown> {
   switch (data.type) {
     case "flat":
-      return { [flatScopeKey]: [...selectedIds] };
+      return {
+        [flatScopeKey]:
+          flatScopeShape === "map"
+            ? Object.fromEntries(data.items.map((item) => [item.id, selectedIds.has(item.id)]))
+            : [...selectedIds],
+      };
     case "nested": {
       const groupIds = new Set<string>();
       const itemIds = new Set<string>();
