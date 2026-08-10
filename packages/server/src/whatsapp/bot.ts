@@ -1039,6 +1039,30 @@ export class WhatsAppBot {
 
       await this.refreshGroupMetadata(event.id);
     });
+
+    /**
+     * Fires when this account joins a group. Without it a new group is only
+     * discovered on the next reconnect or the first message anyone sends, so
+     * a group added to a quiet chat on a long-lived socket stays invisible.
+     * The event already carries full metadata, so persist it directly rather
+     * than spending another groupMetadata query on what we were just handed.
+     */
+    socket.ev.on("groups.upsert", async (groups) => {
+      if (socketGeneration !== this.activeSocketGeneration || socket !== this.sock) {
+        return;
+      }
+
+      const seenAt = new Date().toISOString();
+      for (const meta of groups) {
+        if (!meta?.id) continue;
+        try {
+          this.groupMetaCache.set(meta.id, { meta, expires: Date.now() + GROUP_META_TTL_MS });
+          await this.persistGroupMetadata(meta.id, meta, seenAt);
+        } catch (err) {
+          this.logger.warn({ err, groupJid: meta.id }, "Failed to persist newly joined WhatsApp group");
+        }
+      }
+    });
   }
 
   private async refreshGroupMetadata(groupJid: string): Promise<GroupMetadata | undefined> {
