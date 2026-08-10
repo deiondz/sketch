@@ -395,32 +395,48 @@ export function GenericScopeEditor({
     return computeSelectedFromScope(browseData, stored, scopeConfigKey, flatScopeShape);
   }, [browseData, scopeConfig, scopeConfigKey, flatScopeShape]);
 
-  const [selectedIds, setSelectedIds] = useState<Set<string> | null>(null);
-  const effectiveIds = selectedIds ?? initialSelectedIds();
+  /**
+   * Only the boxes the user actually clicked, and what they set them to.
+   * Everything else follows the live browse result rather than a snapshot
+   * taken when the picker opened — so an item that appears mid-edit shows its
+   * real state instead of a stale one, and never reaches the save payload.
+   * Holding a whole selection here instead would make an item that arrived
+   * after the last refresh look deliberately unticked.
+   */
+  const [overrides, setOverrides] = useState<Map<string, boolean>>(new Map());
+
+  const initIds = initialSelectedIds();
+  const effectiveIds = new Set(initIds);
+  for (const [id, enabled] of overrides) {
+    if (enabled) effectiveIds.add(id);
+    else effectiveIds.delete(id);
+  }
 
   const toggle = (id: string) => {
-    setSelectedIds((prev) => {
-      const base = prev ?? new Set(initialSelectedIds());
-      const next = new Set(base);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+    setOverrides((prev) => {
+      const next = new Map(prev);
+      next.set(id, !(prev.has(id) ? (prev.get(id) as boolean) : initIds.has(id)));
       return next;
     });
   };
 
-  const initIds = initialSelectedIds();
-  const hasChanges =
-    selectedIds !== null && (effectiveIds.size !== initIds.size || [...effectiveIds].some((id) => !initIds.has(id)));
+  const hasChanges = [...overrides].some(([id, enabled]) => initIds.has(id) !== enabled);
 
   const saveMutation = useMutation({
     mutationFn: () => {
       if (!browseData || browseData.type === "async") throw new Error("No browse data");
-      const newScope = buildScopeFromSelection(browseData, effectiveIds, scopeConfigKey, flatScopeShape, initIds);
+      const newScope = buildScopeFromSelection(
+        browseData,
+        effectiveIds,
+        scopeConfigKey,
+        flatScopeShape,
+        new Set(overrides.keys()),
+      );
       return api.integrations.updateScope(connectorId, newScope);
     },
     onSuccess: () => {
       toast.success("Scope updated. Re-sync started.");
-      setSelectedIds(null);
+      setOverrides(new Map());
       queryClient.invalidateQueries({ queryKey: ["integrations"] });
       queryClient.invalidateQueries({ queryKey: ["sync-progress"] });
       queryClient.invalidateQueries({ queryKey: ["file-counts-by-source"] });
@@ -575,19 +591,21 @@ function isString(value: unknown): value is string {
 /**
  * Builds a scope-update payload from selected IDs and the browse result shape.
  *
- * `baselineIds` is the selection the picker was rendered from. For map-shaped
- * scopes it narrows the payload to the boxes the user actually changed, so a
- * save cannot overwrite a decision someone else made while this picker sat
- * open — the server leaves absent keys untouched. Omit it to send every
- * displayed item, which is what the connect dialog wants: there is no prior
- * state to preserve.
+ * `touchedIds` are the boxes the user actually clicked. For map-shaped scopes
+ * the payload is narrowed to exactly those, so a save cannot overwrite a
+ * decision someone else made while this picker sat open — the server leaves
+ * absent keys untouched. Deriving the payload by diffing against a baseline
+ * instead would be wrong: an item that appeared after the picker opened
+ * differs from the user's stale selection and would be sent as an unintended
+ * `false`. Omit it to send every displayed item, which is what the connect
+ * dialog wants — there is no prior state to preserve.
  */
 export function buildScopeFromSelection(
   data: BrowseResult,
   selectedIds: Set<string>,
   flatScopeKey = "rootPages",
   flatScopeShape: "list" | "map" = "list",
-  baselineIds?: Set<string>,
+  touchedIds?: Set<string>,
 ): Record<string, unknown> {
   switch (data.type) {
     case "flat":
@@ -596,7 +614,7 @@ export function buildScopeFromSelection(
           flatScopeShape === "map"
             ? Object.fromEntries(
                 data.items
-                  .filter((item) => !baselineIds || selectedIds.has(item.id) !== baselineIds.has(item.id))
+                  .filter((item) => !touchedIds || touchedIds.has(item.id))
                   .map((item) => [item.id, selectedIds.has(item.id)]),
               )
             : [...selectedIds],
