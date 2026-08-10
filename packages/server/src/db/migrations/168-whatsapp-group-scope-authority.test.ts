@@ -1,14 +1,14 @@
 import SQLite from "better-sqlite3";
 import { Kysely, SqliteDialect } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { down, up } from "./167-whatsapp-group-scope-authority";
+import { down, up } from "./168-whatsapp-group-scope-authority";
 
 type MigrationDb = {
   connector_configs: { id: string; connector_type: string; scope_config: string };
   whatsapp_groups: { jid: string; index_enabled: number };
 };
 
-describe("167-whatsapp-group-scope-authority migration", () => {
+describe("168-whatsapp-group-scope-authority migration", () => {
   let db: Kysely<MigrationDb>;
 
   beforeEach(async () => {
