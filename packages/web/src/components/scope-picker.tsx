@@ -415,7 +415,7 @@ export function GenericScopeEditor({
   const saveMutation = useMutation({
     mutationFn: () => {
       if (!browseData || browseData.type === "async") throw new Error("No browse data");
-      const newScope = buildScopeFromSelection(browseData, effectiveIds, scopeConfigKey, flatScopeShape);
+      const newScope = buildScopeFromSelection(browseData, effectiveIds, scopeConfigKey, flatScopeShape, initIds);
       return api.integrations.updateScope(connectorId, newScope);
     },
     onSuccess: () => {
@@ -572,19 +572,33 @@ function isString(value: unknown): value is string {
   return typeof value === "string";
 }
 
-/** Builds a scope-update payload from selected IDs and the browse result shape. */
+/**
+ * Builds a scope-update payload from selected IDs and the browse result shape.
+ *
+ * `baselineIds` is the selection the picker was rendered from. For map-shaped
+ * scopes it narrows the payload to the boxes the user actually changed, so a
+ * save cannot overwrite a decision someone else made while this picker sat
+ * open — the server leaves absent keys untouched. Omit it to send every
+ * displayed item, which is what the connect dialog wants: there is no prior
+ * state to preserve.
+ */
 export function buildScopeFromSelection(
   data: BrowseResult,
   selectedIds: Set<string>,
   flatScopeKey = "rootPages",
   flatScopeShape: "list" | "map" = "list",
+  baselineIds?: Set<string>,
 ): Record<string, unknown> {
   switch (data.type) {
     case "flat":
       return {
         [flatScopeKey]:
           flatScopeShape === "map"
-            ? Object.fromEntries(data.items.map((item) => [item.id, selectedIds.has(item.id)]))
+            ? Object.fromEntries(
+                data.items
+                  .filter((item) => !baselineIds || selectedIds.has(item.id) !== baselineIds.has(item.id))
+                  .map((item) => [item.id, selectedIds.has(item.id)]),
+              )
             : [...selectedIds],
       };
     case "nested": {

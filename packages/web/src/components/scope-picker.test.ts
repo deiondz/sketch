@@ -36,4 +36,21 @@ describe("flat scope shapes", () => {
       },
     });
   });
+
+  it("sends only the boxes the user changed when a baseline is given", () => {
+    const baseline = new Set(["shown-on@g.us"]);
+    const afterUnticking = new Set<string>();
+
+    expect(buildScopeFromSelection(groups, afterUnticking, "groupIndexing", "map", baseline)).toEqual({
+      groupIndexing: { "shown-on@g.us": false },
+    });
+  });
+
+  it("sends nothing for an untouched picker, so a concurrent change survives", () => {
+    const baseline = new Set(["shown-on@g.us"]);
+
+    expect(buildScopeFromSelection(groups, new Set(baseline), "groupIndexing", "map", baseline)).toEqual({
+      groupIndexing: {},
+    });
+  });
 });

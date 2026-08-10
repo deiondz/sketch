@@ -157,6 +157,24 @@ describe("WhatsApp connector scope API", () => {
     expect(createdConfig?.scope_config).toBe(JSON.stringify({ sliceGapMinutes: 20 }));
   });
 
+  it("refuses a non-empty group selection at create time instead of silently dropping it", async () => {
+    await seedGroup(db, "alpha@g.us", "Alpha");
+
+    for (const scopeConfig of [
+      { groupIndexing: { "alpha@g.us": true } },
+      { groupIndexing: ["alpha@g.us"] },
+      { groupJids: ["alpha@g.us"] },
+    ]) {
+      const res = await app.request("/api/connectors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ connectorType: "whatsapp", authType: "system", credentials: {}, scopeConfig }),
+      });
+      expect(res.status).toBe(400);
+    }
+    await expect(indexFlags(db)).resolves.toEqual({ "alpha@g.us": 0 });
+  });
+
   it("rejects unknown, malformed, and legacy WhatsApp group selections", async () => {
     await seedGroup(db, "alpha@g.us", "Alpha");
     const connector = await createWhatsAppConnector(db, adminId);

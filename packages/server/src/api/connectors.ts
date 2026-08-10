@@ -951,6 +951,33 @@ export function connectorRoutes(
     }
 
     const credentialHint = credentialHintForConnector(connectorType, credentials);
+    /**
+     * Group selection is never applied at create time — it goes through the
+     * validated PATCH. An empty map is what the connect dialog posts before
+     * the picker is shown, so it is dropped silently; anything non-empty is a
+     * caller expecting writes that will not happen, and gets told so rather
+     * than a 201 that did nothing.
+     */
+    if (connectorType === "whatsapp" && parsed.data.scopeConfig) {
+      const submitted = parsed.data.scopeConfig[WHATSAPP_GROUP_INDEXING_KEY];
+      const isEmptyMap =
+        submitted === undefined ||
+        (typeof submitted === "object" &&
+          submitted !== null &&
+          !Array.isArray(submitted) &&
+          Object.keys(submitted).length === 0);
+      if (hasOwn(parsed.data.scopeConfig, "groupJids") || !isEmptyMap) {
+        return c.json(
+          {
+            error: {
+              code: "VALIDATION_ERROR",
+              message: "Group indexing cannot be set when creating the connector — update the scope instead",
+            },
+          },
+          400,
+        );
+      }
+    }
     const scopeConfig =
       connectorType === "whatsapp" && parsed.data.scopeConfig
         ? withoutWhatsAppGroupSelection(parsed.data.scopeConfig)
