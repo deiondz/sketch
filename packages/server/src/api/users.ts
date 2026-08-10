@@ -55,6 +55,20 @@ interface UserRoutesDeps {
   removeManagedMember?: (input: ManagedMemberRemovalInput) => Promise<unknown>;
 }
 
+/**
+ * Detects a unique-constraint violation on either dialect.
+ *
+ * SQLite reports it in the message; Postgres reports SQLSTATE 23505 on the error
+ * object. Matching only the SQLite text let a Postgres duplicate escape as a 500
+ * instead of the intended 409.
+ */
+function isUniqueViolation(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.message.includes("UNIQUE constraint failed")) return true;
+  const code = (err as { code?: unknown }).code;
+  return code === "23505";
+}
+
 const allowedToolsSchema = z.array(z.string().refine(isKnownAgentToolName, "Unknown tool name")).nullable().optional();
 const slackChannelIdsSchema = z.array(z.string().min(1)).optional();
 const whatsappGroupJidsSchema = z.array(z.string().min(1)).optional();
@@ -502,7 +516,7 @@ export function userRoutes(users: UserRepo, deps: UserRoutesDeps) {
         201,
       );
     } catch (err: unknown) {
-      if (err instanceof Error && err.message.includes("UNIQUE constraint failed")) {
+      if (isUniqueViolation(err)) {
         return c.json(
           { error: { code: "CONFLICT", message: "This email or number is already linked to another member" } },
           409,
@@ -740,7 +754,7 @@ export function userRoutes(users: UserRepo, deps: UserRoutesDeps) {
         ...(managedWhatsappMappingStatus ? { managedWhatsappMappingStatus } : {}),
       });
     } catch (err: unknown) {
-      if (err instanceof Error && err.message.includes("UNIQUE constraint failed")) {
+      if (isUniqueViolation(err)) {
         return c.json(
           { error: { code: "CONFLICT", message: "This email or number is already linked to another member" } },
           409,
