@@ -3,11 +3,14 @@
  * Only status/account are public; subsequent setup steps require auth.
  */
 import { randomBytes } from "node:crypto";
+import { LLM_DEFAULT_MODELS } from "@sketch/shared";
 import { Hono } from "hono";
 import { z } from "zod";
 import { hashPassword } from "../auth/password";
 import type { createSettingsRepository } from "../db/repositories/settings";
 import type { createUserRepository } from "../db/repositories/users";
+import { listOpenRouterModels } from "../llm/openrouter-model-catalog";
+import { verifyAnthropicApiKey, verifyOpenRouterApiKey } from "../llm/provider-verification";
 import { slackApiCall } from "../slack/api";
 import { createSession } from "./auth";
 import { denyIfNotAdmin } from "./auth-helpers";
@@ -57,6 +60,7 @@ const llmSchema = z.discriminatedUnion("provider", [
       .refine((value) => value.startsWith("sk-ant-"), {
         message: "API key must start with sk-ant-",
       }),
+    modelId: z.string().trim().min(1).optional(),
   }),
   z.object({
     provider: z.literal("openrouter"),
@@ -66,51 +70,16 @@ const llmSchema = z.discriminatedUnion("provider", [
       .refine((value) => value.startsWith("sk-or-"), {
         message: "OpenRouter API key must start with sk-or-",
       }),
+    modelId: z.string().trim().min(1, "Model is required"),
   }),
   z.object({
     provider: z.literal("bedrock"),
     awsAccessKeyId: z.string().min(1, "AWS Access Key ID is required"),
     awsSecretAccessKey: z.string().min(1, "AWS Secret Access Key is required"),
     awsRegion: z.string().min(1, "AWS Region is required"),
+    modelId: z.string().trim().min(1).optional(),
   }),
 ]);
-
-async function verifyAnthropicApiKey(apiKey: string): Promise<void> {
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: "claude-haiku-4-5",
-      max_tokens: 1,
-      messages: [{ role: "user", content: "Ping" }],
-    }),
-  });
-
-  if (response.status === 401 || response.status === 403) {
-    throw new Error("invalid_auth");
-  }
-
-  if (!response.ok) {
-    throw new Error("verification_failed");
-  }
-}
-
-async function verifyOpenRouterApiKey(apiKey: string): Promise<void> {
-  const response = await fetch("https://openrouter.ai/api/v1/key", {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-  });
-
-  if (!response.ok) {
-    throw new Error(response.status === 401 || response.status === 403 ? "invalid_auth" : "verification_failed");
-  }
-}
 
 type SettingsRepo = ReturnType<typeof createSettingsRepository>;
 type UserRepo = ReturnType<typeof createUserRepository>;
@@ -226,6 +195,7 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
       whatsappConnected: (await deps.whatsappConnected?.()) ?? false,
       llmConnected: hasLlm,
       llmProvider,
+      modelId: row?.model_id ?? null,
       ...(deps.managedUrl ? { managedUrl: deps.managedUrl } : {}),
     });
   });
@@ -437,6 +407,32 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
     return c.json({ success: true });
   });
 
+  routes.post("/llm/model-catalog-queries", async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
+
+    const existing = await settings.get();
+    const hasAdmin = deps.userRepo
+      ? Boolean(await findSetupAdmin(deps.userRepo, isManaged))
+      : Boolean(existing?.admin_email);
+    if (!hasAdmin) {
+      return c.json(
+        { error: { code: "SETUP_INCOMPLETE", message: "Admin account must be created before configuring LLM" } },
+        409,
+      );
+    }
+
+    const parsed = z.object({ apiKey: z.string().trim().min(1) }).safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: { code: "BAD_REQUEST", message: "OpenRouter API key is required" } }, 400);
+    }
+    try {
+      return c.json(await listOpenRouterModels(parsed.data.apiKey));
+    } catch {
+      return c.json({ error: { code: "INVALID_LLM_SETTINGS", message: "Unable to load OpenRouter models" } }, 400);
+    }
+  });
+
   routes.post("/llm", async (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
@@ -466,6 +462,7 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
         awsAccessKeyId: null,
         awsSecretAccessKey: null,
         awsRegion: null,
+        modelId: parsed.data.modelId ?? LLM_DEFAULT_MODELS.anthropic,
       });
     } else if (parsed.data.provider === "openrouter") {
       await settings.update({
@@ -474,7 +471,7 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
         awsAccessKeyId: null,
         awsSecretAccessKey: null,
         awsRegion: null,
-        modelId: "anthropic/claude-sonnet-4.6",
+        modelId: parsed.data.modelId,
       });
     } else {
       await settings.update({
@@ -483,6 +480,7 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
         awsAccessKeyId: parsed.data.awsAccessKeyId.trim(),
         awsSecretAccessKey: parsed.data.awsSecretAccessKey.trim(),
         awsRegion: parsed.data.awsRegion.trim(),
+        modelId: parsed.data.modelId ?? LLM_DEFAULT_MODELS.bedrock,
       });
     }
 

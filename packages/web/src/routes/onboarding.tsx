@@ -94,6 +94,7 @@ export function OnboardingPage({ initialSetupStatus }: { initialSetupStatus?: Se
   const [llmProvider, setLlmProvider] = useState<NonNullable<SetupStatus["llmProvider"]>>(
     setupStatus.llmProvider ?? "anthropic",
   );
+  const [llmModelId, setLlmModelId] = useState(setupStatus.modelId ?? null);
   const [llmConnected, setLlmConnected] = useState(setupStatus.llmConnected);
 
   const goToStep = (nextStep: number) => {
@@ -292,9 +293,11 @@ export function OnboardingPage({ initialSetupStatus }: { initialSetupStatus?: Se
           initialProvider={
             llmProvider === "bedrock" ? "bedrock" : llmProvider === "openrouter" ? "openrouter" : "anthropic"
           }
+          initialModelId={llmModelId}
           initialConnected={llmConnected}
-          onNext={({ provider, connected }) => {
+          onNext={({ provider, modelId, connected }) => {
             setLlmProvider(provider);
+            setLlmModelId(modelId);
             setLlmConnected(connected);
             goToStep(5);
           }}

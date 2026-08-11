@@ -386,13 +386,48 @@ export interface SetupStatus {
   whatsappConnected?: boolean;
   llmConnected: boolean;
   llmProvider: LlmProvider | "vertex" | "openai-compatible" | null;
+  modelId?: string | null;
   managedUrl?: string;
 }
 
+export interface OpenRouterModel {
+  id: string;
+  name: string;
+  description: string | null;
+  contextLength: number | null;
+  promptPrice: string | null;
+  completionPrice: string | null;
+  compatible: boolean;
+  compatibilityIssues: string[];
+}
+
+export interface OpenRouterModelCatalog {
+  models: OpenRouterModel[];
+  stale: boolean;
+}
+
+export interface LlmConfiguration {
+  provider: LlmProvider | null;
+  modelId: string | null;
+  credentialsConfigured: boolean;
+  readOnly: boolean;
+}
+
+export type LlmConfigurationUpdate =
+  | { provider: "anthropic"; apiKey?: string; modelId?: string }
+  | { provider: "openrouter"; apiKey?: string; modelId: string }
+  | {
+      provider: "bedrock";
+      awsAccessKeyId?: string;
+      awsSecretAccessKey?: string;
+      awsRegion?: string;
+      modelId?: string;
+    };
+
 type SetupLlmPayload =
-  | { provider: "anthropic"; apiKey: string }
-  | { provider: "openrouter"; apiKey: string }
-  | { provider: "bedrock"; awsAccessKeyId: string; awsSecretAccessKey: string; awsRegion: string };
+  | { provider: "anthropic"; apiKey: string; modelId?: string }
+  | { provider: "openrouter"; apiKey: string; modelId: string }
+  | { provider: "bedrock"; awsAccessKeyId: string; awsSecretAccessKey: string; awsRegion: string; modelId?: string };
 
 export interface EntityReviewQueueRow {
   id: string;
@@ -1721,6 +1756,12 @@ export const api = {
         body: JSON.stringify(data),
       });
     },
+    openRouterModels(apiKey: string) {
+      return request<OpenRouterModelCatalog>("/api/setup/llm/model-catalog-queries", {
+        method: "POST",
+        body: JSON.stringify({ apiKey }),
+      });
+    },
     createAccount(email: string, password: string) {
       return request<{ success: boolean }>("/api/setup/account", {
         method: "POST",
@@ -1828,6 +1869,18 @@ export const api = {
     },
   },
   settings: {
+    llmConfiguration() {
+      return request<LlmConfiguration>("/api/settings/llm");
+    },
+    updateLlmConfiguration(data: LlmConfigurationUpdate) {
+      return request<LlmConfiguration>("/api/settings/llm", { method: "PUT", body: JSON.stringify(data) });
+    },
+    openRouterModels(apiKey?: string) {
+      return request<OpenRouterModelCatalog>("/api/settings/llm/model-catalog-queries", {
+        method: "POST",
+        body: JSON.stringify(apiKey ? { apiKey } : {}),
+      });
+    },
     identity() {
       return request<{
         orgName: string | null;

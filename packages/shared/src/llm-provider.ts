@@ -11,6 +11,12 @@ export const LLM_PROVIDERS = ["anthropic", "bedrock", "openrouter"] as const;
 
 export type LlmProvider = (typeof LLM_PROVIDERS)[number];
 
+export const LLM_DEFAULT_MODELS = {
+  anthropic: "claude-sonnet-4-6",
+  bedrock: "us.anthropic.claude-sonnet-4-6",
+  openrouter: "anthropic/claude-sonnet-4.6",
+} satisfies Record<LlmProvider, string>;
+
 export function isLlmProvider(value: unknown): value is LlmProvider {
   return typeof value === "string" && (LLM_PROVIDERS as readonly string[]).includes(value);
 }

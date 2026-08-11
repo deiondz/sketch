@@ -6,7 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Kysely } from "kysely";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashPassword } from "../auth/password";
 import type { EmbeddingProvider } from "../connectors/embeddings/types";
 import { isEnrichmentActive, runEnrichment } from "../connectors/enrichment";
@@ -106,11 +106,145 @@ describe("Settings API — security", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     try {
       await db.destroy();
     } catch {
       // already destroyed
     }
+  });
+
+  describe("/api/settings/llm", () => {
+    it("returns masked workspace LLM configuration to admins", async () => {
+      const settings = createSettingsRepository(db);
+      await settings.update({
+        llmProvider: "openrouter",
+        anthropicApiKey: "sk-or-v1-secret",
+        modelId: "openai/gpt-5",
+      });
+      const app = createApp(db, config, { logger });
+      const adminCookie = await loginAdmin(app);
+
+      const res = await app.request("/api/settings/llm", { headers: { Cookie: adminCookie } });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toEqual({
+        provider: "openrouter",
+        modelId: "openai/gpt-5",
+        credentialsConfigured: true,
+        readOnly: false,
+      });
+      expect(JSON.stringify(body)).not.toContain("sk-or-v1-secret");
+    });
+
+    it("loads the credential-scoped OpenRouter model catalog", async () => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "openai/gpt-5",
+                name: "GPT-5",
+                description: "Tool-capable model",
+                context_length: 128000,
+                architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                supported_parameters: ["tools"],
+                pricing: { prompt: "0.000001", completion: "0.000002" },
+              },
+              {
+                id: "openai/no-tools",
+                name: "No tools",
+                architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                supported_parameters: [],
+                pricing: { prompt: "0", completion: "0" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      const app = createApp(db, config, { logger });
+      const adminCookie = await loginAdmin(app);
+
+      const res = await app.request("/api/settings/llm/model-catalog-queries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: adminCookie },
+        body: JSON.stringify({ apiKey: "sk-or-v1-candidate" }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.models).toEqual([
+        expect.objectContaining({ id: "openai/gpt-5", compatible: true }),
+        expect.objectContaining({ id: "openai/no-tools", compatible: false }),
+      ]);
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        "https://openrouter.ai/api/v1/models/user",
+        expect.objectContaining({ headers: { Authorization: "Bearer sk-or-v1-candidate" } }),
+      );
+    });
+
+    it("atomically updates OpenRouter credentials and model, then refreshes the runtime", async () => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(JSON.stringify({ data: { label: "test" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      const onLlmSettingsUpdated = vi.fn().mockResolvedValue(undefined);
+      const app = createApp(db, config, { logger, onLlmSettingsUpdated });
+      const adminCookie = await loginAdmin(app);
+
+      const res = await app.request("/api/settings/llm", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: adminCookie },
+        body: JSON.stringify({
+          provider: "openrouter",
+          apiKey: "sk-or-v1-new",
+          modelId: "openai/gpt-5",
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const row = await createSettingsRepository(db).get();
+      expect(row?.llm_provider).toBe("openrouter");
+      expect(row?.anthropic_api_key).toBe("sk-or-v1-new");
+      expect(row?.model_id).toBe("openai/gpt-5");
+      expect(onLlmSettingsUpdated).toHaveBeenCalledOnce();
+    });
+
+    it("requires admin access for reads and writes", async () => {
+      const app = createApp(db, config, { logger });
+      const memberCookie = await loginMember(app, db);
+
+      const getRes = await app.request("/api/settings/llm", { headers: { Cookie: memberCookie } });
+      const putRes = await app.request("/api/settings/llm", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: memberCookie },
+        body: JSON.stringify({ provider: "anthropic", apiKey: "sk-ant-test" }),
+      });
+
+      expect(getRes.status).toBe(403);
+      expect(putRes.status).toBe(403);
+    });
+
+    it("exposes managed configuration as read-only and rejects updates", async () => {
+      const managedConfig = createTestConfig({ MANAGED_AUTH_SECRET: "managed-secret" });
+      const app = createApp(db, managedConfig, { logger });
+      const adminCookie = await loginAdmin(app);
+
+      const getRes = await app.request("/api/settings/llm", { headers: { Cookie: adminCookie } });
+      expect(getRes.status).toBe(200);
+      expect((await getRes.json()).readOnly).toBe(true);
+
+      const putRes = await app.request("/api/settings/llm", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: adminCookie },
+        body: JSON.stringify({ provider: "anthropic", apiKey: "sk-ant-replacement" }),
+      });
+      expect(putRes.status).toBe(403);
+    });
   });
 
   describe("GET /api/settings/search — API key masking", () => {

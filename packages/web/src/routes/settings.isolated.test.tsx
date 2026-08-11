@@ -28,6 +28,8 @@ function settingsHandlers(
     settingsConfigured?: boolean;
     onMicrosoftStatus?: () => void;
     onMicrosoftConfig?: (body: unknown) => void;
+    llmReadOnly?: boolean;
+    onLlmUpdate?: (body: unknown) => void;
   } = {},
 ) {
   const envConfigured = options.envConfigured ?? false;
@@ -37,6 +39,40 @@ function settingsHandlers(
   server.use(
     http.get("/api/settings/access", () => HttpResponse.json({ adminCanReadAllFiles: false })),
     http.get("/api/settings/api-key", () => HttpResponse.json({ configured: false, apiKey: null })),
+    http.get("/api/settings/llm", () =>
+      HttpResponse.json({
+        provider: "anthropic",
+        modelId: "claude-sonnet-4-6",
+        credentialsConfigured: true,
+        readOnly: options.llmReadOnly ?? false,
+      }),
+    ),
+    http.post("/api/settings/llm/model-catalog-queries", () =>
+      HttpResponse.json({
+        stale: false,
+        models: [
+          {
+            id: "google/gemini-3-flash",
+            name: "Gemini 3 Flash",
+            description: null,
+            contextLength: 1000000,
+            promptPrice: "0.0000005",
+            completionPrice: "0.000003",
+            compatible: true,
+            compatibilityIssues: [],
+          },
+        ],
+      }),
+    ),
+    http.put("/api/settings/llm", async ({ request }) => {
+      options.onLlmUpdate?.(await request.json());
+      return HttpResponse.json({
+        provider: "openrouter",
+        modelId: "google/gemini-3-flash",
+        credentialsConfigured: true,
+        readOnly: false,
+      });
+    }),
     http.get("/api/local-devices", () =>
       HttpResponse.json({ devices: [], baseUrl: "http://localhost", websocketUrl: "ws://localhost" }),
     ),
@@ -70,6 +106,48 @@ describe("SettingsPage", () => {
 
     expect(await screen.findByText("Shared Outlook and Teams client")).toBeInTheDocument();
     expect(screen.getByText("Microsoft OAuth")).toBeInTheDocument();
+  });
+
+  it("lets admins select and save an OpenRouter workspace default model", async () => {
+    const user = userEvent.setup();
+    const onLlmUpdate = vi.fn();
+    settingsHandlers({ onLlmUpdate });
+    renderWithProviders(<SettingsPage />);
+
+    expect(await screen.findByText("LLM Configuration")).toBeInTheDocument();
+    await user.click(await screen.findByRole("combobox", { name: "LLM provider" }));
+    await user.click(screen.getByRole("option", { name: "OpenRouter" }));
+    await user.type(screen.getByLabelText("OpenRouter API key"), "sk-or-v1-replacement");
+    expect(screen.queryByRole("button", { name: "Verify and load models" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "OpenRouter model" }));
+    await user.click(await screen.findByRole("menuitem", { name: /Gemini 3 Flash/ }));
+    const section = screen.getByText("LLM Configuration").closest("section");
+    if (!section) throw new Error("LLM Configuration section not found");
+    await user.click(within(section).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(onLlmUpdate).toHaveBeenCalledWith({
+        provider: "openrouter",
+        apiKey: "sk-or-v1-replacement",
+        modelId: "google/gemini-3-flash",
+      });
+    });
+  });
+
+  it("hides workspace LLM configuration from members", () => {
+    mockAuth.value = { role: "member", displayName: "Member", displayIdentifier: "member@test.com" };
+    renderWithProviders(<SettingsPage />);
+    expect(screen.queryByText("LLM Configuration")).not.toBeInTheDocument();
+  });
+
+  it("shows managed LLM configuration as read-only", async () => {
+    settingsHandlers({ llmReadOnly: true });
+    renderWithProviders(<SettingsPage />);
+    const message = await screen.findByText("Managed by your Sketch provider");
+    expect(message).toBeInTheDocument();
+    const section = message.closest("section");
+    if (!section) throw new Error("LLM Configuration section not found");
+    expect(within(section).queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
   });
 
   it("shows Microsoft OAuth settings to admins when the client is configured from settings", async () => {

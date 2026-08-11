@@ -470,7 +470,13 @@ export function createApp(db: Kysely<DB>, config: Config, deps?: AppDeps) {
         Boolean(deps?.whatsappRuntime?.isConnected || (await deps?.whatsapp?.pairing.status())?.connected),
     }),
   );
-  app.route("/api/settings", settingsRoutes(settings, db, deps?.logger, config));
+  app.route(
+    "/api/settings",
+    settingsRoutes(settings, db, deps?.logger, config, {
+      managedAuthEnabled: Boolean(config.MANAGED_AUTH_SECRET),
+      onLlmSettingsUpdated: deps?.onLlmSettingsUpdated,
+    }),
+  );
   app.route("/api/skills", skillsRoutes(config));
   app.route(
     "/api/users",

@@ -415,16 +415,42 @@ describe("OnboardingPage navigation and flow", () => {
   });
 
   it("connects OpenRouter keys through the direct API key option", async () => {
-    const providers: string[] = [];
+    const payloads: Array<{ provider: string; modelId?: string }> = [];
     server.use(
+      http.post("/api/setup/llm/model-catalog-queries", async ({ request }) => {
+        expect(await request.json()).toEqual({ apiKey: "sk-or-v1-test-key" });
+        return HttpResponse.json({
+          stale: false,
+          models: [
+            {
+              id: "anthropic/claude-sonnet-4.6",
+              name: "Claude Sonnet 4.6",
+              description: null,
+              contextLength: 200000,
+              promptPrice: "0.000003",
+              completionPrice: "0.000015",
+              compatible: true,
+              compatibilityIssues: [],
+            },
+            {
+              id: "google/gemini-3-flash",
+              name: "Gemini 3 Flash",
+              description: null,
+              contextLength: 1000000,
+              promptPrice: "0.0000005",
+              completionPrice: "0.000003",
+              compatible: true,
+              compatibilityIssues: [],
+            },
+          ],
+        });
+      }),
       http.post("/api/setup/llm/verify", async ({ request }) => {
-        const body = (await request.json()) as { provider: string };
-        providers.push(body.provider);
+        payloads.push((await request.json()) as { provider: string; modelId?: string });
         return HttpResponse.json({ success: true });
       }),
       http.post("/api/setup/llm", async ({ request }) => {
-        const body = (await request.json()) as { provider: string };
-        providers.push(body.provider);
+        payloads.push((await request.json()) as { provider: string; modelId?: string });
         return HttpResponse.json({ success: true });
       }),
     );
@@ -446,13 +472,21 @@ describe("OnboardingPage navigation and flow", () => {
       />,
     );
 
+    await user.click(screen.getByRole("button", { name: "OpenRouter" }));
     await user.type(screen.getByLabelText("API Key"), "sk-or-v1-test-key");
+    expect(screen.queryByRole("button", { name: "Verify and load models" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "OpenRouter model" }));
+    await user.type(await screen.findByRole("searchbox", { name: "Search OpenRouter models" }), "Gemini");
+    await user.click(screen.getByRole("menuitem", { name: /Gemini 3 Flash/ }));
     await user.click(screen.getByRole("button", { name: "Connect" }));
 
     await waitFor(() => {
       expect(screen.getByText("Connected to OpenRouter")).toBeInTheDocument();
     });
-    expect(providers).toEqual(["openrouter", "openrouter"]);
+    expect(payloads).toEqual([
+      { provider: "openrouter", apiKey: "sk-or-v1-test-key", modelId: "google/gemini-3-flash" },
+      { provider: "openrouter", apiKey: "sk-or-v1-test-key", modelId: "google/gemini-3-flash" },
+    ]);
   });
 
   it("shows the resolved environment LLM provider on the completion step", () => {

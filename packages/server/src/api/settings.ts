@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { LLM_DEFAULT_MODELS } from "@sketch/shared";
 import { type Context, Hono } from "hono";
 import type { Kysely } from "kysely";
 import type { Logger } from "pino";
@@ -12,6 +13,8 @@ import {
 } from "../connectors/enrichment-providers";
 import { type createSettingsRepository, parseOrgContext, serializeOrgContext } from "../db/repositories/settings";
 import type { DB } from "../db/schema";
+import { listOpenRouterModels } from "../llm/openrouter-model-catalog";
+import { verifyAnthropicApiKey, verifyOpenRouterApiKey } from "../llm/provider-verification";
 
 const searchConfigSchema = z.object({
   geminiApiKey: z.string().trim().nullable().optional(),
@@ -35,7 +38,34 @@ const accessUpdateSchema = z.object({
   adminCanReadAllFiles: z.boolean(),
 });
 
+const llmUpdateSchema = z.discriminatedUnion("provider", [
+  z.object({
+    provider: z.literal("anthropic"),
+    apiKey: z.string().trim().min(1).startsWith("sk-ant-").optional(),
+    modelId: z.string().trim().min(1).nullable().optional(),
+  }),
+  z.object({
+    provider: z.literal("openrouter"),
+    apiKey: z.string().trim().min(1).startsWith("sk-or-").optional(),
+    modelId: z.string().trim().min(1),
+  }),
+  z.object({
+    provider: z.literal("bedrock"),
+    awsAccessKeyId: z.string().trim().min(1).optional(),
+    awsSecretAccessKey: z.string().trim().min(1).optional(),
+    awsRegion: z.string().trim().min(1).optional(),
+    modelId: z.string().trim().min(1).nullable().optional(),
+  }),
+]);
+
+const modelCatalogSchema = z.object({ apiKey: z.string().trim().min(1).startsWith("sk-or-").optional() });
+
 type SettingsRepo = ReturnType<typeof createSettingsRepository>;
+
+interface SettingsRouteDeps {
+  managedAuthEnabled?: boolean;
+  onLlmSettingsUpdated?: () => Promise<void>;
+}
 
 function generateSketchApiKey(): string {
   return `sk_live_${randomBytes(32).toString("base64url")}`;
@@ -53,6 +83,7 @@ export function settingsRoutes(
   db?: Kysely<DB>,
   logger?: Logger,
   config?: Pick<Config, "GEMINI_MAX_RPM" | "GEMINI_MAX_RETRIES" | "OPENROUTER_API_KEY">,
+  deps: SettingsRouteDeps = {},
 ) {
   const routes = new Hono();
 
@@ -93,6 +124,127 @@ export function settingsRoutes(
       orgName: row?.org_name ?? null,
       botName: row?.bot_name ?? "Sketch",
       orgContext: parseOrgContext(row?.org_context),
+    });
+  });
+
+  routes.get("/llm", async (c) => {
+    const forbidden = requireAdmin(c);
+    if (forbidden) return c.json(forbidden, 403);
+    const row = await settings.get();
+    const provider =
+      row?.llm_provider === "anthropic" || row?.llm_provider === "bedrock" || row?.llm_provider === "openrouter"
+        ? row.llm_provider
+        : null;
+    const credentialsConfigured =
+      provider === "bedrock"
+        ? Boolean(row?.aws_access_key_id && row.aws_secret_access_key && row.aws_region)
+        : provider === "anthropic" || provider === "openrouter"
+          ? Boolean(row?.anthropic_api_key)
+          : false;
+    return c.json({
+      provider,
+      modelId: row?.model_id ?? null,
+      credentialsConfigured,
+      readOnly: Boolean(deps.managedAuthEnabled),
+    });
+  });
+
+  routes.post("/llm/model-catalog-queries", async (c) => {
+    const forbidden = requireAdmin(c);
+    if (forbidden) return c.json(forbidden, 403);
+    const parsed = modelCatalogSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: { code: "VALIDATION_ERROR", message: "Invalid API key" } }, 400);
+    const current = await settings.get();
+    const apiKey = parsed.data.apiKey ?? (current?.llm_provider === "openrouter" ? current.anthropic_api_key : null);
+    if (!apiKey) return c.json({ error: { code: "VALIDATION_ERROR", message: "OpenRouter API key is required" } }, 400);
+    try {
+      return c.json(await listOpenRouterModels(apiKey));
+    } catch {
+      return c.json({ error: { code: "INVALID_LLM_SETTINGS", message: "Unable to load OpenRouter models" } }, 400);
+    }
+  });
+
+  routes.put("/llm", async (c) => {
+    const forbidden = requireAdmin(c);
+    if (forbidden) return c.json(forbidden, 403);
+    if (deps.managedAuthEnabled) {
+      return c.json(
+        { error: { code: "MANAGED_CONFIGURATION", message: "LLM configuration is managed by the platform" } },
+        403,
+      );
+    }
+    const parsed = llmUpdateSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json(
+        { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Invalid request" } },
+        400,
+      );
+    }
+    const current = await settings.get();
+    const data = parsed.data;
+    if (data.provider === "anthropic") {
+      const apiKey = data.apiKey ?? (current?.llm_provider === "anthropic" ? current.anthropic_api_key : null);
+      if (!apiKey)
+        return c.json({ error: { code: "VALIDATION_ERROR", message: "Anthropic API key is required" } }, 400);
+      if (data.apiKey) {
+        try {
+          await verifyAnthropicApiKey(apiKey);
+        } catch {
+          return c.json({ error: { code: "INVALID_LLM_SETTINGS", message: "Invalid Anthropic API key" } }, 400);
+        }
+      }
+      await settings.update({
+        llmProvider: "anthropic",
+        anthropicApiKey: apiKey,
+        awsAccessKeyId: null,
+        awsSecretAccessKey: null,
+        awsRegion: null,
+        modelId: data.modelId ?? LLM_DEFAULT_MODELS.anthropic,
+      });
+    } else if (data.provider === "openrouter") {
+      const apiKey = data.apiKey ?? (current?.llm_provider === "openrouter" ? current.anthropic_api_key : null);
+      if (!apiKey)
+        return c.json({ error: { code: "VALIDATION_ERROR", message: "OpenRouter API key is required" } }, 400);
+      if (data.apiKey) {
+        try {
+          await verifyOpenRouterApiKey(apiKey);
+        } catch {
+          return c.json({ error: { code: "INVALID_LLM_SETTINGS", message: "Invalid OpenRouter API key" } }, 400);
+        }
+      }
+      await settings.update({
+        llmProvider: "openrouter",
+        anthropicApiKey: apiKey,
+        awsAccessKeyId: null,
+        awsSecretAccessKey: null,
+        awsRegion: null,
+        modelId: data.modelId,
+      });
+    } else {
+      const accessKeyId =
+        data.awsAccessKeyId ?? (current?.llm_provider === "bedrock" ? current.aws_access_key_id : null);
+      const secretAccessKey =
+        data.awsSecretAccessKey ?? (current?.llm_provider === "bedrock" ? current.aws_secret_access_key : null);
+      const region = data.awsRegion ?? (current?.llm_provider === "bedrock" ? current.aws_region : null);
+      if (!accessKeyId || !secretAccessKey || !region) {
+        return c.json({ error: { code: "VALIDATION_ERROR", message: "AWS credentials and region are required" } }, 400);
+      }
+      await settings.update({
+        llmProvider: "bedrock",
+        anthropicApiKey: null,
+        awsAccessKeyId: accessKeyId,
+        awsSecretAccessKey: secretAccessKey,
+        awsRegion: region,
+        modelId: data.modelId ?? LLM_DEFAULT_MODELS.bedrock,
+      });
+    }
+    await deps.onLlmSettingsUpdated?.();
+    const row = await settings.get();
+    return c.json({
+      provider: row?.llm_provider ?? null,
+      modelId: row?.model_id ?? null,
+      credentialsConfigured: true,
+      readOnly: false,
     });
   });
 

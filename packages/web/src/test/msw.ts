@@ -75,6 +75,10 @@ export const handlers = [
     return HttpResponse.json({ success: true });
   }),
 
+  http.post("/api/setup/llm/model-catalog-queries", () => {
+    return HttpResponse.json({ models: [], stale: false });
+  }),
+
   http.post("/api/setup/slack/verify", async ({ request }) => {
     const body = (await request.json()) as { botToken?: string; appToken?: string };
     if (!body.botToken || !body.appToken) {

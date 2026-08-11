@@ -1,3 +1,4 @@
+import { LlmConfigurationSection } from "@/components/settings/llm-configuration-section";
 import { api } from "@/lib/api";
 import {
   CopySimpleIcon,
@@ -61,6 +62,7 @@ export function SettingsPage() {
 
       <div className="mt-6 space-y-8">
         <OrgContextSection />
+        <LlmConfigurationSection />
         <LocalDevicesSection />
         <AccessSection />
         <MicrosoftOAuthSection />

@@ -1,14 +1,13 @@
-import { useState } from "react";
-
-import { useMutation } from "@tanstack/react-query";
-import { toast } from "sonner";
-
-import { api } from "@/lib/api";
-import type { LlmProvider } from "@sketch/shared";
+import { ModelPicker } from "@/components/llm/model-picker";
+import { type OpenRouterModel, api } from "@/lib/api";
+import { LLM_DEFAULT_MODELS, type LlmProvider } from "@sketch/shared";
 import { Button } from "@sketch/ui/components/button";
 import { Input } from "@sketch/ui/components/input";
 import { Label } from "@sketch/ui/components/label";
 import { cn } from "@sketch/ui/lib/utils";
+import { useMutation } from "@tanstack/react-query";
+import { useState } from "react";
+import { toast } from "sonner";
 
 const PROVIDER_LABELS: Record<LlmProvider, string> = {
   anthropic: "Anthropic",
@@ -16,232 +15,254 @@ const PROVIDER_LABELS: Record<LlmProvider, string> = {
   openrouter: "OpenRouter",
 };
 
+const BEDROCK_REGIONS = ["us-east-1", "us-west-2", "eu-west-1", "eu-west-3", "ap-southeast-1", "ap-northeast-1"];
+
 interface StepConfigureLLMProps {
   initialProvider?: LlmProvider;
+  initialModelId?: string | null;
   initialConnected?: boolean;
-  onNext: (data: {
-    provider: LlmProvider;
-    connected: boolean;
-  }) => void;
+  onNext: (data: { provider: LlmProvider; modelId: string; connected: boolean }) => void;
 }
 
-const bedrockRegions = ["us-east-1", "us-west-2", "eu-west-1", "eu-west-3", "ap-southeast-1", "ap-northeast-1"];
+function ProviderCard({
+  provider,
+  selected,
+  onSelect,
+}: {
+  provider: LlmProvider;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const descriptions: Record<LlmProvider, string> = {
+    anthropic: "Use an Anthropic API key",
+    openrouter: "Choose from OpenRouter's model catalog",
+    bedrock: "Use Claude through your AWS account",
+  };
+  return (
+    <button
+      type="button"
+      aria-label={PROVIDER_LABELS[provider]}
+      onClick={onSelect}
+      className={cn(
+        "rounded-lg border p-3 text-left transition-all",
+        selected
+          ? "border-primary bg-primary/5 ring-1 ring-primary/20"
+          : "border-border bg-card hover:border-muted-foreground/30",
+      )}
+    >
+      <span className="block text-sm font-medium">{PROVIDER_LABELS[provider]}</span>
+      <span className="mt-1 block text-xs text-muted-foreground">{descriptions[provider]}</span>
+    </button>
+  );
+}
 
-export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: StepConfigureLLMProps) {
+export function StepConfigureLLM({ initialProvider, initialModelId, initialConnected, onNext }: StepConfigureLLMProps) {
   const [provider, setProvider] = useState<LlmProvider>(initialProvider ?? "anthropic");
   const [apiKey, setApiKey] = useState("");
   const [awsAccessKey, setAwsAccessKey] = useState("");
   const [awsSecretKey, setAwsSecretKey] = useState("");
   const [awsRegion, setAwsRegion] = useState("us-east-1");
+  const [modelId, setModelId] = useState(initialModelId ?? LLM_DEFAULT_MODELS[initialProvider ?? "anthropic"]);
+  const [models, setModels] = useState<OpenRouterModel[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [customAcknowledged, setCustomAcknowledged] = useState(false);
+  const [usingCustomModel, setUsingCustomModel] = useState(false);
   const [isConnected, setIsConnected] = useState(initialConnected ?? false);
   const [error, setError] = useState("");
-  const isDirectProvider = provider === "anthropic" || provider === "openrouter";
-  const directProvider = apiKey.trim().startsWith("sk-or-") ? "openrouter" : "anthropic";
-  const providerLabel = PROVIDER_LABELS[provider];
 
-  const handleContinue = () => {
-    onNext({
-      provider,
-      connected: isConnected,
-    });
+  const chooseProvider = (nextProvider: LlmProvider) => {
+    setProvider(nextProvider);
+    setModelId(LLM_DEFAULT_MODELS[nextProvider]);
+    setCatalogLoaded(false);
+    setModels([]);
+    setCustomAcknowledged(false);
+    setUsingCustomModel(false);
+    setError("");
+    catalogMutation.reset();
   };
 
-  const canConnect = isDirectProvider
-    ? apiKey.trim().length > 0
-    : awsAccessKey.trim().length > 0 && awsSecretKey.trim().length > 0 && awsRegion.trim().length > 0;
+  const catalogMutation = useMutation({
+    mutationFn: () => api.setup.openRouterModels(apiKey.trim()),
+    onSuccess: (catalog) => {
+      setModels(catalog.models);
+      setCatalogLoaded(true);
+      const compatibleIds = new Set(catalog.models.filter((model) => model.compatible).map((model) => model.id));
+      setModelId((current) =>
+        compatibleIds.has(current)
+          ? current
+          : compatibleIds.has(LLM_DEFAULT_MODELS.openrouter)
+            ? LLM_DEFAULT_MODELS.openrouter
+            : (catalog.models.find((model) => model.compatible)?.id ?? ""),
+      );
+      if (catalog.stale) setError("OpenRouter is unavailable. Showing a cached model catalog.");
+    },
+  });
+
+  const canConnect =
+    provider === "bedrock"
+      ? Boolean(awsAccessKey.trim() && awsSecretKey.trim() && awsRegion.trim())
+      : provider === "openrouter"
+        ? Boolean(apiKey.trim() && modelId.trim() && (usingCustomModel ? customAcknowledged : catalogLoaded))
+        : Boolean(apiKey.trim());
 
   const llmMutation = useMutation({
     mutationFn: async () => {
-      if (isDirectProvider) {
-        const payload = { provider: directProvider, apiKey: apiKey.trim() } as const;
+      if (provider === "bedrock") {
+        const payload = {
+          provider,
+          awsAccessKeyId: awsAccessKey.trim(),
+          awsSecretAccessKey: awsSecretKey.trim(),
+          awsRegion: awsRegion.trim(),
+          modelId: modelId.trim(),
+        } as const;
         await api.setup.verifyLlm(payload);
         await api.setup.llm(payload);
-        return directProvider;
+        return;
       }
-
-      const payload = {
-        provider: "bedrock" as const,
-        awsAccessKeyId: awsAccessKey.trim(),
-        awsSecretAccessKey: awsSecretKey.trim(),
-        awsRegion: awsRegion.trim(),
-      };
+      const payload = { provider, apiKey: apiKey.trim(), modelId: modelId.trim() } as const;
       await api.setup.verifyLlm(payload);
       await api.setup.llm(payload);
-      return "bedrock" as const;
     },
-    onSuccess: (connectedProvider) => {
-      setProvider(connectedProvider);
+    onSuccess: () => {
       setIsConnected(true);
       setApiKey("");
       setAwsAccessKey("");
       setAwsSecretKey("");
-      toast.success(`Connected to ${PROVIDER_LABELS[connectedProvider]}, using Claude Sonnet.`);
+      toast.success(`Connected to ${PROVIDER_LABELS[provider]} using ${modelId}.`);
     },
-    onError: (err: Error) => {
-      setError(err.message);
-    },
+    onError: (err: Error) => setError(err.message),
   });
 
-  const isVerifying = llmMutation.isPending;
-
-  const handleConnect = () => {
-    setError("");
-    if (!canConnect) return;
-    llmMutation.mutate();
-  };
+  if (isConnected) {
+    return (
+      <div className="w-full max-w-[640px] space-y-6">
+        <div className="rounded-lg border bg-card p-5">
+          <p className="text-sm font-medium">Connected to {PROVIDER_LABELS[provider]}</p>
+          <p className="mt-1 font-mono text-xs text-muted-foreground">Workspace default: {modelId}</p>
+        </div>
+        <Button className="w-full" onClick={() => onNext({ provider, modelId, connected: true })}>
+          Continue
+        </Button>
+      </div>
+    );
+  }
 
   return (
-    <div className="w-full max-w-[520px]">
-      <div className="mb-1">
-        <h1 className="text-xl font-semibold">Connect your LLM</h1>
-      </div>
-      <p className="mb-6 text-sm text-muted-foreground">
-        Sketch uses Anthropic&apos;s Claude models. Choose how you&apos;d like to connect.
-      </p>
-
-      {isConnected ? (
-        <div className="space-y-6">
-          <div className="rounded-lg border bg-card p-5">
-            <div className="flex items-center gap-3">
-              <div className="flex size-10 items-center justify-center rounded-full bg-success/10">
-                <span className="text-sm font-semibold text-success">✓</span>
-              </div>
-              <div>
-                <p className="text-sm font-medium">Connected to {providerLabel}</p>
-                <p className="text-xs text-muted-foreground">Using Claude Sonnet</p>
-              </div>
-            </div>
-          </div>
-          <Button className="w-full" onClick={handleContinue}>
-            Continue
-          </Button>
+    <div className="w-full max-w-[640px]">
+      <h1 className="text-xl font-semibold">Connect your LLM</h1>
+      <p className="mb-6 mt-1 text-sm text-muted-foreground">Choose a provider and workspace default model.</p>
+      <div className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {(["anthropic", "openrouter", "bedrock"] as const).map((item) => (
+            <ProviderCard
+              key={item}
+              provider={item}
+              selected={provider === item}
+              onSelect={() => chooseProvider(item)}
+            />
+          ))}
         </div>
-      ) : (
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                setProvider("anthropic");
-                setError("");
-              }}
-              className={cn(
-                "rounded-lg border p-4 text-left transition-all",
-                isDirectProvider
-                  ? "border-primary bg-primary/5 ring-1 ring-primary/20"
-                  : "border-border bg-card hover:border-muted-foreground/30",
-              )}
-            >
-              <div className="mb-1.5 flex items-center gap-2">
-                <svg className="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-                  <title>Anthropic logo</title>
-                  <path d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.604L16.742 20.48h-3.603L6.569 3.52zM0 20.48h3.604L10.174 3.52H6.569L0 20.48z" />
-                </svg>
-                <span className="text-sm font-medium">Anthropic / OpenRouter</span>
-              </div>
-              <p className="text-xs text-muted-foreground">Use an Anthropic or OpenRouter API key</p>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setProvider("bedrock");
-                setError("");
-              }}
-              className={cn(
-                "rounded-lg border p-4 text-left transition-all",
-                provider === "bedrock"
-                  ? "border-primary bg-primary/5 ring-1 ring-primary/20"
-                  : "border-border bg-card hover:border-muted-foreground/30",
-              )}
-            >
-              <div className="mb-1.5 flex items-center gap-2">
-                <svg className="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-                  <title>AWS logo</title>
-                  <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
-                </svg>
-                <span className="text-sm font-medium">AWS Bedrock</span>
-              </div>
-              <p className="text-xs text-muted-foreground">Use Claude through your AWS account</p>
-            </button>
-          </div>
 
+        {provider === "bedrock" ? (
+          <div className="grid gap-3">
+            <Label htmlFor="awsAccess">AWS Access Key ID</Label>
+            <Input id="awsAccess" value={awsAccessKey} onChange={(event) => setAwsAccessKey(event.target.value)} />
+            <Label htmlFor="awsSecret">AWS Secret Access Key</Label>
+            <Input
+              id="awsSecret"
+              type="password"
+              value={awsSecretKey}
+              onChange={(event) => setAwsSecretKey(event.target.value)}
+            />
+            <Label htmlFor="awsRegion">AWS Region</Label>
+            <select
+              id="awsRegion"
+              value={awsRegion}
+              onChange={(event) => setAwsRegion(event.target.value)}
+              className="w-full rounded-md border bg-background px-3 py-2 text-xs font-mono text-foreground shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {BEDROCK_REGIONS.map((region) => (
+                <option key={region} value={region}>
+                  {region}
+                </option>
+              ))}
+            </select>
+            <Label htmlFor="bedrockModel">Advanced model ID</Label>
+            <Input
+              id="bedrockModel"
+              value={modelId}
+              onChange={(event) => setModelId(event.target.value)}
+              className="font-mono"
+            />
+          </div>
+        ) : (
           <div className="space-y-3">
-            {isDirectProvider ? (
-              <div className="space-y-1.5">
-                <Label htmlFor="apiKey" className="text-xs">
-                  API Key
-                </Label>
+            <div>
+              <Label htmlFor="apiKey">API Key</Label>
+              <Input
+                id="apiKey"
+                type="password"
+                value={apiKey}
+                onChange={(event) => {
+                  setApiKey(event.target.value);
+                  setCatalogLoaded(false);
+                  setModels([]);
+                  setUsingCustomModel(false);
+                  catalogMutation.reset();
+                }}
+                placeholder={provider === "openrouter" ? "sk-or-v1-..." : "sk-ant-..."}
+                className="mt-1.5 font-mono"
+              />
+            </div>
+            {provider === "openrouter" ? (
+              <ModelPicker
+                models={models}
+                value={modelId}
+                onChange={setModelId}
+                customMode={usingCustomModel}
+                onCustomModeChange={setUsingCustomModel}
+                customAcknowledged={customAcknowledged}
+                onCustomAcknowledgedChange={setCustomAcknowledged}
+                catalog={{
+                  loaded: catalogLoaded,
+                  loading: catalogMutation.isPending,
+                  error: catalogMutation.error?.message,
+                  canLoad: Boolean(apiKey.trim()),
+                  load: () => {
+                    setError("");
+                    catalogMutation.mutate();
+                  },
+                }}
+              />
+            ) : (
+              <div>
+                <Label htmlFor="anthropicModel">Advanced model ID</Label>
                 <Input
-                  id="apiKey"
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-ant-... or sk-or-..."
-                  disabled={isVerifying}
-                  className="font-mono text-xs"
+                  id="anthropicModel"
+                  value={modelId}
+                  onChange={(event) => setModelId(event.target.value)}
+                  className="mt-1.5 font-mono"
                 />
               </div>
-            ) : (
-              <>
-                <div className="space-y-1.5">
-                  <Label htmlFor="awsAccess" className="text-xs">
-                    AWS Access Key ID
-                  </Label>
-                  <Input
-                    id="awsAccess"
-                    value={awsAccessKey}
-                    onChange={(e) => setAwsAccessKey(e.target.value)}
-                    placeholder="AKIA..."
-                    disabled={isVerifying}
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="awsSecret" className="text-xs">
-                    AWS Secret Access Key
-                  </Label>
-                  <Input
-                    id="awsSecret"
-                    type="password"
-                    value={awsSecretKey}
-                    onChange={(e) => setAwsSecretKey(e.target.value)}
-                    disabled={isVerifying}
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="awsRegion" className="text-xs">
-                    AWS Region
-                  </Label>
-                  <select
-                    id="awsRegion"
-                    value={awsRegion}
-                    onChange={(event) => setAwsRegion(event.target.value)}
-                    disabled={isVerifying}
-                    className="w-full rounded-md border bg-background px-3 py-2 text-xs font-mono text-foreground shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {bedrockRegions.map((region) => (
-                      <option key={region} value={region}>
-                        {region}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </>
             )}
           </div>
+        )}
 
-          {error && <p className="text-xs text-destructive">{error}</p>}
-
-          <p className="text-xs text-muted-foreground">
-            Sketch defaults to Claude Sonnet. You can switch models per conversation from chat settings.
-          </p>
-
-          <Button className="w-full" onClick={handleConnect} disabled={!canConnect || isVerifying}>
-            Connect
-          </Button>
-        </div>
-      )}
+        {error ? <p className="text-xs text-destructive">{error}</p> : null}
+        <p className="text-xs text-muted-foreground">
+          This model becomes the workspace default for subsequent agent runs.
+        </p>
+        <Button
+          className="w-full"
+          disabled={!canConnect || llmMutation.isPending}
+          onClick={() => {
+            setError("");
+            llmMutation.mutate();
+          }}
+        >
+          Connect
+        </Button>
+      </div>
     </div>
   );
 }

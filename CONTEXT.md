@@ -43,3 +43,27 @@ _Avoid_: Attention queue, presentation list
 **Brief**:
 A generated historical content snapshot that may display current state for linked durable records. Seed-candidate decisions remain attached to the evidence-specific proposal, while linked Completion Reviews display their latest recommendation and review state.
 _Avoid_: Review queue, task record
+
+**LLM Configuration**:
+The workspace-wide choice of language-model provider, credentials, and default model used by Sketch.
+_Avoid_: LLM settings, model settings
+
+**Sketch-compatible Model**:
+An OpenRouter model whose declared capabilities include text input, text output, and tool calling as required by Sketch agents.
+_Avoid_: Supported model, compatible model
+
+**Managed LLM Configuration**:
+An LLM Configuration controlled by the managed platform and presented read-only within the workspace.
+_Avoid_: Locked LLM settings, platform model settings
+
+**Custom Model**:
+A manually entered model identifier that the current provider catalog cannot verify as a Sketch-compatible Model.
+_Avoid_: Missing model, unavailable model, manual model
+
+**Workspace Default Model**:
+The model used for subsequent agent runs unless a narrower execution context explicitly overrides it.
+_Avoid_: Active model, selected model, global model
+
+**Model Catalog**:
+The credential-scoped set of models permitted by an OpenRouter account after applying its preferences and guardrails.
+_Avoid_: Model list, available models

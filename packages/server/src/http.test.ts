@@ -1655,7 +1655,11 @@ describe("Setup endpoints", () => {
       const res = await app.request("/api/setup/llm/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: cookie },
-        body: JSON.stringify({ provider: "openrouter", apiKey: "sk-or-v1-valid" }),
+        body: JSON.stringify({
+          provider: "openrouter",
+          apiKey: "sk-or-v1-valid",
+          modelId: "anthropic/claude-sonnet-4.6",
+        }),
       });
 
       expect(res.status).toBe(200);
@@ -1665,6 +1669,40 @@ describe("Setup endpoints", () => {
       expect(init).toMatchObject({
         method: "GET",
         headers: { Authorization: "Bearer sk-or-v1-valid" },
+      });
+    });
+
+    it("loads OpenRouter models before persisting onboarding settings", async () => {
+      await seedAdmin(db);
+      const app = createApp(db, config);
+      const cookie = await loginAdmin(app);
+      fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "google/gemini-3-flash",
+                name: "Gemini 3 Flash",
+                architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                supported_parameters: ["tools"],
+                pricing: { prompt: "0.000001", completion: "0.000002" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+      const res = await app.request("/api/setup/llm/model-catalog-queries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ apiKey: "sk-or-v1-onboarding-candidate" }),
+      });
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({
+        models: [expect.objectContaining({ id: "google/gemini-3-flash", compatible: true })],
+        stale: false,
       });
     });
 
@@ -1984,7 +2022,11 @@ describe("Setup endpoints", () => {
       const res = await app.request("/api/setup/llm", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: cookie },
-        body: JSON.stringify({ provider: "openrouter", apiKey: "sk-or-v1-live" }),
+        body: JSON.stringify({
+          provider: "openrouter",
+          apiKey: "sk-or-v1-live",
+          modelId: "google/gemini-3-flash",
+        }),
       });
 
       expect(res.status).toBe(200);
@@ -1992,7 +2034,7 @@ describe("Setup endpoints", () => {
       const row = await settings.get();
       expect(row?.llm_provider).toBe("openrouter");
       expect(row?.anthropic_api_key).toBe("sk-or-v1-live");
-      expect(row?.model_id).toBe("anthropic/claude-sonnet-4.6");
+      expect(row?.model_id).toBe("google/gemini-3-flash");
     });
 
     it("persists bedrock provider and clears anthropic key", async () => {
