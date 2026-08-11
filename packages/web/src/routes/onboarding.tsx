@@ -289,7 +289,9 @@ export function OnboardingPage({ initialSetupStatus }: { initialSetupStatus?: Se
     case 4:
       content = (
         <StepConfigureLLM
-          initialProvider={llmProvider === "bedrock" ? "bedrock" : "anthropic"}
+          initialProvider={
+            llmProvider === "bedrock" ? "bedrock" : llmProvider === "openrouter" ? "openrouter" : "anthropic"
+          }
           initialConnected={llmConnected}
           onNext={({ provider, connected }) => {
             setLlmProvider(provider);

@@ -59,6 +59,15 @@ const llmSchema = z.discriminatedUnion("provider", [
       }),
   }),
   z.object({
+    provider: z.literal("openrouter"),
+    apiKey: z
+      .string()
+      .min(1, "API key is required")
+      .refine((value) => value.startsWith("sk-or-"), {
+        message: "OpenRouter API key must start with sk-or-",
+      }),
+  }),
+  z.object({
     provider: z.literal("bedrock"),
     awsAccessKeyId: z.string().min(1, "AWS Access Key ID is required"),
     awsSecretAccessKey: z.string().min(1, "AWS Secret Access Key is required"),
@@ -87,6 +96,19 @@ async function verifyAnthropicApiKey(apiKey: string): Promise<void> {
 
   if (!response.ok) {
     throw new Error("verification_failed");
+  }
+}
+
+async function verifyOpenRouterApiKey(apiKey: string): Promise<void> {
+  const response = await fetch("https://openrouter.ai/api/v1/key", {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(response.status === 401 || response.status === 403 ? "invalid_auth" : "verification_failed");
   }
 }
 
@@ -396,6 +418,20 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
           400,
         );
       }
+    } else if (parsed.data.provider === "openrouter") {
+      try {
+        await verifyOpenRouterApiKey(parsed.data.apiKey.trim());
+      } catch {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_LLM_SETTINGS",
+              message: "Invalid LLM credentials. Check your API key and try again.",
+            },
+          },
+          400,
+        );
+      }
     }
 
     return c.json({ success: true });
@@ -430,6 +466,15 @@ export function setupRoutes(settings: SettingsRepo, deps: SetupDeps = {}) {
         awsAccessKeyId: null,
         awsSecretAccessKey: null,
         awsRegion: null,
+      });
+    } else if (parsed.data.provider === "openrouter") {
+      await settings.update({
+        llmProvider: "openrouter",
+        anthropicApiKey: parsed.data.apiKey.trim(),
+        awsAccessKeyId: null,
+        awsSecretAccessKey: null,
+        awsRegion: null,
+        modelId: "anthropic/claude-sonnet-4.6",
       });
     } else {
       await settings.update({

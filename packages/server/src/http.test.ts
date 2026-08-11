@@ -1640,6 +1640,34 @@ describe("Setup endpoints", () => {
       expect(url).toBe("https://api.anthropic.com/v1/messages");
     });
 
+    it("verifies OpenRouter API keys against OpenRouter", async () => {
+      await seedAdmin(db);
+      const app = createApp(db, config);
+      const cookie = await loginAdmin(app);
+
+      fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(JSON.stringify({ id: "gen_123" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }) as Response,
+      );
+
+      const res = await app.request("/api/setup/llm/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ provider: "openrouter", apiKey: "sk-or-v1-valid" }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("https://openrouter.ai/api/v1/key");
+      expect(init).toMatchObject({
+        method: "GET",
+        headers: { Authorization: "Bearer sk-or-v1-valid" },
+      });
+    });
+
     it("returns INVALID_LLM_SETTINGS when Anthropic verification fails", async () => {
       await seedAdmin(db);
       const app = createApp(db, config);
@@ -1945,6 +1973,26 @@ describe("Setup endpoints", () => {
       expect(row?.aws_access_key_id).toBeNull();
       expect(row?.aws_secret_access_key).toBeNull();
       expect(row?.aws_region).toBeNull();
+    });
+
+    it("persists OpenRouter provider with the default Sonnet model", async () => {
+      await seedAdmin(db);
+      const settings = createSettingsRepository(db);
+      const app = createApp(db, config);
+      const cookie = await loginAdmin(app);
+
+      const res = await app.request("/api/setup/llm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ provider: "openrouter", apiKey: "sk-or-v1-live" }),
+      });
+
+      expect(res.status).toBe(200);
+
+      const row = await settings.get();
+      expect(row?.llm_provider).toBe("openrouter");
+      expect(row?.anthropic_api_key).toBe("sk-or-v1-live");
+      expect(row?.model_id).toBe("anthropic/claude-sonnet-4.6");
     });
 
     it("persists bedrock provider and clears anthropic key", async () => {

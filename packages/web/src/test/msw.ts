@@ -56,9 +56,10 @@ export const handlers = [
   http.post("/api/setup/llm", async ({ request }) => {
     const body = (await request.json()) as
       | { provider: "anthropic"; apiKey?: string }
+      | { provider: "openrouter"; apiKey?: string }
       | { provider: "bedrock"; awsAccessKeyId?: string; awsSecretAccessKey?: string; awsRegion?: string };
 
-    if (body.provider === "anthropic") {
+    if (body.provider === "anthropic" || body.provider === "openrouter") {
       if (!body.apiKey) {
         return HttpResponse.json({ error: { code: "BAD_REQUEST", message: "API key required" } }, { status: 400 });
       }

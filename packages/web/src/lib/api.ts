@@ -389,6 +389,11 @@ export interface SetupStatus {
   managedUrl?: string;
 }
 
+type SetupLlmPayload =
+  | { provider: "anthropic"; apiKey: string }
+  | { provider: "openrouter"; apiKey: string }
+  | { provider: "bedrock"; awsAccessKeyId: string; awsSecretAccessKey: string; awsRegion: string };
+
 export interface EntityReviewQueueRow {
   id: string;
   proposed_name: string;
@@ -1710,11 +1715,7 @@ export const api = {
         body: JSON.stringify({ botToken, appToken }),
       });
     },
-    verifyLlm(
-      data:
-        | { provider: "anthropic"; apiKey: string }
-        | { provider: "bedrock"; awsAccessKeyId: string; awsSecretAccessKey: string; awsRegion: string },
-    ) {
+    verifyLlm(data: SetupLlmPayload) {
       return request<{ success: boolean }>("/api/setup/llm/verify", {
         method: "POST",
         body: JSON.stringify(data),
@@ -1738,11 +1739,7 @@ export const api = {
         body: JSON.stringify({ botToken, appToken }),
       });
     },
-    llm(
-      data:
-        | { provider: "anthropic"; apiKey: string }
-        | { provider: "bedrock"; awsAccessKeyId: string; awsSecretAccessKey: string; awsRegion: string },
-    ) {
+    llm(data: SetupLlmPayload) {
       return request<{ success: boolean }>("/api/setup/llm", {
         method: "POST",
         body: JSON.stringify(data),

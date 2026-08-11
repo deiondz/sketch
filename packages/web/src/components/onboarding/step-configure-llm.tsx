@@ -4,18 +4,23 @@ import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { api } from "@/lib/api";
+import type { LlmProvider } from "@sketch/shared";
 import { Button } from "@sketch/ui/components/button";
 import { Input } from "@sketch/ui/components/input";
 import { Label } from "@sketch/ui/components/label";
 import { cn } from "@sketch/ui/lib/utils";
 
-type Provider = "anthropic" | "bedrock";
+const PROVIDER_LABELS: Record<LlmProvider, string> = {
+  anthropic: "Anthropic",
+  bedrock: "AWS Bedrock",
+  openrouter: "OpenRouter",
+};
 
 interface StepConfigureLLMProps {
-  initialProvider?: Provider;
+  initialProvider?: LlmProvider;
   initialConnected?: boolean;
   onNext: (data: {
-    provider: Provider;
+    provider: LlmProvider;
     connected: boolean;
   }) => void;
 }
@@ -23,13 +28,16 @@ interface StepConfigureLLMProps {
 const bedrockRegions = ["us-east-1", "us-west-2", "eu-west-1", "eu-west-3", "ap-southeast-1", "ap-northeast-1"];
 
 export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: StepConfigureLLMProps) {
-  const [provider, setProvider] = useState<Provider>(initialProvider ?? "anthropic");
+  const [provider, setProvider] = useState<LlmProvider>(initialProvider ?? "anthropic");
   const [apiKey, setApiKey] = useState("");
   const [awsAccessKey, setAwsAccessKey] = useState("");
   const [awsSecretKey, setAwsSecretKey] = useState("");
   const [awsRegion, setAwsRegion] = useState("us-east-1");
   const [isConnected, setIsConnected] = useState(initialConnected ?? false);
   const [error, setError] = useState("");
+  const isDirectProvider = provider === "anthropic" || provider === "openrouter";
+  const directProvider = apiKey.trim().startsWith("sk-or-") ? "openrouter" : "anthropic";
+  const providerLabel = PROVIDER_LABELS[provider];
 
   const handleContinue = () => {
     onNext({
@@ -38,18 +46,17 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
     });
   };
 
-  const canConnect =
-    provider === "anthropic"
-      ? apiKey.trim().length > 0
-      : awsAccessKey.trim().length > 0 && awsSecretKey.trim().length > 0 && awsRegion.trim().length > 0;
+  const canConnect = isDirectProvider
+    ? apiKey.trim().length > 0
+    : awsAccessKey.trim().length > 0 && awsSecretKey.trim().length > 0 && awsRegion.trim().length > 0;
 
   const llmMutation = useMutation({
     mutationFn: async () => {
-      if (provider === "anthropic") {
-        const payload = { provider: "anthropic" as const, apiKey: apiKey.trim() };
+      if (isDirectProvider) {
+        const payload = { provider: directProvider, apiKey: apiKey.trim() } as const;
         await api.setup.verifyLlm(payload);
         await api.setup.llm(payload);
-        return;
+        return directProvider;
       }
 
       const payload = {
@@ -60,13 +67,15 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
       };
       await api.setup.verifyLlm(payload);
       await api.setup.llm(payload);
+      return "bedrock" as const;
     },
-    onSuccess: () => {
+    onSuccess: (connectedProvider) => {
+      setProvider(connectedProvider);
       setIsConnected(true);
       setApiKey("");
       setAwsAccessKey("");
       setAwsSecretKey("");
-      toast.success(`Connected to ${provider === "anthropic" ? "Anthropic" : "AWS Bedrock"}, using Claude Sonnet.`);
+      toast.success(`Connected to ${PROVIDER_LABELS[connectedProvider]}, using Claude Sonnet.`);
     },
     onError: (err: Error) => {
       setError(err.message);
@@ -98,9 +107,7 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
                 <span className="text-sm font-semibold text-success">✓</span>
               </div>
               <div>
-                <p className="text-sm font-medium">
-                  Connected to {provider === "anthropic" ? "Anthropic" : "AWS Bedrock"}
-                </p>
+                <p className="text-sm font-medium">Connected to {providerLabel}</p>
                 <p className="text-xs text-muted-foreground">Using Claude Sonnet</p>
               </div>
             </div>
@@ -120,7 +127,7 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
               }}
               className={cn(
                 "rounded-lg border p-4 text-left transition-all",
-                provider === "anthropic"
+                isDirectProvider
                   ? "border-primary bg-primary/5 ring-1 ring-primary/20"
                   : "border-border bg-card hover:border-muted-foreground/30",
               )}
@@ -130,9 +137,9 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
                   <title>Anthropic logo</title>
                   <path d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.604L16.742 20.48h-3.603L6.569 3.52zM0 20.48h3.604L10.174 3.52H6.569L0 20.48z" />
                 </svg>
-                <span className="text-sm font-medium">Anthropic (Direct)</span>
+                <span className="text-sm font-medium">Anthropic / OpenRouter</span>
               </div>
-              <p className="text-xs text-muted-foreground">Use your Anthropic API key directly</p>
+              <p className="text-xs text-muted-foreground">Use an Anthropic or OpenRouter API key</p>
             </button>
             <button
               type="button"
@@ -159,7 +166,7 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
           </div>
 
           <div className="space-y-3">
-            {provider === "anthropic" ? (
+            {isDirectProvider ? (
               <div className="space-y-1.5">
                 <Label htmlFor="apiKey" className="text-xs">
                   API Key
@@ -169,7 +176,7 @@ export function StepConfigureLLM({ initialProvider, initialConnected, onNext }: 
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-ant-..."
+                  placeholder="sk-ant-... or sk-or-..."
                   disabled={isVerifying}
                   className="font-mono text-xs"
                 />

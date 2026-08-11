@@ -414,6 +414,47 @@ describe("OnboardingPage navigation and flow", () => {
     expect(screen.getByText("Sketch is ready")).toBeInTheDocument();
   });
 
+  it("connects OpenRouter keys through the direct API key option", async () => {
+    const providers: string[] = [];
+    server.use(
+      http.post("/api/setup/llm/verify", async ({ request }) => {
+        const body = (await request.json()) as { provider: string };
+        providers.push(body.provider);
+        return HttpResponse.json({ success: true });
+      }),
+      http.post("/api/setup/llm", async ({ request }) => {
+        const body = (await request.json()) as { provider: string };
+        providers.push(body.provider);
+        return HttpResponse.json({ success: true });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderWithProviders(
+      <OnboardingPage
+        initialSetupStatus={{
+          completed: false,
+          readyToComplete: false,
+          currentStep: 4,
+          adminEmail: "admin@test.com",
+          orgName: "Acme",
+          botName: "Sketch",
+          slackConnected: true,
+          llmConnected: false,
+          llmProvider: null,
+        }}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("API Key"), "sk-or-v1-test-key");
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Connected to OpenRouter")).toBeInTheDocument();
+    });
+    expect(providers).toEqual(["openrouter", "openrouter"]);
+  });
+
   it("shows the resolved environment LLM provider on the completion step", () => {
     renderWithProviders(
       <OnboardingPage
